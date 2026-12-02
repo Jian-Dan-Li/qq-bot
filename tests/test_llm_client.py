@@ -172,3 +172,160 @@ async def test_gemini_sends_cf_aig_authorization_header_when_configured() -> Non
     assert captured["cf_auth"] == "Bearer cf-token-xyz"
 
 
+@pytest.mark.asyncio
+async def test_gemini_vision_sends_inline_data_and_downloader_enforces_limits() -> None:
+    from qq_voice_bridge.llm_client import download_images_for_vision
+    from qq_voice_bridge.models import ImageAttachment
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def img_handler(request: httpx.Request) -> httpx.Response:
+        if "ok.png" in str(request.url):
+            return httpx.Response(200, content=png_bytes)
+        if "big.png" in str(request.url):
+            return httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048)
+        return httpx.Response(200, content=b"not-an-image")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(img_handler)) as dl_client:
+        imgs = await download_images_for_vision(
+            ["https://img.example/big.png", "https://img.example/bad.txt", "https://img.example/ok.png"],
+            max_images=2,
+            max_bytes=512,
+            http_client=dl_client,
+        )
+    assert len(imgs) == 1
+    assert imgs[0].mime_type == "image/png"
+
+    captured_body: dict[str, object] = {}
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        captured_body.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "这路线图看着有点阴间呀！[EMO:laugh]"}]}}]},
+        )
+
+    cfg = BridgeConfig(
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        gemini_api_key="AIza-test",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gemini_handler)) as http_client:
+        client = CloudLLMClient(cfg, http_client=http_client)
+        reply, sticker = await client.generate_reply_with_sticker(
+            "评价一下这张图",
+            sticker_categories=["laugh"],
+            images=[ImageAttachment(mime_type="image/png", data_b64="AAAA")],
+        )
+
+    assert reply == "这路线图看着有点阴间呀！"
+    assert sticker == "laugh"
+    contents = captured_body["contents"]
+    assert isinstance(contents, list)
+    parts = contents[-1]["parts"]
+    assert parts[1] == {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}
+
+
+@pytest.mark.asyncio
+async def test_translate_to_japanese_omits_chat_persona_and_passes_kana_verbatim() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "私の灯火が悪を浄化する！"}]}}]},
+        )
+
+    cfg = BridgeConfig(
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        gemini_api_key="AIza-test",
+        bot_persona="傲娇猫娘哈基米人设",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = CloudLLMClient(cfg, http_client=http_client)
+        ja = await client.translate_to_japanese("我的灯将净化邪恶！", persona="傲娇猫娘哈基米人设")
+        assert ja == "私の灯火が悪を浄化する！"
+        assert len(captured) == 1
+        sys_text = captured[0]["systemInstruction"]["parts"][0]["text"]
+        assert "傲娇猫娘哈基米人设" not in sys_text
+        assert captured[0]["generationConfig"]["temperature"] == 0.2
+
+        # Already Japanese kana -> verbatim without calling LLM
+        ja2 = await client.translate_to_japanese("ばか！何やってるの！")
+        assert ja2 == "ばか！何やってるの！"
+        assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+async def test_bilingual_ja_reply_parses_voice_emotion_when_enabled() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"text": "绝对不会放过你！", "voice_ja": "絶対に許さないわ！", "emotion": "intense"}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = BridgeConfig(
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        gemini_api_key="AIza-test",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = CloudLLMClient(cfg, http_client=http_client)
+        res = await client.generate_bilingual_ja_reply(
+            "你生气了吗",
+            voice_emotions=["normal", "intense", "stern", "surprised"],
+        )
+
+    assert res.text == "绝对不会放过你！"
+    assert res.voice_text == "絶対に許さないわ！"
+    assert res.emotion == "intense"
+    sys_text = captured["systemInstruction"]["parts"][0]["text"]
+    assert "intense" in sys_text and "stern" in sys_text and "surprised" in sys_text
+
+
+@pytest.mark.asyncio
+async def test_gemini_503_automatically_falls_back_to_fallback_model() -> None:
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "gemini-3.5-flash-lite" in str(request.url):
+            return httpx.Response(503, text="Service Unavailable")
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "我が灯火が邪悪を払う！"}]}}]},
+        )
+
+    cfg = BridgeConfig(
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        llm_fallback_model="gemini-3.1-flash-lite",
+        gemini_api_key="AIza-test",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = CloudLLMClient(cfg, http_client=http_client)
+        ja = await client.translate_to_japanese("我的灯将净化邪恶！")
+
+    assert ja == "我が灯火が邪悪を払う！"
+    assert len(seen_urls) == 2
+    assert "gemini-3.5-flash-lite" in seen_urls[0]
+    assert "gemini-3.1-flash-lite" in seen_urls[1]
+
+

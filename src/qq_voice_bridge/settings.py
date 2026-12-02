@@ -30,6 +30,8 @@ class AccountSettingsStore:
         default_persona: str = DEFAULT_PERSONA,
         default_voice_prob: float = 0.25,
         default_voice_language: str = DEFAULT_VOICE_LANGUAGE,
+        default_sticker_enabled: bool = True,
+        default_sticker_prob: float = 0.25,
     ) -> None:
         self._path = settings_path
         self._lock = threading.RLock()
@@ -42,6 +44,8 @@ class AccountSettingsStore:
             if default_voice_language in VALID_VOICE_LANGUAGES
             else DEFAULT_VOICE_LANGUAGE
         )
+        self._sticker_enabled: bool = default_sticker_enabled
+        self._sticker_prob: float = default_sticker_prob
         self._load()
 
     @property
@@ -81,6 +85,14 @@ class AccountSettingsStore:
             if isinstance(saved_vlang, str) and saved_vlang in VALID_VOICE_LANGUAGES:
                 self._voice_language = cast(VoiceLanguage, saved_vlang)
 
+            saved_stk_enabled = raw.get("sticker_enabled")
+            if isinstance(saved_stk_enabled, bool):
+                self._sticker_enabled = saved_stk_enabled
+
+            saved_stk_prob = raw.get("sticker_prob")
+            if isinstance(saved_stk_prob, (int, float)) and 0.0 <= float(saved_stk_prob) <= 1.0:
+                self._sticker_prob = float(saved_stk_prob)
+
     def get_mode(self, account_id: str) -> ReplyMode:
         key = str(account_id).strip()
         with self._lock:
@@ -109,6 +121,14 @@ class AccountSettingsStore:
     def get_voice_language(self) -> VoiceLanguage:
         with self._lock:
             return self._voice_language
+
+    def get_sticker_enabled(self) -> bool:
+        with self._lock:
+            return self._sticker_enabled
+
+    def get_sticker_prob(self) -> float:
+        with self._lock:
+            return self._sticker_prob
 
     def snapshot(self) -> dict[str, ReplyMode]:
         with self._lock:
@@ -193,6 +213,36 @@ class AccountSettingsStore:
             self._persona = cleaned
             return cleaned
 
+    def set_sticker_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        prob: float | None = None,
+    ) -> tuple[bool, float]:
+        if prob is not None:
+            prob_val = float(prob)
+            if not (0.0 <= prob_val <= 1.0):
+                raise ValueError("sticker_prob 必须在 0.0 到 1.0 之间。")
+        else:
+            prob_val = None
+
+        with self._lock:
+            new_enabled = self._sticker_enabled if enabled is None else bool(enabled)
+            new_prob = self._sticker_prob if prob_val is None else prob_val
+            self._write_atomic(
+                self._build_payload(
+                    account_modes=self._account_modes,
+                    persona=self._persona,
+                    occasional_voice_prob=self._occasional_voice_prob,
+                    voice_language=self._voice_language,
+                    sticker_enabled=new_enabled,
+                    sticker_prob=new_prob,
+                )
+            )
+            self._sticker_enabled = new_enabled
+            self._sticker_prob = new_prob
+            return new_enabled, new_prob
+
     def _build_payload(
         self,
         *,
@@ -200,11 +250,17 @@ class AccountSettingsStore:
         persona: str,
         occasional_voice_prob: float,
         voice_language: VoiceLanguage,
+        sticker_enabled: bool | None = None,
+        sticker_prob: float | None = None,
     ) -> dict[str, Any]:
+        eff_enabled = self._sticker_enabled if sticker_enabled is None else sticker_enabled
+        eff_prob = self._sticker_prob if sticker_prob is None else sticker_prob
         return {
             "account_modes": account_modes,
             "occasional_voice_prob": round(occasional_voice_prob, 3),
             "voice_language": voice_language,
+            "sticker_enabled": eff_enabled,
+            "sticker_prob": round(eff_prob, 3),
             "persona": persona,
         }
 

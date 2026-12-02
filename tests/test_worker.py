@@ -70,12 +70,24 @@ class FakeTTS:
         self.started = started
         self.calls: list[str] = []
         self.call_langs: list[str | None] = []
+        self.call_emotions: list[str | None] = []
+        self.emotions_list: list[str] = []
         self.created_files: list[Path] = []
         self.cleaned_files: list[Path] = []
 
-    async def synthesize(self, text: str, *, text_lang: str | None = None) -> Path:
+    def available_emotions(self) -> list[str]:
+        return list(self.emotions_list)
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        text_lang: str | None = None,
+        emotion: str | None = None,
+    ) -> Path:
         self.calls.append(text)
         self.call_langs.append(text_lang)
+        self.call_emotions.append(emotion)
         if self.started is not None:
             self.started.set()
         if self.gate is not None:
@@ -107,6 +119,7 @@ class FakeTransport:
         self.sent_texts: list[tuple[ChatType, str, str]] = []
         self.sent_at_users: list[str | None] = []
         self.sent_voices: list[tuple[ChatType, str, Path]] = []
+        self.sent_pokes: list[tuple[ChatType, str, str]] = []
         self.raise_uncertain_on_voice = False
 
     @property
@@ -144,6 +157,12 @@ class FakeTransport:
             raise OneBotUncertainSendError("timeout waiting receipt")
         self.sent_voices.append((chat_type, target_id, audio_path))
         return {"status": "ok", "retcode": 0}
+
+    async def send_poke(
+        self, chat_type: ChatType, target_id: str, user_id: str
+    ) -> dict[str, Any]:
+        self.sent_pokes.append((chat_type, target_id, user_id))
+        return {"status": "ok", "retcode": 0, "data": None}
 
 
 def _task(
@@ -506,6 +525,146 @@ async def test_group_smart_at_only_when_crowded(tmp_path: Path) -> None:
     )
     await worker.process_one(chime_task)
     assert transport.sent_at_users[-1] is None
+
+
+@pytest.mark.asyncio
+async def test_poke_task_skips_llm_and_tts_and_triggers_poke_back(tmp_path: Path) -> None:
+    cfg = BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "both")
+    llm = FakeLLM()
+    tts = FakeTTS(cfg.outbox_dir)
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport)
+
+    poke_task = CommandTask(
+        request_id="p1",
+        account_id="10001",
+        connection_id="conn-1",
+        chat_type="group",
+        target_id="88888",
+        sender_id="30003",
+        message_id="",
+        command="poke",
+        argument="啧，戳我干嘛，毛都要被你搓乱啦！",
+        poke_back=True,
+    )
+    await worker.process_one(poke_task)
+
+    assert len(llm.calls) == 0
+    assert len(llm.bilingual_calls) == 0
+    assert len(tts.calls) == 0
+    assert transport.sent_texts == [("group", "88888", "啧，戳我干嘛，毛都要被你搓乱啦！")]
+    assert transport.sent_pokes == [("group", "88888", "30003")]
+    logs = worker.recent_logs()
+    assert any(log["command"] == "拍一拍" and log["stage"] == "poke_back" and log["status"] == "ok" for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_worker_includes_quoted_context_in_llm_prompt(tmp_path: Path) -> None:
+    cfg = BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "text")
+    llm = FakeLLM(reply="那换成烤肉吧！")
+    tts = FakeTTS(cfg.outbox_dir)
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport)
+
+    task = CommandTask(
+        request_id="q1",
+        account_id="10001",
+        connection_id="conn-1",
+        chat_type="group",
+        target_id="88888",
+        sender_id="30003",
+        message_id="m9",
+        command="chat",
+        argument="你觉得靠谱吗",
+        quoted_context="（对方引用了 群友#0004 的消息：「今晚去吃烤鱼吧」）",
+    )
+    await worker.process_one(task)
+    assert len(llm.calls) == 1
+    assert "今晚去吃烤鱼吧" in llm.calls[0][0]
+    assert "你觉得靠谱吗" in llm.calls[0][0]
+
+
+@pytest.mark.asyncio
+async def test_say_always_attaches_voice_in_text_mostly_even_when_prob_zero(tmp_path: Path) -> None:
+    cfg = BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+        occasional_voice_prob=0.0,
+    )
+    settings = AccountSettingsStore(cfg.settings_file, default_voice_prob=0.0)
+    settings.set_mode("10001", "text_mostly", occasional_voice_prob=0.0)
+    llm = FakeLLM()
+    tts = FakeTTS(cfg.outbox_dir)
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport, random_fn=lambda: 0.99)
+
+    await worker.process_one(_task("say", "笨蛋"))
+    assert transport.sent_texts == [("private", "20002", "笨蛋")]
+    assert len(transport.sent_voices) == 1
+    assert tts.calls == ["笨蛋"]
+
+
+@pytest.mark.asyncio
+async def test_say_and_bilingual_chat_route_voice_emotions(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "both", voice_language="ja")
+
+    class EmoLLM(FakeLLM):
+        async def generate_bilingual_ja_reply(
+            self,
+            prompt: str,
+            *,
+            history: Sequence[ChatMessage] | None = None,
+            persona: str | None = None,
+            voice_emotions: Sequence[str] | None = None,
+        ) -> BilingualReply:
+            self.bilingual_calls.append(prompt)
+            assert voice_emotions is not None and "surprised" in voice_emotions
+            return BilingualReply(text="诶！？吓我一跳！", voice_text="えっ！？びっくりした！", emotion="surprised")
+
+        async def translate_to_japanese(self, text: str, *, persona: str | None = None) -> str:
+            return "我が灯火が邪悪を払う！"
+
+    llm = EmoLLM()
+    tts = FakeTTS(cfg.outbox_dir)
+    tts.emotions_list = ["normal", "intense", "stern", "surprised"]
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport)
+
+    # 1. Explicit /say #威严 override
+    t_explicit = CommandTask(
+        request_id="emo1",
+        account_id="10001",
+        connection_id="conn-1",
+        chat_type="private",
+        target_id="20002",
+        sender_id="20002",
+        message_id="m1",
+        command="say",
+        argument="今天天气不错",
+        voice_emotion="stern",
+    )
+    await worker.process_one(t_explicit)
+    # 2. Implicit /say auto-inferred intense
+    await worker.process_one(_task("say", "我的灯将净化邪恶！"))
+    # 3. Bilingual chat picks LLM emotion
+    await worker.process_one(_task("chat", "突然吓你一下"))
+
+    assert tts.call_emotions == ["stern", "intense", "surprised"]
 
 
 

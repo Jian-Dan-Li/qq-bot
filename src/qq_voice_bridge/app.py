@@ -15,6 +15,7 @@ from .llm_client import CloudLLMClient, LLMProviderProtocol
 from .models import ChatType, SessionState, utc_now_iso
 from .onebot_client import OneBotTransport, OneBotWSClient
 from .settings import AccountSettingsStore
+from .stickers import StickerStore
 from .tts_client import GPTSoVITSClient, TTSClientProtocol
 from .worker import BridgeWorker
 
@@ -84,6 +85,41 @@ class DemoOneBotTransport:
         logger.info("[DEMO SEND VOICE] %s:%s -> %s", chat_type, target_id, audio_path)
         return {"status": "ok", "retcode": 0, "data": {"message_id": uuid.uuid4().hex[:8]}}
 
+    async def send_poke(
+        self, chat_type: ChatType, target_id: str, user_id: str
+    ) -> dict[str, Any]:
+        self._sent.append(
+            {
+                "timestamp": utc_now_iso(),
+                "chat_type": chat_type,
+                "target_id": target_id,
+                "kind": "poke",
+                "content": f"poke->{user_id}",
+            }
+        )
+        logger.info("[DEMO SEND POKE] %s:%s -> user=%s", chat_type, target_id, user_id)
+        return {"status": "ok", "retcode": 0, "data": None}
+
+    async def send_image(
+        self,
+        chat_type: ChatType,
+        target_id: str,
+        image_path: Path,
+        *,
+        as_sticker: bool = True,
+    ) -> dict[str, Any]:
+        self._sent.append(
+            {
+                "timestamp": utc_now_iso(),
+                "chat_type": chat_type,
+                "target_id": target_id,
+                "kind": "sticker" if as_sticker else "image",
+                "content": image_path.name,
+            }
+        )
+        logger.info("[DEMO SEND IMAGE] %s:%s -> %s", chat_type, target_id, image_path)
+        return {"status": "ok", "retcode": 0, "data": {"message_id": uuid.uuid4().hex[:8]}}
+
 
 class BridgeApplication:
     """Composes settings, OneBot client, handlers, worker, and local admin server."""
@@ -105,7 +141,10 @@ class BridgeApplication:
             default_persona=config.bot_persona,
             default_voice_prob=config.occasional_voice_prob,
             default_voice_language=config.voice_language,
+            default_sticker_enabled=config.sticker_enabled,
+            default_sticker_prob=config.sticker_prob,
         )
+        self._stickers: StickerStore = StickerStore(config.stickers_dir)
         self._llm: CloudLLMClient = CloudLLMClient(config)
         self._tts: GPTSoVITSClient = GPTSoVITSClient(config)
         self._demo_transport: DemoOneBotTransport | None = None
@@ -134,11 +173,16 @@ class BridgeApplication:
             llm_client=self._llm,
             tts_client=self._tts,
             transport=transport,
+            sticker_store=self._stickers,
         )
         self._handler = MessageHandler(
             config=config,
             enqueue=self._worker.enqueue,
             on_skip=self._worker.record_skip,
+            fetch_message=self._ws_client.get_msg if self._ws_client is not None else None,
+            fetch_group_history=(
+                self._ws_client.get_group_msg_history if self._ws_client is not None else None
+            ),
         )
         self._worker._crowd_checker = self._handler.should_at_in_group
         self._worker._on_bot_message_sent = self._handler.record_bot_message_id
@@ -147,6 +191,7 @@ class BridgeApplication:
             settings=self._settings,
             transport=transport,
             worker=self._worker,
+            sticker_store=self._stickers,
             demo_simulate=self._simulate_demo_message if demo_mode else None,
             demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,
         )

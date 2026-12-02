@@ -217,7 +217,7 @@ class OneBotWSClient:
                         fut.set_result(payload)
                     continue
 
-                if payload.get("post_type") == "message":
+                if payload.get("post_type") in {"message", "notice"}:
                     asyncio.create_task(self._safe_dispatch_event(payload))
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                 break
@@ -313,3 +313,85 @@ class OneBotWSClient:
                 "message": [{"type": "record", "data": {"file": file_uri}}],
             },
         )
+
+    async def send_poke(
+        self, chat_type: ChatType, target_id: str, user_id: str
+    ) -> dict[str, Any]:
+        if chat_type == "group":
+            return await self.call_action(
+                "group_poke",
+                {
+                    "group_id": _as_numeric_or_str(target_id),
+                    "user_id": _as_numeric_or_str(user_id),
+                },
+            )
+        return await self.call_action(
+            "friend_poke",
+            {
+                "user_id": _as_numeric_or_str(user_id),
+            },
+        )
+
+    async def send_image(
+        self,
+        chat_type: ChatType,
+        target_id: str,
+        image_path: Path,
+        *,
+        as_sticker: bool = True,
+    ) -> dict[str, Any]:
+        action, key = (
+            ("send_private_msg", "user_id")
+            if chat_type == "private"
+            else ("send_group_msg", "group_id")
+        )
+        file_uri = image_path.resolve().as_uri()
+        data: dict[str, Any] = {"file": file_uri}
+        if as_sticker:
+            data["subType"] = 1
+        return await self.call_action(
+            action,
+            {
+                key: _as_numeric_or_str(target_id),
+                "message": [{"type": "image", "data": data}],
+            },
+        )
+
+    async def get_msg(self, message_id: str) -> dict[str, Any] | None:
+        mid = str(message_id or "").strip()
+        if not mid:
+            return None
+        try:
+            resp = await self.call_action("get_msg", {"message_id": _as_numeric_or_str(mid)})
+        except (OneBotSendError, OneBotUncertainSendError) as exc:
+            logger.debug("get_msg(%s) failed: %s", mid, exc)
+            return None
+        data = resp.get("data")
+        return data if isinstance(data, dict) else None
+
+    async def get_group_msg_history(
+        self, group_id: str, *, count: int = 100
+    ) -> list[dict[str, Any]]:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return []
+        safe_count = max(1, min(int(count), 300))
+        try:
+            resp = await self.call_action(
+                "get_group_msg_history",
+                {
+                    "group_id": _as_numeric_or_str(gid),
+                    "count": safe_count,
+                    "reverseOrder": False,
+                },
+            )
+        except (OneBotSendError, OneBotUncertainSendError) as exc:
+            logger.warning("get_group_msg_history(%s, count=%d) failed: %s", gid, safe_count, exc)
+            return []
+        data = resp.get("data")
+        if not isinstance(data, dict):
+            return []
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return []
+        return [m for m in messages if isinstance(m, dict)]

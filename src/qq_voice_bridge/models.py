@@ -7,7 +7,7 @@ from typing import Literal
 ReplyMode = Literal["text", "voice", "both", "text_mostly"]
 VoiceLanguage = Literal["same", "ja"]
 ChatType = Literal["private", "group"]
-CommandName = Literal["chat", "ping", "say", "ask", "clear"]
+CommandName = Literal["chat", "ping", "say", "ask", "clear", "poke", "summary"]
 
 
 def utc_now_iso() -> str:
@@ -25,6 +25,13 @@ class ChatMessage:
 class BilingualReply:
     text: str
     voice_text: str
+    emotion: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageAttachment:
+    mime_type: str
+    data_b64: str
 
 
 @dataclass(frozen=True)
@@ -40,7 +47,11 @@ class CommandTask:
     argument: str
     sender_name: str = ""
     wants_voice: bool = False
+    voice_emotion: str = ""
     is_chime_in: bool = False
+    poke_back: bool = False
+    quoted_context: str = ""
+    image_urls: tuple[str, ...] = ()
     ambient_context: tuple[str, ...] = ()
     enqueued_monotonic: float = 0.0
     created_at: str = field(default_factory=utc_now_iso)

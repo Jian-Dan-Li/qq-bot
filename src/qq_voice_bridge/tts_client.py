@@ -1,15 +1,185 @@
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Sequence
 from urllib.parse import urlparse
 
 import httpx
 
 from .config import BridgeConfig
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class VoiceRefProfile:
+    ref_audio: str
+    ref_text: str
+    ref_lang: str = ""
+    sample_steps: int | None = None
+    speed_factor: float | None = None
+    temperature: float | None = None
+
+
+EMOTION_LABELS_ZH: dict[str, str] = {
+    "normal": "平静日常/普通聊天",
+    "intense": "强烈激昂/热血战斗/生气大喊",
+    "stern": "威严冷峻/严肃审判/认真警告",
+    "surprised": "惊讶慌张/害羞/傲娇炸毛",
+    "happy": "开心活泼/轻快元气",
+    "soft": "温柔轻声/低语安慰",
+}
+
+EMOTION_ALIASES: dict[str, str] = {
+    # normal
+    "normal": "normal",
+    "default": "normal",
+    "calm": "normal",
+    "neutral": "normal",
+    "平静": "normal",
+    "正常": "normal",
+    "日常": "normal",
+    "普通": "normal",
+    "默认": "normal",
+    # intense
+    "intense": "intense",
+    "battle": "intense",
+    "fierce": "intense",
+    "angry": "intense",
+    "passion": "intense",
+    "shout": "intense",
+    "强烈": "intense",
+    "激昂": "intense",
+    "热血": "intense",
+    "愤怒": "intense",
+    "生气": "intense",
+    "燃": "intense",
+    "战斗": "intense",
+    "大喊": "intense",
+    "激动": "intense",
+    # stern
+    "stern": "stern",
+    "serious": "stern",
+    "cold": "stern",
+    "judge": "stern",
+    "solemn": "stern",
+    "威严": "stern",
+    "冷峻": "stern",
+    "认真": "stern",
+    "严肃": "stern",
+    "审判": "stern",
+    "判决": "stern",
+    "庄严": "stern",
+    "冷酷": "stern",
+    # surprised
+    "surprised": "surprised",
+    "surprise": "surprised",
+    "shock": "surprised",
+    "flustered": "surprised",
+    "shy": "surprised",
+    "tsundere": "surprised",
+    "惊讶": "surprised",
+    "惊吓": "surprised",
+    "慌张": "surprised",
+    "害羞": "surprised",
+    "傲娇": "surprised",
+    "炸毛": "surprised",
+    "吃惊": "surprised",
+    "吓一跳": "surprised",
+    # optional future buckets
+    "happy": "happy",
+    "cheerful": "happy",
+    "开心": "happy",
+    "高兴": "happy",
+    "元气": "happy",
+    "活泼": "happy",
+    "soft": "soft",
+    "gentle": "soft",
+    "whisper": "soft",
+    "温柔": "soft",
+    "轻声": "soft",
+    "低语": "soft",
+    "柔和": "soft",
+    "安慰": "soft",
+}
+
+_SAY_PREFIX_RE = re.compile(
+    r"^(?:#([^\s#\[\]【】]{1,16})\s+|[\[【]([^\[\]【】\s]{1,16})[\]】]\s*)(.+)$",
+    flags=re.DOTALL,
+)
+_SURPRISED_RE = re.compile(
+    r"(！？|!\?|？！|\?!|诶[！!？?]|哎呀|吓我一跳|吓死|怎么可能|竟然|不会吧|什么鬼|恐魚|えっ|びっくり|うそ)"
+)
+_STERN_RE = re.compile(
+    r"(判决|宣判|审判|真相|肃静|无谓|辩解|决断|制裁|退下|住口|够了|判決|真実|言い訳|許しません)"
+)
+_INTENSE_RE = re.compile(
+    r"(净化|邪恶|斩|必胜|冲啊|杀|觉悟|绝对|可恶|混蛋|气死|受不了|滚开|燃烧|正义|灯火|"
+    r"邪悪|斬り|覚悟|許さない|払う|絶対に)"
+)
+
+
+def normalize_voice_emotion(raw: str | None) -> str:
+    clean = str(raw or "").strip().lower()
+    if not clean:
+        return ""
+    return EMOTION_ALIASES.get(clean, clean)
+
+
+def parse_say_emotion_prefix(raw_arg: str) -> tuple[str, str]:
+    """Parse optional leading `#情绪` or `[情绪]` / `【情绪】` prefix from `/say` arguments."""
+    stripped = raw_arg.strip()
+    if not stripped:
+        return "", ""
+    match = _SAY_PREFIX_RE.match(stripped)
+    if not match:
+        return "", stripped
+    tag = (match.group(1) or match.group(2) or "").strip()
+    rest = (match.group(3) or "").strip()
+    canonical = EMOTION_ALIASES.get(tag.lower())
+    if canonical and rest:
+        return canonical, rest
+    return "", stripped
+
+
+def infer_voice_emotion(text: str, available: Sequence[str] | None = None) -> str:
+    """Lightweight zero-cost emotion classifier for TTS reference selection."""
+    avail_set = {e.strip().lower() for e in (available or ()) if e.strip()}
+
+    def _pick(candidate: str) -> str | None:
+        if not avail_set or candidate in avail_set:
+            return candidate
+        return None
+
+    clean = text.strip()
+    if not clean:
+        return "normal"
+
+    if _SURPRISED_RE.search(clean):
+        hit = _pick("surprised")
+        if hit:
+            return hit
+    if _INTENSE_RE.search(clean):
+        hit = _pick("intense")
+        if hit:
+            return hit
+    if _STERN_RE.search(clean):
+        hit = _pick("stern")
+        if hit:
+            return hit
+    excl_count = clean.count("!") + clean.count("！")
+    if excl_count >= 2 or (excl_count >= 1 and len(clean) >= 6):
+        hit = _pick("intense")
+        if hit:
+            return hit
+    return "normal"
 
 
 class TTSError(RuntimeError):
@@ -17,12 +187,25 @@ class TTSError(RuntimeError):
 
 
 class TTSClientProtocol(Protocol):
-    async def synthesize(self, text: str, *, text_lang: str | None = None) -> Path: ...
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        text_lang: str | None = None,
+        emotion: str | None = None,
+    ) -> Path: ...
     def cleanup_file(self, path: Path) -> None: ...
 
 
 def is_valid_wav_bytes(data: bytes) -> bool:
     return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
+def _clean_tts_text(raw: str) -> str:
+    # Strip decorative quotation marks that interfere with GPT-SoVITS cut5 sentence splitting.
+    cleaned = re.sub(r'[“”"「」『』]', "", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
 
 
 class GPTSoVITSClient:
@@ -32,6 +215,85 @@ class GPTSoVITSClient:
         self._config = config
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
+        self._refs_cache_mtime_ns: int | None = None
+        self._refs_cache: dict[str, VoiceRefProfile] = {}
+
+    def _load_emotion_refs(self) -> dict[str, VoiceRefProfile]:
+        path = self._config.tts_emotion_refs_file
+        if not path or not path.exists():
+            self._refs_cache_mtime_ns = None
+            self._refs_cache = {}
+            return {}
+        try:
+            stat = path.stat()
+            if self._refs_cache_mtime_ns == stat.st_mtime_ns:
+                return self._refs_cache
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to load TTS emotion refs from %s: %s", path, exc)
+            return self._refs_cache
+        if not isinstance(raw, dict):
+            return {}
+
+        parsed: dict[str, VoiceRefProfile] = {}
+        for key, item in raw.items():
+            if not isinstance(item, dict):
+                continue
+            emo = normalize_voice_emotion(str(key))
+            ref_audio = str(item.get("ref_audio") or "").strip()
+            ref_text = str(item.get("ref_text") or "").strip()
+            if not emo or not ref_audio or not ref_text:
+                continue
+            ref_lang = str(item.get("ref_lang") or "").strip()
+            steps_raw = item.get("sample_steps")
+            speed_raw = item.get("speed_factor")
+            temp_raw = item.get("temperature")
+            sample_steps = int(steps_raw) if isinstance(steps_raw, int) and steps_raw >= 1 else None
+            speed_factor = (
+                float(speed_raw)
+                if isinstance(speed_raw, (int, float)) and 0.5 <= float(speed_raw) <= 2.0
+                else None
+            )
+            temperature = (
+                float(temp_raw)
+                if isinstance(temp_raw, (int, float)) and 0.1 <= float(temp_raw) <= 2.0
+                else None
+            )
+            parsed[emo] = VoiceRefProfile(
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                ref_lang=ref_lang,
+                sample_steps=sample_steps,
+                speed_factor=speed_factor,
+                temperature=temperature,
+            )
+        self._refs_cache_mtime_ns = stat.st_mtime_ns
+        self._refs_cache = parsed
+        return parsed
+
+    def available_emotions(self) -> list[str]:
+        refs = self._load_emotion_refs()
+        if not refs:
+            return []
+        ordered = list(refs.keys())
+        if "normal" not in refs and self._config.tts_ref_audio and self._config.tts_ref_text:
+            ordered.insert(0, "normal")
+        return ordered
+
+    def _resolve_ref_profile(self, emotion: str | None) -> tuple[str, VoiceRefProfile]:
+        refs = self._load_emotion_refs()
+        canonical = normalize_voice_emotion(emotion) or "normal"
+        if canonical in refs:
+            return canonical, refs[canonical]
+        if "normal" in refs:
+            return "normal", refs["normal"]
+        if not self._config.tts_ref_audio or not self._config.tts_ref_text:
+            raise TTSError("TTS_REF_AUDIO and TTS_REF_TEXT must be configured for voice mode.")
+        return "normal", VoiceRefProfile(
+            ref_audio=self._config.tts_ref_audio,
+            ref_text=self._config.tts_ref_text,
+            ref_lang=self._config.tts_ref_lang,
+        )
 
     async def _client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
@@ -50,26 +312,36 @@ class GPTSoVITSClient:
             await self._owned_client.aclose()
             self._owned_client = None
 
-    async def synthesize(self, text: str, *, text_lang: str | None = None) -> Path:
-        clean_text = text.strip()
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        text_lang: str | None = None,
+        emotion: str | None = None,
+    ) -> Path:
+        clean_text = _clean_tts_text(text)
         if not clean_text:
             raise TTSError("TTS input text is empty.")
-        if not self._config.tts_ref_audio or not self._config.tts_ref_text:
-            raise TTSError("TTS_REF_AUDIO and TTS_REF_TEXT must be configured for voice mode.")
+        _, profile = self._resolve_ref_profile(emotion)
 
         effective_lang = (text_lang or self._config.tts_text_lang).strip() or "zh"
-        payload = {
+        prompt_lang = profile.ref_lang or self._config.tts_ref_lang
+        payload: dict[str, object] = {
             "text": clean_text,
             "text_lang": effective_lang,
-            "ref_audio_path": self._config.tts_ref_audio,
-            "prompt_text": self._config.tts_ref_text,
-            "prompt_lang": self._config.tts_ref_lang,
+            "ref_audio_path": profile.ref_audio,
+            "prompt_text": profile.ref_text,
+            "prompt_lang": prompt_lang,
             "text_split_method": "cut5",
             "batch_size": 1,
-            "sample_steps": self._config.tts_sample_steps,
+            "sample_steps": profile.sample_steps or self._config.tts_sample_steps,
             "media_type": "wav",
             "streaming_mode": False,
         }
+        if profile.speed_factor is not None:
+            payload["speed_factor"] = profile.speed_factor
+        if profile.temperature is not None:
+            payload["temperature"] = profile.temperature
 
         client = await self._client()
         try:

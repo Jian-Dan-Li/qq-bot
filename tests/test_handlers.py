@@ -396,4 +396,345 @@ async def test_group_smart_at_crowd_quote_reply_and_vip_pool() -> None:
     assert queued[1].sender_id == "20099"
 
 
+@pytest.mark.asyncio
+async def test_group_and_private_poke_replies_cooldown_spam_warning_and_poke_back() -> None:
+    from qq_voice_bridge.handlers import POKE_REPLIES, POKE_SPAM_WARNINGS
+
+    queued: list[CommandTask] = []
+    skips: list[tuple[str, str, str, str]] = []
+    now = [1000.0]
+
+    async def enqueue(task: CommandTask) -> bool:
+        queued.append(task)
+        return True
+
+    cfg = BridgeConfig(
+        allowed_private_qq=frozenset({"20002"}),
+        allowed_group_ids=frozenset({"88888"}),
+        group_cooldown_sec=3.0,
+        poke_enabled=True,
+        poke_cooldown_sec=15.0,
+        poke_back_prob=0.5,
+        poke_back_cooldown_sec=60.0,
+    )
+    handler = MessageHandler(
+        cfg,
+        enqueue,
+        random_fn=lambda: 0.1,
+        clock_fn=lambda: now[0],
+        on_skip=lambda a, c, s, d: skips.append((a, c, s, d)),
+    )
+    session = _session()
+
+    # 1. Self-poke or poking someone else -> ignored
+    assert not await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 10001, "target_id": 10001},
+        session,
+    )
+    assert not await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 30003, "target_id": 40004},
+        session,
+    )
+    assert len(queued) == 0
+
+    # 2. Group member pokes bot -> normal tsundere reply + poke_back=True
+    assert await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 30003, "target_id": 10001},
+        session,
+    )
+    assert len(queued) == 1
+    assert queued[0].command == "poke"
+    assert queued[0].argument in POKE_REPLIES
+    assert queued[0].poke_back is True
+
+    # 3. Same member pokes again within 15s -> 1 playful spam warning (no poke_back)
+    now[0] += 2.0
+    assert await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 30003, "target_id": 10001},
+        session,
+    )
+    assert len(queued) == 2
+    assert queued[1].argument in POKE_SPAM_WARNINGS
+    assert queued[1].poke_back is False
+
+    # 4. 3rd rapid poke within 15s -> silently skipped & logged
+    now[0] += 2.0
+    assert not await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 30003, "target_id": 10001},
+        session,
+    )
+    assert len(skips) == 1
+    assert skips[0][2] == "poke_cooldown"
+
+    # 5. After 15s poke CD expires (but within 60s poke-back CD) -> replies again, poke_back=False
+    now[0] += 15.0
+    assert await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "group_id": 88888, "user_id": 40004, "target_id": 10001},
+        session,
+    )
+    assert len(queued) == 3
+    assert queued[2].argument in POKE_REPLIES
+    assert queued[2].poke_back is False
+
+    # 6. Private poke from whitelisted user works too
+    assert await handler.handle_event(
+        {"post_type": "notice", "notice_type": "notify", "sub_type": "poke", "self_id": 10001, "user_id": 20002, "target_id": 10001},
+        session,
+    )
+    assert len(queued) == 4
+    assert queued[3].chat_type == "private"
+    assert queued[3].poke_back is True
+
+
+@pytest.mark.asyncio
+async def test_quote_reply_uses_get_msg_across_restarts_and_includes_quoted_text() -> None:
+    queued: list[CommandTask] = []
+    fetched_ids: list[str] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        queued.append(task)
+        return True
+
+    async def fake_get_msg(mid: str) -> dict[str, object] | None:
+        fetched_ids.append(mid)
+        if mid == "old-bot-msg-1":
+            return {
+                "user_id": 10001,
+                "message": [{"type": "text", "data": {"text": "星光小猫偷鱼吃怎么样"}}],
+            }
+        if mid == "old-peer-msg-2":
+            return {
+                "user_id": 40004,
+                "sender": {"user_id": 40004, "card": "不应该泄露的昵称"},
+                "message": [{"type": "text", "data": {"text": "今晚去吃烤鱼吧"}}],
+            }
+        return None
+
+    cfg = BridgeConfig(
+        allowed_private_qq=frozenset({"20002"}),
+        allowed_group_ids=frozenset({"88888"}),
+        group_other_cooldown_sec=0.0,
+    )
+    handler = MessageHandler(cfg, enqueue, fetch_message=fake_get_msg)
+    session = _session()
+
+    # 1. Group member quotes a bot message sent BEFORE restart (no @) -> get_msg resolves it and triggers!
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 30003,
+            "message_id": 501,
+            "message": [
+                {"type": "reply", "data": {"id": "old-bot-msg-1"}},
+                {"type": "text", "data": {"text": "不好听！换一个！"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 1
+    assert fetched_ids == ["old-bot-msg-1"]
+    assert "星光小猫偷鱼吃怎么样" in queued[0].quoted_context
+
+    # 2. Group member quotes ANOTHER member's old message AND @bot -> gets anonymized quoted context
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 30003,
+            "message_id": 502,
+            "message": [
+                {"type": "reply", "data": {"id": "old-peer-msg-2"}},
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " 你觉得靠谱吗"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 2
+    assert "群友#0004" in queued[1].quoted_context
+    assert "今晚去吃烤鱼吧" in queued[1].quoted_context
+    assert "不应该泄露的昵称" not in queued[1].quoted_context
+
+    # 3. Quoting a recently seen message (501) hits local cache -> NO extra get_msg call
+    before_calls = len(fetched_ids)
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 40004,
+            "message_id": 503,
+            "message": [
+                {"type": "reply", "data": {"id": "501"}},
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " 你怎么看他说的"}},
+            ],
+        },
+        session,
+    )
+    assert len(fetched_ids) == before_calls
+    assert "不好听！换一个！" in queued[2].quoted_context
+
+    # 4. Quoting a message + ONLY @bot with no extra text -> triggers and passes quoted text!
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 20002,
+            "message_id": 504,
+            "message": [
+                {"type": "reply", "data": {"id": "501"}},
+                {"type": "at", "data": {"qq": "10001"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 3 + 1
+    assert "不好听！换一个！" in queued[3].quoted_context
+    assert queued[3].command == "chat"
+    assert queued[3].argument != ""
+
+
+@pytest.mark.asyncio
+async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_image_passed() -> None:
+    queued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        queued.append(task)
+        return True
+
+    cfg = BridgeConfig(
+        allowed_private_qq=frozenset({"20002"}),
+        allowed_group_ids=frozenset({"88888"}),
+        group_cooldown_sec=0.0,
+        group_other_cooldown_sec=0.0,
+        bot_trigger_keywords=frozenset({"哈基米"}),
+        vision_enabled=True,
+    )
+    handler = MessageHandler(cfg, enqueue)
+    session = _session()
+
+    # 1. Peer sends a pure-image message -> NOT triggered, but cached silently!
+    assert not await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 30003,
+            "message_id": 601,
+            "message": [
+                {"type": "image", "data": {"url": "https://img.example/map.png", "file_size": "102400"}}
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 0
+
+    # 2. User quotes that pure-image msg (QQ auto-prepends @30003) + keyword "哈基米评价一下这张图"
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 20002,
+            "message_id": 602,
+            "message": [
+                {"type": "reply", "data": {"id": "601"}},
+                {"type": "at", "data": {"qq": "30003", "name": "数学物理方法爆炸了"}},
+                {"type": "text", "data": {"text": " 哈基米评价一下这张图"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 1
+    assert queued[0].image_urls == ("https://img.example/map.png",)
+    assert "数学物理方法爆炸了" not in queued[0].argument
+    assert "哈基米评价一下这张图" in queued[0].argument
+
+    # 3. Inline @other_user inside sentence IS preserved (and truncated <= 24 chars), while @bot is stripped
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 20002,
+            "message_id": 603,
+            "message": [
+                {"type": "at", "data": {"qq": "10001", "name": "哈基米"}},
+                {"type": "text", "data": {"text": " 你觉得"}},
+                {"type": "at", "data": {"qq": "40004", "name": "超长群名片测试一二三四五六七八九十零一二三四五六七八九"}},
+                {"type": "text", "data": {"text": "这个名字怎么样"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 2
+    assert "哈基米" not in queued[1].argument
+    assert "@超长群名片测试" in queued[1].argument
+    assert "…" in queued[1].argument
+
+    # 4. Private pure-image message triggers vision
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 10001,
+            "user_id": 20002,
+            "message_id": 604,
+            "message": [
+                {"type": "image", "data": {"url": "https://img.example/private.jpg", "file_size": "50000"}}
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 3
+    assert queued[2].image_urls == ("https://img.example/private.jpg",)
+
+    # 5. Non-VIP /say in group is blocked, while VIP /say is allowed
+    assert not await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 30003,
+            "message_id": 605,
+            "message": [
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " /say 怪话"}},
+            ],
+        },
+        session,
+    )
+    assert await handler.handle_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 88888,
+            "user_id": 20002,
+            "message_id": 606,
+            "message": [
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " /say 笨蛋"}},
+            ],
+        },
+        session,
+    )
+    assert len(queued) == 4
+    assert queued[3].command == "say"
+    assert queued[3].argument == "笨蛋"
+
+
 

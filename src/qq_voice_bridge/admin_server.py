@@ -10,6 +10,7 @@ from .config import BridgeConfig
 from .models import SessionState
 from .onebot_client import OneBotTransport
 from .settings import AccountMismatchError, AccountSettingsStore
+from .stickers import STICKER_CATEGORIES, StickerStore
 from .worker import BridgeWorker
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,45 @@ ADMIN_HTML = """<!DOCTYPE html>
     th { color: var(--muted); font-weight: 600; }
     code { background: rgba(15, 23, 42, 0.7); padding: 2px 5px; border-radius: 4px; }
     .hidden { display: none; }
+    .sticker-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .sticker-tab {
+      background: rgba(15, 23, 42, 0.55);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .sticker-tab.active {
+      background: rgba(56, 189, 248, 0.18);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    .sticker-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .sticker-item {
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .sticker-item img {
+      width: 92px;
+      height: 92px;
+      object-fit: contain;
+      border-radius: 6px;
+      background: #0b1220;
+    }
+    .sticker-meta { font-size: 11px; color: var(--muted); text-align: center; }
   </style>
 </head>
 <body>
@@ -234,6 +274,40 @@ ADMIN_HTML = """<!DOCTYPE html>
       <div class="msg" id="personaMsg"></div>
     </div>
 
+    <div class="card">
+      <h2>表情包图库（图库为空时自动跳过，上传即生效）</h2>
+      <div class="row" style="margin-bottom: 10px;">
+        <label class="prob-box" style="cursor: pointer;">
+          <input type="checkbox" id="stickerEnabledInput" checked />
+          <span>启用表情包回复</span>
+        </label>
+        <div class="prob-box">
+          <span>触发概率：</span>
+          <input type="range" id="stickerProbRange" min="0" max="100" step="5" value="25" />
+          <strong id="stickerProbLabel">25%</strong>
+        </div>
+        <button id="saveStickerCfgBtn">保存表情包设置</button>
+      </div>
+      <div class="row">
+        <select id="stickerUploadCategory" style="min-width: 150px;">
+          <option value="tsundere">tsundere · 傲娇 / 哼</option>
+          <option value="happy">happy · 开心 / 贴贴</option>
+          <option value="laugh">laugh · 大笑 / 嘲笑</option>
+          <option value="angry">angry · 气鼓鼓 / 炸毛</option>
+          <option value="question">question · 疑惑 / 问号</option>
+          <option value="comfort">comfort · 安慰 / 摸头</option>
+          <option value="sleepy">sleepy · 困了 / 晚安</option>
+        </select>
+        <input type="file" id="stickerFileInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple />
+        <button id="uploadStickerBtn">上传到该分类</button>
+      </div>
+      <div class="msg" id="stickerMsg"></div>
+      <div class="sticker-tabs" id="stickerTabs"></div>
+      <div class="sticker-grid" id="stickerGrid">
+        <div class="sub">暂无表情包，后续随时在此上传 JPG / PNG / GIF / WebP 图片即可。</div>
+      </div>
+    </div>
+
     <div class="card hidden" id="demoCard">
       <h2>本地模拟对话测试（Demo 模式）</h2>
       <div class="row">
@@ -290,6 +364,9 @@ ADMIN_HTML = """<!DOCTYPE html>
     let displayedAccountId = null;
     let lastSavedMode = "text";
     let personaDirty = false;
+    let selectedStickerFilter = "all";
+    let lastStickerSummary = null;
+    let lastStickerKey = "";
 
     const MODE_LABELS = {
       text: "仅文字 (text)",
@@ -392,6 +469,20 @@ ADMIN_HTML = """<!DOCTYPE html>
       if (syncForms || !personaDirty) {
         personaInput.value = data.persona || "";
         personaDirty = false;
+      }
+      if (syncForms) {
+        document.getElementById("stickerEnabledInput").checked = data.sticker_enabled !== false;
+        const spct = Math.round((data.sticker_prob ?? 0.25) * 100);
+        document.getElementById("stickerProbRange").value = String(spct);
+        document.getElementById("stickerProbLabel").textContent = spct + "%";
+      }
+      if (data.stickers) {
+        const key = JSON.stringify(data.stickers.items || {});
+        if (syncForms || key !== lastStickerKey) {
+          lastStickerKey = key;
+          lastStickerSummary = data.stickers;
+          renderStickers();
+        }
       }
       document.getElementById("saveModeBtn").disabled = !displayedAccountId;
 
@@ -521,6 +612,145 @@ ADMIN_HTML = """<!DOCTYPE html>
 
     document.getElementById("clearAllMemoryBtn").addEventListener("click", () => clearMemory(null, null));
 
+    const stickerProbRange = document.getElementById("stickerProbRange");
+    const stickerProbLabel = document.getElementById("stickerProbLabel");
+    stickerProbRange.addEventListener("input", () => {
+      stickerProbLabel.textContent = stickerProbRange.value + "%";
+    });
+
+    function renderStickers() {
+      const summary = lastStickerSummary;
+      if (!summary) return;
+      const cats = summary.categories || {};
+      const counts = summary.counts || {};
+      const itemsByCat = summary.items || {};
+      const tabsEl = document.getElementById("stickerTabs");
+      const gridEl = document.getElementById("stickerGrid");
+
+      const tabHtml = [
+        `<button class="sticker-tab ${selectedStickerFilter === "all" ? "active" : ""}" onclick="setStickerFilter('all')">全部 (${summary.total || 0})</button>`
+      ];
+      for (const [cat, label] of Object.entries(cats)) {
+        tabHtml.push(
+          `<button class="sticker-tab ${selectedStickerFilter === cat ? "active" : ""}" onclick="setStickerFilter('${esc(cat)}')">${esc(label)} (${counts[cat] || 0})</button>`
+        );
+      }
+      tabsEl.innerHTML = tabHtml.join("");
+
+      const flat = [];
+      for (const [cat, list] of Object.entries(itemsByCat)) {
+        if (selectedStickerFilter !== "all" && selectedStickerFilter !== cat) continue;
+        for (const it of (list || [])) flat.push(it);
+      }
+      if (!flat.length) {
+        gridEl.innerHTML = '<div class="sub">该分类暂无表情包，选择图片上传后立刻生效。</div>';
+        return;
+      }
+      gridEl.innerHTML = flat.map(it => {
+        const imgUrl = `/api/stickers/${encodeURIComponent(it.category)}/${encodeURIComponent(it.name)}`;
+        const kb = Math.max(1, Math.round((it.size || 0) / 1024));
+        return `<div class="sticker-item">
+          <img src="${imgUrl}" alt="${esc(it.name)}" loading="lazy" />
+          <div class="sticker-meta">${esc(cats[it.category] || it.category)} · ${kb}KB</div>
+          <button class="danger small" onclick="deleteSticker('${esc(it.category)}','${esc(it.name)}')">删除</button>
+        </div>`;
+      }).join("");
+    }
+
+    function setStickerFilter(cat) {
+      selectedStickerFilter = cat;
+      renderStickers();
+    }
+    window.setStickerFilter = setStickerFilter;
+
+    document.getElementById("saveStickerCfgBtn").addEventListener("click", async () => {
+      const msgEl = document.getElementById("stickerMsg");
+      msgEl.className = "msg";
+      msgEl.textContent = "正在保存表情包设置...";
+      try {
+        const res = await fetch("/api/stickers/settings", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            enabled: document.getElementById("stickerEnabledInput").checked,
+            prob: Number(stickerProbRange.value) / 100.0,
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msgEl.className = "msg err";
+          msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
+          return;
+        }
+        msgEl.className = "msg ok";
+        msgEl.textContent = `已保存：${body.sticker_enabled ? "已启用" : "已关闭"}，概率 ${Math.round(body.sticker_prob * 100)}%`;
+      } catch (err) {
+        msgEl.className = "msg err";
+        msgEl.textContent = "请求异常：" + err;
+      }
+    });
+
+    document.getElementById("uploadStickerBtn").addEventListener("click", async () => {
+      const msgEl = document.getElementById("stickerMsg");
+      const input = document.getElementById("stickerFileInput");
+      const cat = document.getElementById("stickerUploadCategory").value;
+      if (!input.files || !input.files.length) {
+        msgEl.className = "msg err";
+        msgEl.textContent = "请先选择要上传的图片文件。";
+        return;
+      }
+      msgEl.className = "msg";
+      msgEl.textContent = `正在上传 ${input.files.length} 张图片...`;
+      const form = new FormData();
+      form.append("category", cat);
+      for (const f of input.files) form.append("file", f);
+      try {
+        const res = await fetch("/api/stickers/upload", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + tokenInput.value.trim() },
+          body: form,
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msgEl.className = "msg err";
+          msgEl.textContent = `上传失败 (${res.status})：${body.error || "未知错误"}`;
+          return;
+        }
+        input.value = "";
+        lastStickerSummary = body.stickers;
+        lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
+        selectedStickerFilter = cat;
+        renderStickers();
+        const errHint = (body.errors && body.errors.length) ? `（失败 ${body.errors.length} 张：${body.errors.join("; ")}）` : "";
+        msgEl.className = (body.uploaded && body.uploaded.length) ? "msg ok" : "msg err";
+        msgEl.textContent = `已上传 ${(body.uploaded || []).length} 张到 ${cat}${errHint}`;
+      } catch (err) {
+        msgEl.className = "msg err";
+        msgEl.textContent = "上传异常：" + err;
+      }
+    });
+
+    async function deleteSticker(cat, name) {
+      const msgEl = document.getElementById("stickerMsg");
+      msgEl.className = "msg";
+      const res = await fetch(`/api/stickers/${encodeURIComponent(cat)}/${encodeURIComponent(name)}`, {
+        method: "DELETE",
+        headers: { "Authorization": "Bearer " + tokenInput.value.trim() },
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        msgEl.className = "msg err";
+        msgEl.textContent = `删除失败 (${res.status})：${body.error || "未知错误"}`;
+        return;
+      }
+      lastStickerSummary = body.stickers;
+      lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
+      renderStickers();
+      msgEl.className = "msg ok";
+      msgEl.textContent = `已删除 ${name}`;
+    }
+    window.deleteSticker = deleteSticker;
+
     async function sendDemo(text) {
       const msgEl = document.getElementById("demoMsg");
       msgEl.className = "msg";
@@ -569,6 +799,7 @@ class AdminServer:
         transport: OneBotTransport,
         worker: BridgeWorker,
         *,
+        sticker_store: StickerStore | None = None,
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
     ) -> None:
@@ -576,6 +807,7 @@ class AdminServer:
         self._settings = settings
         self._transport = transport
         self._worker = worker
+        self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
         self._demo_messages = demo_messages
         self._runner: web.AppRunner | None = None
@@ -587,12 +819,16 @@ class AdminServer:
         return self._app
 
     def _build_app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(client_max_size=20 * 1024 * 1024)
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_post("/api/mode", self._handle_set_mode)
         app.router.add_post("/api/persona", self._handle_set_persona)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
+        app.router.add_post("/api/stickers/settings", self._handle_set_sticker_settings)
+        app.router.add_post("/api/stickers/upload", self._handle_upload_stickers)
+        app.router.add_get("/api/stickers/{category}/{filename}", self._handle_get_sticker_file)
+        app.router.add_delete("/api/stickers/{category}/{filename}", self._handle_delete_sticker)
         if self._demo_simulate is not None:
             app.router.add_post("/api/demo/simulate", self._handle_demo_simulate)
         return app
@@ -656,6 +892,9 @@ class AdminServer:
             "current_mode": current_mode,
             "occasional_voice_prob": self._settings.get_occasional_voice_prob(),
             "voice_language": self._settings.get_voice_language(),
+            "sticker_enabled": self._settings.get_sticker_enabled(),
+            "sticker_prob": self._settings.get_sticker_prob(),
+            "stickers": self._stickers.summary(),
             "persona": self._settings.get_persona(),
             "natural_chat_enabled": self._config.natural_chat_enabled,
             "account_modes": self._settings.snapshot(),
@@ -797,3 +1036,98 @@ class AdminServer:
 
         result = await self._demo_simulate(text, sender)
         return web.json_response(result)
+
+    async def _handle_set_sticker_settings(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "请求体必须是合法 JSON。"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "请求体必须是 JSON 对象。"}, status=400)
+
+        raw_enabled = body.get("enabled")
+        enabled = bool(raw_enabled) if raw_enabled is not None else None
+        raw_prob = body.get("prob")
+        prob: float | None = None
+        if raw_prob is not None:
+            try:
+                prob = float(raw_prob)
+            except (TypeError, ValueError):
+                return web.json_response({"error": "prob 必须是 0~1 的数字。"}, status=400)
+        try:
+            saved_enabled, saved_prob = self._settings.set_sticker_settings(
+                enabled=enabled, prob=prob
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(
+            {"sticker_enabled": saved_enabled, "sticker_prob": saved_prob}
+        )
+
+    async def _handle_upload_stickers(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        if not request.content_type.startswith("multipart/"):
+            return web.json_response({"error": "请使用 multipart/form-data 上传图片。"}, status=400)
+
+        reader = await request.multipart()
+        category = ""
+        pending_files: list[tuple[str, bytes]] = []
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name == "category":
+                category = (await part.text()).strip().lower()
+            elif part.name == "file":
+                fname = part.filename or "upload"
+                data = await part.read(decode=False)
+                pending_files.append((fname, data))
+
+        if category not in STICKER_CATEGORIES:
+            return web.json_response(
+                {"error": f"无效的表情包分类：{category!r}"}, status=400
+            )
+        if not pending_files:
+            return web.json_response({"error": "未收到任何图片文件。"}, status=400)
+
+        uploaded: list[dict[str, object]] = []
+        errors: list[str] = []
+        for fname, data in pending_files:
+            try:
+                uploaded.append(self._stickers.save_upload(category, fname, data))
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        status = 200 if uploaded else 400
+        return web.json_response(
+            {
+                "uploaded": uploaded,
+                "errors": errors,
+                "stickers": self._stickers.summary(),
+            },
+            status=status,
+        )
+
+    async def _handle_get_sticker_file(self, request: web.Request) -> web.StreamResponse:
+        category = request.match_info.get("category", "")
+        filename = request.match_info.get("filename", "")
+        path = self._stickers.resolve_file(category, filename)
+        if path is None:
+            return web.json_response({"error": "图片不存在。"}, status=404)
+        return web.FileResponse(path)
+
+    async def _handle_delete_sticker(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        category = request.match_info.get("category", "")
+        filename = request.match_info.get("filename", "")
+        deleted = self._stickers.delete(category, filename)
+        if not deleted:
+            return web.json_response({"error": "图片不存在或已删除。"}, status=404)
+        return web.json_response({"deleted": True, "stickers": self._stickers.summary()})

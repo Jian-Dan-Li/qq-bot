@@ -79,6 +79,15 @@ class BridgeConfig:
     group_chime_prob: float = 0.12
     group_chime_min_msgs: int = 5
     bot_trigger_keywords: frozenset[str] = field(default_factory=lambda: frozenset({"哈基米"}))
+    poke_enabled: bool = True
+    poke_cooldown_sec: float = 15.0
+    poke_back_prob: float = 0.35
+    poke_back_cooldown_sec: float = 60.0
+    group_summary_enabled: bool = True
+    group_summary_cooldown_sec: float = 43200.0
+    group_summary_default_count: int = 100
+    group_summary_max_count: int = 300
+    group_summary_buffer_size: int = 300
 
     # LLM & Persona
     llm_provider: str = "gemini"
@@ -99,6 +108,17 @@ class BridgeConfig:
     occasional_voice_prob: float = 0.25
     voice_language: str = "same"
 
+    # Categorized local sticker/meme replies
+    stickers_dir: Path = field(default_factory=lambda: Path("./data/stickers"))
+    sticker_enabled: bool = True
+    sticker_prob: float = 0.25
+    sticker_cooldown_sec: float = 45.0
+
+    # On-demand multimodal vision (Gemini inlineData)
+    vision_enabled: bool = True
+    vision_max_images: int = 2
+    vision_max_bytes: int = 3 * 1024 * 1024
+
     # Multi-turn conversation memory
     memory_file: Path = field(default_factory=lambda: Path("./data/memory.json"))
     memory_max_turns: int = 10
@@ -112,6 +132,7 @@ class BridgeConfig:
     tts_text_lang: str = "zh"
     tts_sample_steps: int = 4
     tts_timeout_sec: float = 60.0
+    tts_emotion_refs_file: Path = field(default_factory=lambda: Path("./data/voice_refs.json"))
 
     # Storage & queue
     outbox_dir: Path = field(default_factory=lambda: Path("./data/outbox"))
@@ -152,6 +173,10 @@ class BridgeConfig:
             raise ValueError("OCCASIONAL_VOICE_PROB must be between 0.0 and 1.0.")
         if not (0.0 <= self.group_chime_prob <= 1.0):
             raise ValueError("GROUP_CHIME_PROB must be between 0.0 and 1.0.")
+        if not (0.0 <= self.poke_back_prob <= 1.0):
+            raise ValueError("POKE_BACK_PROB must be between 0.0 and 1.0.")
+        if not (0.0 <= self.sticker_prob <= 1.0):
+            raise ValueError("STICKER_PROB must be between 0.0 and 1.0.")
         if self.voice_language.lower() not in {"same", "ja"}:
             raise ValueError(
                 f"VOICE_LANGUAGE must be 'same' or 'ja', got {self.voice_language!r}"
@@ -209,6 +234,27 @@ class BridgeConfig:
                 if os.getenv("BOT_TRIGGER_KEYWORDS") is not None
                 else frozenset({"哈基米"})
             ),
+            poke_enabled=_parse_bool(os.getenv("POKE_ENABLED"), True),
+            poke_cooldown_sec=_parse_float(os.getenv("POKE_COOLDOWN_SEC"), 15.0, minimum=0.0),
+            poke_back_prob=_parse_float(
+                os.getenv("POKE_BACK_PROB"), 0.35, minimum=0.0, maximum=1.0
+            ),
+            poke_back_cooldown_sec=_parse_float(
+                os.getenv("POKE_BACK_COOLDOWN_SEC"), 60.0, minimum=0.0
+            ),
+            group_summary_enabled=_parse_bool(os.getenv("GROUP_SUMMARY_ENABLED"), True),
+            group_summary_cooldown_sec=_parse_float(
+                os.getenv("GROUP_SUMMARY_COOLDOWN_SEC"), 43200.0, minimum=0.0
+            ),
+            group_summary_default_count=_parse_int(
+                os.getenv("GROUP_SUMMARY_DEFAULT_COUNT"), 100, minimum=10
+            ),
+            group_summary_max_count=_parse_int(
+                os.getenv("GROUP_SUMMARY_MAX_COUNT"), 300, minimum=20
+            ),
+            group_summary_buffer_size=_parse_int(
+                os.getenv("GROUP_SUMMARY_BUFFER_SIZE"), 300, minimum=50
+            ),
             llm_provider=provider,
             llm_model=llm_model,
             llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
@@ -226,6 +272,21 @@ class BridgeConfig:
                 os.getenv("OCCASIONAL_VOICE_PROB"), 0.25, minimum=0.0, maximum=1.0
             ),
             voice_language=(os.getenv("VOICE_LANGUAGE", "same").strip() or "same").lower(),
+            stickers_dir=Path(
+                os.getenv("STICKERS_DIR", "./data/stickers").strip() or "./data/stickers"
+            ),
+            sticker_enabled=_parse_bool(os.getenv("STICKER_ENABLED"), True),
+            sticker_prob=_parse_float(
+                os.getenv("STICKER_PROB"), 0.25, minimum=0.0, maximum=1.0
+            ),
+            sticker_cooldown_sec=_parse_float(
+                os.getenv("STICKER_COOLDOWN_SEC"), 45.0, minimum=0.0
+            ),
+            vision_enabled=_parse_bool(os.getenv("VISION_ENABLED"), True),
+            vision_max_images=_parse_int(os.getenv("VISION_MAX_IMAGES"), 2, minimum=1),
+            vision_max_bytes=_parse_int(
+                os.getenv("VISION_MAX_BYTES"), 3 * 1024 * 1024, minimum=65536
+            ),
             memory_file=Path(
                 os.getenv("MEMORY_FILE", "./data/memory.json").strip() or "./data/memory.json"
             ),
@@ -238,6 +299,10 @@ class BridgeConfig:
             tts_text_lang=os.getenv("TTS_TEXT_LANG", "zh").strip() or "zh",
             tts_sample_steps=_parse_int(os.getenv("TTS_SAMPLE_STEPS"), 4, minimum=1),
             tts_timeout_sec=_parse_float(os.getenv("TTS_TIMEOUT_SEC"), 60.0, minimum=1.0),
+            tts_emotion_refs_file=Path(
+                os.getenv("TTS_EMOTION_REFS_FILE", "./data/voice_refs.json").strip()
+                or "./data/voice_refs.json"
+            ),
             outbox_dir=Path(os.getenv("OUTBOX_DIR", "./data/outbox").strip() or "./data/outbox"),
             settings_file=Path(
                 os.getenv("SETTINGS_FILE", "./data/account_modes.json").strip()

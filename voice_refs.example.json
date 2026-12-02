@@ -1,0 +1,22 @@
+{
+  "normal": {
+    "ref_audio": "D:/qq-voice/voices/ref_normal.wav",
+    "ref_text": "Replace with the exact transcript of your normal reference clip (3-10s).",
+    "ref_lang": "all_ja"
+  },
+  "intense": {
+    "ref_audio": "D:/qq-voice/voices/ref_intense.wav",
+    "ref_text": "Replace with the exact transcript of your intense/battle reference clip (3-10s).",
+    "ref_lang": "all_ja"
+  },
+  "stern": {
+    "ref_audio": "D:/qq-voice/voices/ref_stern.wav",
+    "ref_text": "Replace with the exact transcript of your stern/serious reference clip (3-10s).",
+    "ref_lang": "all_ja"
+  },
+  "surprised": {
+    "ref_audio": "D:/qq-voice/voices/ref_surprised.wav",
+    "ref_text": "Replace with the exact transcript of your surprised/flustered reference clip (3-10s).",
+    "ref_lang": "all_ja"
+  }
+}

@@ -6,21 +6,24 @@ import random
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable, Sequence
 
 from .config import BridgeConfig
-from .llm_client import LLMError, LLMProviderProtocol
+from .llm_client import LLMError, LLMProviderProtocol, download_images_for_vision
 from .memory import ConversationMemoryStore
-from .models import CommandTask, ReplyMode, SessionState, TaskLogEntry
+from .models import CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
 from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
 from .settings import AccountSettingsStore
-from .tts_client import TTSClientProtocol, TTSError
+from .stickers import StickerStore
+from .tts_client import TTSClientProtocol, TTSError, infer_voice_emotion
 
 logger = logging.getLogger(__name__)
 
 TEXT_BUSY_MESSAGE = "等一下哦，上一条还没回完，稍后再发我～"
 TEXT_LLM_ERROR_MESSAGE = "抱歉，刚才走神没连上大脑，稍后再试试吧。"
 MEMORY_CLEARED_MESSAGE = "好哒，刚才的聊天记忆已经清空啦，我们重新开始聊吧。"
+SUMMARY_EMPTY_MESSAGE = "最近这段时间群里还没有足够的有效文字消息可供总结。"
+SUMMARY_ERROR_MESSAGE = "暂时无法生成群聊总结（上游模型繁忙），请稍后再试。"
 
 
 def _mode_sends_text(mode: ReplyMode) -> bool:
@@ -42,7 +45,9 @@ class BridgeWorker:
         max_logs: int = 100,
         random_fn: Callable[[], float] | None = None,
         crowd_checker: Callable[[str, str, float], bool] | None = None,
-        on_bot_message_sent: Callable[[str], None] | None = None,
+        on_bot_message_sent: Callable[..., None] | None = None,
+        sticker_store: StickerStore | None = None,
+        image_downloader: Callable[[Sequence[str]], Awaitable[list[ImageAttachment]]] | None = None,
     ) -> None:
         self._config = config
         self._settings = settings
@@ -57,6 +62,9 @@ class BridgeWorker:
         self._random = random_fn or random.random
         self._crowd_checker = crowd_checker
         self._on_bot_message_sent = on_bot_message_sent
+        self._stickers = sticker_store
+        self._image_downloader = image_downloader
+        self._sticker_last_sent: dict[str, float] = {}
 
         self._queue: deque[CommandTask] = deque()
         self._queue_event = asyncio.Event()
@@ -108,6 +116,10 @@ class BridgeWorker:
         elapsed_ms = int((time.monotonic() - start_ts) * 1000)
         if task.is_chime_in:
             cmd_label = "主动插话"
+        elif task.command == "poke":
+            cmd_label = "拍一拍"
+        elif task.command == "summary":
+            cmd_label = "群聊总结"
         elif task.command == "chat":
             cmd_label = "对话"
         else:
@@ -285,9 +297,11 @@ class BridgeWorker:
             return True, "voice_only"
         if mode == "both":
             return True, "always_both"
-        # text_mostly: text always, voice on explicit natural request or random probability
+        # text_mostly: text always, voice on /say, explicit natural request, or random probability
         if task.command == "clear":
             return False, "clear_text_only"
+        if task.command == "say":
+            return True, "say_forced_voice"
         if task.wants_voice:
             return True, "user_requested_voice"
         prob = self._settings.get_occasional_voice_prob()
@@ -333,6 +347,100 @@ class BridgeWorker:
                 )
             return
 
+        # 0b. Poke interaction (local tsundere reply pool, zero LLM/TTS cost + optional poke-back)
+        if task.command == "poke":
+            extra = "poke_back" if task.poke_back else "text_only"
+            text_ok = await self._deliver_text(
+                task,
+                task.argument,
+                mode,
+                mode_version,
+                start_ts,
+                stage="send_text",
+                extra_detail=extra,
+            )
+            if text_ok and task.poke_back and hasattr(self._transport, "send_poke"):
+                try:
+                    await self._transport.send_poke(  # type: ignore[attr-defined]
+                        task.chat_type, task.target_id, task.sender_id
+                    )
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="poke_back",
+                        status="ok",
+                        start_ts=start_ts,
+                        detail=f"target={task.sender_id}",
+                    )
+                except (OneBotSendError, OneBotUncertainSendError) as exc:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="poke_back",
+                        status="failed",
+                        start_ts=start_ts,
+                        detail=str(exc),
+                    )
+            if text_ok:
+                await self._maybe_deliver_sticker(
+                    task,
+                    ("tsundere", "angry"),
+                    mode,
+                    mode_version,
+                    start_ts,
+                )
+            return
+
+        # 0c. Objective group chat topic summary (pure text, no voice/sticker, no memory write)
+        if task.command == "summary":
+            if not task.ambient_context:
+                await self._deliver_text(
+                    task,
+                    SUMMARY_EMPTY_MESSAGE,
+                    mode,
+                    mode_version,
+                    start_ts,
+                    stage="summary_empty",
+                )
+                return
+            transcript = "\n".join(task.ambient_context)
+            try:
+                if hasattr(self._llm, "summarize_group_chat"):
+                    digest = await self._llm.summarize_group_chat(  # type: ignore[attr-defined]
+                        transcript, scope_label=task.argument
+                    )
+                else:
+                    digest = await self._llm.generate_reply(transcript)
+            except LLMError as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="summary_llm",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+                await self._deliver_text(
+                    task,
+                    SUMMARY_ERROR_MESSAGE,
+                    mode,
+                    mode_version,
+                    start_ts,
+                    stage="summary_fallback",
+                )
+                return
+            header = f"【群聊省流｜{task.argument}】" if task.argument else "【群聊省流】"
+            await self._deliver_text(
+                task,
+                f"{header}\n{digest}",
+                mode,
+                mode_version,
+                start_ts,
+                stage="send_text",
+                extra_detail=f"msgs={len(task.ambient_context)}",
+            )
+            return
+
         # 1. Decide text vs voice plan upfront so bilingual Japanese voice uses 1 single LLM call
         send_text_flag = _mode_sends_text(mode)
         send_voice_flag, voice_reason = self._should_attach_voice(mode, task)
@@ -343,7 +451,25 @@ class BridgeWorker:
         is_llm_turn = task.command in {"chat", "ask"}
         memory_user_text = ""
         voice_text = ""
+        voice_emotion: str | None = task.voice_emotion or None
+        chosen_sticker: str | None = None
         persona = self._settings.get_persona()
+        avail_emotions: list[str] = (
+            self._tts.available_emotions()  # type: ignore[attr-defined]
+            if (send_voice_flag and hasattr(self._tts, "available_emotions"))
+            else []
+        )
+        avail_stickers: list[str] = (
+            self._stickers.available_categories()
+            if (
+                is_llm_turn
+                and send_text_flag
+                and not send_voice_flag
+                and self._can_send_sticker_now(task)
+                and self._stickers is not None
+            )
+            else []
+        )
 
         if task.command == "ping":
             reply_text = "pong"
@@ -357,9 +483,15 @@ class BridgeWorker:
                     voice_text = await self._llm.translate_to_japanese(  # type: ignore[attr-defined]
                         reply_text, persona=persona
                     )
-                except LLMError:
+                except LLMError as exc:
+                    logger.warning("Japanese translation for /say failed (%s); falling back to raw text.", exc)
                     voice_text = reply_text
                     tts_lang_override = None
+            if send_voice_flag and not voice_emotion and avail_emotions:
+                inferred = infer_voice_emotion(reply_text, avail_emotions)
+                if inferred == "normal" and voice_text != reply_text:
+                    inferred = infer_voice_emotion(voice_text, avail_emotions)
+                voice_emotion = inferred
         else:
             history = self._memory.get_history(task.account_id, task.chat_key)
             if task.chat_type == "group":
@@ -376,21 +508,74 @@ class BridgeWorker:
                     "顺着话题像熟人一样简短自然地插一句嘴或接个梗，一两句话就行）\n"
                     f"{context_block}"
                 )
-            elif task.ambient_context and len(task.ambient_context) > 1:
-                context_block = "\n".join(task.ambient_context[:-1])
-                llm_prompt = f"（群里刚才的上下文：\n{context_block}\n）\n{memory_user_text}"
             else:
-                llm_prompt = memory_user_text
+                prompt_parts: list[str] = []
+                if task.ambient_context and len(task.ambient_context) > 1:
+                    context_block = "\n".join(task.ambient_context[:-1])
+                    prompt_parts.append(f"（群里刚才的上下文：\n{context_block}\n）")
+                if task.quoted_context:
+                    prompt_parts.append(task.quoted_context)
+                prompt_parts.append(memory_user_text)
+                llm_prompt = "\n".join(prompt_parts)
+
+            vision_images: list[ImageAttachment] = []
+            if (
+                task.image_urls
+                and self._config.vision_enabled
+                and self._config.llm_provider.lower() == "gemini"
+            ):
+                if self._image_downloader is not None:
+                    vision_images = await self._image_downloader(task.image_urls)
+                else:
+                    vision_images = await download_images_for_vision(
+                        task.image_urls,
+                        max_images=self._config.vision_max_images,
+                        max_bytes=self._config.vision_max_bytes,
+                    )
+                if not vision_images:
+                    llm_prompt = (
+                        f"{llm_prompt}\n"
+                        "（提示：对方附带或引用了图片，但图片暂时加载失败或超过体积上限，"
+                        "请坦白说明没看清这张图，不要瞎编图片内容。）"
+                    )
 
             try:
                 if use_ja_voice and hasattr(self._llm, "generate_bilingual_ja_reply"):
+                    bi_kwargs: dict[str, object] = {
+                        "history": history,
+                        "persona": persona,
+                    }
+                    if vision_images:
+                        bi_kwargs["images"] = vision_images
+                    if len(avail_emotions) > 1:
+                        bi_kwargs["voice_emotions"] = avail_emotions
                     bilingual = await self._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
                         llm_prompt,
-                        history=history,
-                        persona=persona,
+                        **bi_kwargs,
                     )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
+                    if bilingual.emotion:
+                        voice_emotion = bilingual.emotion
+                    elif avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                elif (avail_stickers or vision_images) and hasattr(
+                    self._llm, "generate_reply_with_sticker"
+                ):
+                    kwargs: dict[str, object] = {
+                        "history": history,
+                        "persona": persona,
+                        "sticker_categories": avail_stickers or None,
+                    }
+                    if vision_images:
+                        kwargs["images"] = vision_images
+                    reply_text, chosen_sticker = await self._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
+                        llm_prompt,
+                        **kwargs,
+                    )
+                    voice_text = reply_text
+                    if send_voice_flag and not voice_emotion and avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
                 else:
                     reply_text = await self._llm.generate_reply(
                         llm_prompt,
@@ -398,6 +583,8 @@ class BridgeWorker:
                         persona=persona,
                     )
                     voice_text = reply_text
+                    if send_voice_flag and not voice_emotion and avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
             except LLMError as exc:
                 self._record_log(
                     task,
@@ -451,7 +638,12 @@ class BridgeWorker:
 
         # 3. Deliver voice when required (voice / both / text_mostly hit)
         if send_voice_flag:
-            detail_tag = f"{voice_reason},lang=ja" if tts_lang_override == "ja" else voice_reason
+            detail_parts = [voice_reason]
+            if tts_lang_override == "ja":
+                detail_parts.append("lang=ja")
+            if voice_emotion:
+                detail_parts.append(f"emo={voice_emotion}")
+            detail_tag = ",".join(detail_parts)
             voice_ok = await self._synthesize_and_deliver_voice(
                 task,
                 voice_text,
@@ -460,9 +652,23 @@ class BridgeWorker:
                 start_ts,
                 extra_detail=detail_tag,
                 text_lang=tts_lang_override,
+                emotion=voice_emotion,
             )
             if voice_ok:
                 delivered_any = True
+        elif delivered_any and avail_stickers:
+            target_cats = (
+                (chosen_sticker,)
+                if chosen_sticker
+                else tuple(avail_stickers)
+            )
+            await self._maybe_deliver_sticker(
+                task,
+                target_cats,
+                mode,
+                mode_version,
+                start_ts,
+            )
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
         if is_llm_turn and delivered_any and memory_user_text:
@@ -478,6 +684,7 @@ class BridgeWorker:
         *,
         extra_detail: str = "",
         text_lang: str | None = None,
+        emotion: str | None = None,
     ) -> bool:
         valid, reason = self._is_task_still_valid(task, mode_version)
         if not valid:
@@ -492,10 +699,12 @@ class BridgeWorker:
             return False
 
         try:
+            tts_kwargs: dict[str, object] = {}
             if text_lang is not None:
-                wav_path = await self._tts.synthesize(reply_text, text_lang=text_lang)
-            else:
-                wav_path = await self._tts.synthesize(reply_text)
+                tts_kwargs["text_lang"] = text_lang
+            if emotion:
+                tts_kwargs["emotion"] = emotion
+            wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
         except TTSError as exc:
             self._record_log(
                 task,
@@ -511,12 +720,18 @@ class BridgeWorker:
             task, wav_path, mode, mode_version, start_ts, extra_detail=extra_detail
         )
 
-    def _notify_sent_receipt(self, receipt: dict[str, object] | None) -> None:
+    def _notify_sent_receipt(
+        self, receipt: dict[str, object] | None, text: str = ""
+    ) -> None:
         if not self._on_bot_message_sent or not isinstance(receipt, dict):
             return
         data = receipt.get("data")
         if isinstance(data, dict) and data.get("message_id") is not None:
-            self._on_bot_message_sent(str(data["message_id"]))
+            mid = str(data["message_id"])
+            try:
+                self._on_bot_message_sent(mid, text)
+            except TypeError:
+                self._on_bot_message_sent(mid)
 
     async def _deliver_text(
         self,
@@ -533,6 +748,7 @@ class BridgeWorker:
         if (
             task.chat_type == "group"
             and not task.is_chime_in
+            and task.command != "summary"
             and stage == "send_text"
             and self._crowd_checker is not None
             and self._crowd_checker(task.target_id, task.sender_id, task.enqueued_monotonic)
@@ -560,7 +776,7 @@ class BridgeWorker:
                     receipt = await self._transport.send_text(
                         task.chat_type, task.target_id, text
                     )
-                self._notify_sent_receipt(receipt)
+                self._notify_sent_receipt(receipt, text)
             except OneBotUncertainSendError as exc:
                 self._record_log(
                     task,
@@ -591,6 +807,82 @@ class BridgeWorker:
             status="ok",
             start_ts=start_ts,
             detail=detail,
+        )
+        return True
+
+    def _sticker_cooldown_key_and_sec(self, task: CommandTask) -> tuple[str, float]:
+        is_vip = (task.chat_type == "private") or (
+            task.sender_id in self._config.effective_group_vip_qq()
+        )
+        if is_vip:
+            cd = min(self._config.sticker_cooldown_sec, self._config.group_cooldown_sec)
+            return f"{task.chat_key}:vip", cd
+        return f"{task.chat_key}:other", self._config.sticker_cooldown_sec
+
+    def _can_send_sticker_now(self, task: CommandTask) -> bool:
+        if self._stickers is None or not self._settings.get_sticker_enabled():
+            return False
+        if not hasattr(self._transport, "send_image"):
+            return False
+        if not self._stickers.has_any():
+            return False
+        cd_key, cd = self._sticker_cooldown_key_and_sec(task)
+        if cd > 0:
+            last = self._sticker_last_sent.get(cd_key)
+            if last is not None and (time.monotonic() - last) < cd:
+                return False
+        return True
+
+    async def _maybe_deliver_sticker(
+        self,
+        task: CommandTask,
+        categories: tuple[str, ...],
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+    ) -> bool:
+        if not self._can_send_sticker_now(task):
+            return False
+        prob = self._settings.get_sticker_prob()
+        if prob <= 0.0 or self._random() >= prob:
+            return False
+        assert self._stickers is not None
+        picked = self._stickers.pick_from_any(
+            categories, task.chat_key, random_fn=self._random
+        )
+        if picked is None:
+            return False
+        chosen_cat, image_path = picked
+
+        async with self._delivery_lock:
+            valid, reason = self._is_task_still_valid(task, mode_version)
+            if not valid:
+                return False
+            try:
+                receipt = await self._transport.send_image(  # type: ignore[attr-defined]
+                    task.chat_type, task.target_id, image_path, as_sticker=True
+                )
+                self._notify_sent_receipt(receipt)
+            except (OneBotSendError, OneBotUncertainSendError) as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="send_sticker",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=f"cat={chosen_cat} err={exc}",
+                )
+                return False
+
+        cd_key, _ = self._sticker_cooldown_key_and_sec(task)
+        self._sticker_last_sent[cd_key] = time.monotonic()
+        self._record_log(
+            task,
+            mode=mode,
+            stage="send_sticker",
+            status="ok",
+            start_ts=start_ts,
+            detail=f"cat={chosen_cat} file={image_path.name}",
         )
         return True
 
