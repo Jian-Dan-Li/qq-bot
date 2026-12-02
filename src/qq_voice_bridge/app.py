@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from .admin_server import AdminServer
+from .config import BridgeConfig
+from .handlers import MessageHandler
+from .llm_client import CloudLLMClient, LLMProviderProtocol
+from .models import ChatType, SessionState, utc_now_iso
+from .onebot_client import OneBotTransport, OneBotWSClient
+from .settings import AccountSettingsStore
+from .tts_client import GPTSoVITSClient, TTSClientProtocol
+from .worker import BridgeWorker
+
+logger = logging.getLogger(__name__)
+
+
+class DemoOneBotTransport:
+    """In-memory mock OneBot transport for testing before LLBot is connected."""
+
+    def __init__(self, account_id: str = "100001", nickname: str = "DemoQQ") -> None:
+        self._state = SessionState(
+            connected=True,
+            authorized=True,
+            account_id=account_id,
+            nickname=nickname,
+            connection_id=f"demo-{uuid.uuid4().hex[:8]}",
+            reason="demo_mode",
+        )
+        self._sent: deque[dict[str, Any]] = deque(maxlen=50)
+
+    @property
+    def session_state(self) -> SessionState:
+        return self._state
+
+    def recent_sent(self) -> list[dict[str, Any]]:
+        return list(reversed(self._sent))
+
+    async def start(self) -> None:
+        logger.info("Demo transport active as QQ %s (%s)", self._state.account_id, self._state.nickname)
+
+    async def stop(self) -> None:
+        return
+
+    async def send_text(
+        self,
+        chat_type: ChatType,
+        target_id: str,
+        text: str,
+        *,
+        at_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        rendered = f"@{at_user_id} {text}" if (chat_type == "group" and at_user_id) else text
+        self._sent.append(
+            {
+                "timestamp": utc_now_iso(),
+                "chat_type": chat_type,
+                "target_id": target_id,
+                "kind": "text",
+                "content": rendered,
+            }
+        )
+        logger.info("[DEMO SEND TEXT] %s:%s -> %s", chat_type, target_id, rendered)
+        return {"status": "ok", "retcode": 0, "data": {"message_id": uuid.uuid4().hex[:8]}}
+
+    async def send_voice(
+        self, chat_type: ChatType, target_id: str, audio_path: Path
+    ) -> dict[str, Any]:
+        self._sent.append(
+            {
+                "timestamp": utc_now_iso(),
+                "chat_type": chat_type,
+                "target_id": target_id,
+                "kind": "record (voice)",
+                "content": str(audio_path),
+            }
+        )
+        logger.info("[DEMO SEND VOICE] %s:%s -> %s", chat_type, target_id, audio_path)
+        return {"status": "ok", "retcode": 0, "data": {"message_id": uuid.uuid4().hex[:8]}}
+
+
+class BridgeApplication:
+    """Composes settings, OneBot client, handlers, worker, and local admin server."""
+
+    def __init__(self, config: BridgeConfig, *, demo_mode: bool = False) -> None:
+        self._demo_mode = demo_mode
+        if demo_mode:
+            demo_allow = config.allowed_private_qq or frozenset({"200002"})
+            demo_token = config.admin_token or "demo-token"
+            config = replace(
+                config,
+                allowed_private_qq=demo_allow,
+                admin_token=demo_token,
+            )
+
+        self._config = config
+        self._settings = AccountSettingsStore(
+            config.settings_file,
+            default_persona=config.bot_persona,
+            default_voice_prob=config.occasional_voice_prob,
+            default_voice_language=config.voice_language,
+        )
+        self._llm: CloudLLMClient = CloudLLMClient(config)
+        self._tts: GPTSoVITSClient = GPTSoVITSClient(config)
+        self._demo_transport: DemoOneBotTransport | None = None
+        self._ws_client: OneBotWSClient | None = None
+
+        self._worker: BridgeWorker
+        self._handler: MessageHandler
+
+        if demo_mode:
+            self._demo_transport = DemoOneBotTransport(
+                account_id=config.expected_self_qq or "100001",
+                nickname="Demo测试号",
+            )
+            transport: OneBotTransport = self._demo_transport
+        else:
+            self._ws_client = OneBotWSClient(
+                config=config,
+                on_event=self._dispatch_event,
+                on_session_change=self._dispatch_session_change,
+            )
+            transport = self._ws_client
+
+        self._worker = BridgeWorker(
+            config=config,
+            settings=self._settings,
+            llm_client=self._llm,
+            tts_client=self._tts,
+            transport=transport,
+        )
+        self._handler = MessageHandler(
+            config=config,
+            enqueue=self._worker.enqueue,
+            on_skip=self._worker.record_skip,
+        )
+        self._worker._crowd_checker = self._handler.should_at_in_group
+        self._worker._on_bot_message_sent = self._handler.record_bot_message_id
+        self._admin = AdminServer(
+            config=config,
+            settings=self._settings,
+            transport=transport,
+            worker=self._worker,
+            demo_simulate=self._simulate_demo_message if demo_mode else None,
+            demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,
+        )
+        self._cleanup_task: asyncio.Task[None] | None = None
+
+    @property
+    def config(self) -> BridgeConfig:
+        return self._config
+
+    async def _dispatch_event(self, event: dict[str, Any], session: SessionState) -> None:
+        await self._handler.handle_event(event, session)
+
+    async def _dispatch_session_change(self, old_state: SessionState, new_state: SessionState) -> None:
+        await self._worker.on_session_change(old_state, new_state)
+
+    async def _simulate_demo_message(self, text: str, sender_id: str) -> dict[str, Any]:
+        assert self._demo_transport is not None
+        session = self._demo_transport.session_state
+        effective_sender = sender_id or next(iter(self._config.allowed_private_qq))
+        event = {
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": session.account_id,
+            "user_id": effective_sender,
+            "message_id": f"demo-{uuid.uuid4().hex[:8]}",
+            "message": [{"type": "text", "data": {"text": text}}],
+        }
+        accepted = await self._handler.handle_event(event, session)
+        return {"accepted": accepted, "sender_id": effective_sender, "text": text}
+
+    async def _periodic_cleanup_loop(self) -> None:
+        while True:
+            try:
+                removed = self._tts.cleanup_expired_files()
+                if removed:
+                    logger.info("Cleaned up %d expired uncertain WAV file(s).", removed)
+            except Exception:
+                logger.exception("Error during periodic outbox cleanup.")
+            await asyncio.sleep(3600)
+
+    async def start(self) -> None:
+        self._config.outbox_dir.mkdir(parents=True, exist_ok=True)
+        await self._worker.start()
+        if self._demo_transport is not None:
+            await self._demo_transport.start()
+        elif self._ws_client is not None:
+            await self._ws_client.start()
+        await self._admin.start()
+        self._cleanup_task = asyncio.create_task(
+            self._periodic_cleanup_loop(), name="outbox-cleanup"
+        )
+
+    async def stop(self) -> None:
+        if self._cleanup_task is not None:
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
+            self._cleanup_task = None
+        await self._admin.stop()
+        if self._ws_client is not None:
+            await self._ws_client.stop()
+        if self._demo_transport is not None:
+            await self._demo_transport.stop()
+        await self._worker.stop()
+        await self._llm.close()
+        await self._tts.close()

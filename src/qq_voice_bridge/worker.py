@@ -1,0 +1,661 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from collections import deque
+from pathlib import Path
+from typing import Callable
+
+from .config import BridgeConfig
+from .llm_client import LLMError, LLMProviderProtocol
+from .memory import ConversationMemoryStore
+from .models import CommandTask, ReplyMode, SessionState, TaskLogEntry
+from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
+from .settings import AccountSettingsStore
+from .tts_client import TTSClientProtocol, TTSError
+
+logger = logging.getLogger(__name__)
+
+TEXT_BUSY_MESSAGE = "等一下哦，上一条还没回完，稍后再发我～"
+TEXT_LLM_ERROR_MESSAGE = "抱歉，刚才走神没连上大脑，稍后再试试吧。"
+MEMORY_CLEARED_MESSAGE = "好哒，刚才的聊天记忆已经清空啦，我们重新开始聊吧。"
+
+
+def _mode_sends_text(mode: ReplyMode) -> bool:
+    return mode in {"text", "both", "text_mostly"}
+
+
+class BridgeWorker:
+    """Serial task worker supporting text/voice/both/text_mostly modes and multi-turn memory."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        settings: AccountSettingsStore,
+        llm_client: LLMProviderProtocol,
+        tts_client: TTSClientProtocol,
+        transport: OneBotTransport,
+        memory: ConversationMemoryStore | None = None,
+        *,
+        max_logs: int = 100,
+        random_fn: Callable[[], float] | None = None,
+        crowd_checker: Callable[[str, str, float], bool] | None = None,
+        on_bot_message_sent: Callable[[str], None] | None = None,
+    ) -> None:
+        self._config = config
+        self._settings = settings
+        self._llm = llm_client
+        self._tts = tts_client
+        self._transport = transport
+        self._memory = memory or ConversationMemoryStore(
+            config.memory_file,
+            max_turns=config.memory_max_turns,
+            ttl_sec=config.memory_ttl_sec,
+        )
+        self._random = random_fn or random.random
+        self._crowd_checker = crowd_checker
+        self._on_bot_message_sent = on_bot_message_sent
+
+        self._queue: deque[CommandTask] = deque()
+        self._queue_event = asyncio.Event()
+        self._delivery_lock = asyncio.Lock()
+        self._runner_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._in_flight: CommandTask | None = None
+        self._logs: deque[TaskLogEntry] = deque(maxlen=max_logs)
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    @property
+    def is_busy(self) -> bool:
+        return self._in_flight is not None
+
+    @property
+    def memory(self) -> ConversationMemoryStore:
+        return self._memory
+
+    def recent_logs(self) -> list[dict[str, object]]:
+        return [entry.to_dict() for entry in reversed(self._logs)]
+
+    def record_skip(self, account_id: str, chat_key: str, stage: str, detail: str) -> None:
+        entry = TaskLogEntry(
+            request_id="-",
+            account_id=account_id,
+            chat_key=chat_key,
+            command="群聊跳过",
+            mode=self._settings.get_mode(account_id),
+            stage=stage,
+            status="skipped",
+            elapsed_ms=0,
+            detail=detail,
+        )
+        self._logs.append(entry)
+
+    def _record_log(
+        self,
+        task: CommandTask,
+        *,
+        mode: str,
+        stage: str,
+        status: str,
+        start_ts: float,
+        detail: str = "",
+    ) -> None:
+        elapsed_ms = int((time.monotonic() - start_ts) * 1000)
+        if task.is_chime_in:
+            cmd_label = "主动插话"
+        elif task.command == "chat":
+            cmd_label = "对话"
+        else:
+            cmd_label = f"/{task.command}"
+        entry = TaskLogEntry(
+            request_id=task.request_id,
+            account_id=task.account_id,
+            chat_key=task.chat_key,
+            command=cmd_label,
+            mode=mode,
+            stage=stage,
+            status=status,
+            elapsed_ms=elapsed_ms,
+            detail=detail,
+        )
+        self._logs.append(entry)
+        logger.info(
+            "req=%s account=%s chat=%s cmd=%s mode=%s stage=%s status=%s elapsed_ms=%d detail=%s",
+            task.request_id,
+            task.account_id,
+            task.chat_key,
+            cmd_label,
+            mode,
+            stage,
+            status,
+            elapsed_ms,
+            detail,
+        )
+
+    async def start(self) -> None:
+        if self._runner_task is not None:
+            return
+        self._stop_event.clear()
+        self._runner_task = asyncio.create_task(self._worker_loop(), name="bridge-worker")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        self._queue_event.set()
+        if self._runner_task is not None:
+            self._runner_task.cancel()
+            try:
+                await self._runner_task
+            except asyncio.CancelledError:
+                pass
+            self._runner_task = None
+
+    async def on_session_change(self, old_state: SessionState, new_state: SessionState) -> None:
+        """Drop pending tasks from previous connections or accounts when switching/disconnecting."""
+        if (
+            old_state.account_id != new_state.account_id
+            or old_state.connection_id != new_state.connection_id
+            or not new_state.authorized
+        ):
+            dropped = self._drop_stale_tasks(new_state)
+            if dropped:
+                logger.info("Dropped %d stale pending task(s) on session change.", dropped)
+
+    def _drop_stale_tasks(self, current: SessionState) -> int:
+        kept: deque[CommandTask] = deque()
+        dropped = 0
+        now = time.monotonic()
+        while self._queue:
+            item = self._queue.popleft()
+            if (
+                current.connected
+                and current.authorized
+                and current.account_id == item.account_id
+                and current.connection_id == item.connection_id
+            ):
+                kept.append(item)
+            else:
+                dropped += 1
+                self._record_log(
+                    item,
+                    mode=self._settings.get_mode(item.account_id),
+                    stage="queue",
+                    status="cancelled",
+                    start_ts=now,
+                    detail="dropped_on_account_or_connection_change",
+                )
+        self._queue = kept
+        return dropped
+
+    async def enqueue(self, task: CommandTask) -> bool:
+        now = time.monotonic()
+        mode = self._settings.get_mode(task.account_id)
+        is_vip = task.sender_id in self._config.effective_group_vip_qq()
+        queue_cap = self._config.max_pending_queue + (2 if is_vip else 0)
+
+        # Capacity: 1 running + max_pending_queue waiting (VIP gets 2 reserved slots).
+        if self._in_flight is not None and len(self._queue) >= queue_cap:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="queue",
+                status="rejected_busy",
+                start_ts=now,
+                detail=f"pending={len(self._queue)}/{queue_cap}",
+            )
+            if _mode_sends_text(mode):
+                asyncio.create_task(self._send_busy_text_notice(task, now))
+            return False
+
+        self._queue.append(task)
+        self._queue_event.set()
+        return True
+
+    async def _send_busy_text_notice(self, task: CommandTask, start_ts: float) -> None:
+        async with self._delivery_lock:
+            session = self._transport.session_state
+            if (
+                not session.connected
+                or not session.authorized
+                or session.account_id != task.account_id
+                or session.connection_id != task.connection_id
+            ):
+                return
+            if not _mode_sends_text(self._settings.get_mode(task.account_id)):
+                return
+            try:
+                await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
+            except Exception as exc:
+                self._record_log(
+                    task,
+                    mode=self._settings.get_mode(task.account_id),
+                    stage="busy_notice",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+
+    async def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._queue:
+                self._queue_event.clear()
+                await self._queue_event.wait()
+                continue
+
+            task = self._queue.popleft()
+            self._in_flight = task
+            try:
+                await self.process_one(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Unexpected error processing task %s", task.request_id)
+                self._record_log(
+                    task,
+                    mode=self._settings.get_mode(task.account_id),
+                    stage="worker",
+                    status="failed",
+                    start_ts=time.monotonic(),
+                    detail=str(exc),
+                )
+            finally:
+                self._in_flight = None
+
+    def _is_task_still_valid(self, task: CommandTask, expected_mode_version: int) -> tuple[bool, str]:
+        session = self._transport.session_state
+        if not session.connected or not session.authorized:
+            return False, "session_disconnected_or_unauthorized"
+        if session.account_id != task.account_id:
+            return False, "account_switched"
+        if session.connection_id != task.connection_id:
+            return False, "connection_changed"
+        current_version = self._settings.get_version(task.account_id)
+        if current_version != expected_mode_version:
+            return False, "mode_switched_during_processing"
+        return True, ""
+
+    def _should_attach_voice(self, mode: ReplyMode, task: CommandTask) -> tuple[bool, str]:
+        if mode == "text":
+            return False, "text_only"
+        if mode == "voice":
+            return True, "voice_only"
+        if mode == "both":
+            return True, "always_both"
+        # text_mostly: text always, voice on explicit natural request or random probability
+        if task.command == "clear":
+            return False, "clear_text_only"
+        if task.wants_voice:
+            return True, "user_requested_voice"
+        prob = self._settings.get_occasional_voice_prob()
+        if prob <= 0.0:
+            return False, "prob_zero"
+        roll = self._random()
+        if roll < prob:
+            return True, f"prob_hit({roll:.2f}<{prob:.2f})"
+        return False, f"prob_skip({roll:.2f}>={prob:.2f})"
+
+    async def process_one(self, task: CommandTask) -> None:
+        start_ts = time.monotonic()
+        mode, mode_version = self._settings.get_mode_and_version(task.account_id)
+
+        valid, reason = self._is_task_still_valid(task, mode_version)
+        if not valid:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="start",
+                status="cancelled",
+                start_ts=start_ts,
+                detail=reason,
+            )
+            return
+
+        # 0. Memory clear command
+        if task.command == "clear":
+            cleared = self._memory.clear_chat(task.account_id, task.chat_key)
+            if mode == "voice":
+                await self._synthesize_and_deliver_voice(
+                    task, MEMORY_CLEARED_MESSAGE, mode, mode_version, start_ts
+                )
+            else:
+                await self._deliver_text(
+                    task,
+                    MEMORY_CLEARED_MESSAGE,
+                    mode,
+                    mode_version,
+                    start_ts,
+                    stage="clear_memory",
+                    extra_detail=f"cleared={cleared}",
+                )
+            return
+
+        # 1. Decide text vs voice plan upfront so bilingual Japanese voice uses 1 single LLM call
+        send_text_flag = _mode_sends_text(mode)
+        send_voice_flag, voice_reason = self._should_attach_voice(mode, task)
+        voice_lang = self._settings.get_voice_language()
+        use_ja_voice = send_voice_flag and voice_lang == "ja"
+        tts_lang_override: str | None = "ja" if use_ja_voice else None
+
+        is_llm_turn = task.command in {"chat", "ask"}
+        memory_user_text = ""
+        voice_text = ""
+        persona = self._settings.get_persona()
+
+        if task.command == "ping":
+            reply_text = "pong"
+            voice_text = "pong"
+            tts_lang_override = None
+        elif task.command == "say":
+            reply_text = task.argument
+            voice_text = task.argument
+            if use_ja_voice and hasattr(self._llm, "translate_to_japanese"):
+                try:
+                    voice_text = await self._llm.translate_to_japanese(  # type: ignore[attr-defined]
+                        reply_text, persona=persona
+                    )
+                except LLMError:
+                    voice_text = reply_text
+                    tts_lang_override = None
+        else:
+            history = self._memory.get_history(task.account_id, task.chat_key)
+            if task.chat_type == "group":
+                suffix = task.sender_id[-4:] if len(task.sender_id) >= 4 else (task.sender_id or "")
+                speaker_tag = f"群友#{suffix}" if suffix else "群友"
+                memory_user_text = f"[{speaker_tag}]: {task.argument}"
+            else:
+                memory_user_text = task.argument
+
+            if task.is_chime_in and task.ambient_context:
+                context_block = "\n".join(task.ambient_context)
+                llm_prompt = (
+                    "（下面是群里大家刚聊的几句话，没人专门艾特你，你路过听见了，"
+                    "顺着话题像熟人一样简短自然地插一句嘴或接个梗，一两句话就行）\n"
+                    f"{context_block}"
+                )
+            elif task.ambient_context and len(task.ambient_context) > 1:
+                context_block = "\n".join(task.ambient_context[:-1])
+                llm_prompt = f"（群里刚才的上下文：\n{context_block}\n）\n{memory_user_text}"
+            else:
+                llm_prompt = memory_user_text
+
+            try:
+                if use_ja_voice and hasattr(self._llm, "generate_bilingual_ja_reply"):
+                    bilingual = await self._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
+                        llm_prompt,
+                        history=history,
+                        persona=persona,
+                    )
+                    reply_text = bilingual.text
+                    voice_text = bilingual.voice_text
+                else:
+                    reply_text = await self._llm.generate_reply(
+                        llm_prompt,
+                        history=history,
+                        persona=persona,
+                    )
+                    voice_text = reply_text
+            except LLMError as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="llm",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+                if _mode_sends_text(mode):
+                    await self._deliver_text(
+                        task,
+                        TEXT_LLM_ERROR_MESSAGE,
+                        mode,
+                        mode_version,
+                        start_ts,
+                        stage="llm_fallback",
+                    )
+                return
+
+        # Re-check validity before delivery / TTS
+        valid, reason = self._is_task_still_valid(task, mode_version)
+        if not valid:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="pre_delivery_check",
+                status="cancelled",
+                start_ts=start_ts,
+                detail=reason,
+            )
+            return
+
+        delivered_any = False
+
+        # 2. Deliver text first when mode includes text (text / both / text_mostly)
+        if send_text_flag:
+            text_ok = await self._deliver_text(
+                task,
+                reply_text,
+                mode,
+                mode_version,
+                start_ts,
+                stage="send_text",
+                extra_detail=f"voice={voice_reason}" if mode == "text_mostly" else "",
+            )
+            if text_ok:
+                delivered_any = True
+            elif mode == "text":
+                return
+
+        # 3. Deliver voice when required (voice / both / text_mostly hit)
+        if send_voice_flag:
+            detail_tag = f"{voice_reason},lang=ja" if tts_lang_override == "ja" else voice_reason
+            voice_ok = await self._synthesize_and_deliver_voice(
+                task,
+                voice_text,
+                mode,
+                mode_version,
+                start_ts,
+                extra_detail=detail_tag,
+                text_lang=tts_lang_override,
+            )
+            if voice_ok:
+                delivered_any = True
+
+        # 4. Commit turn to multi-turn memory once at least one reply succeeded
+        if is_llm_turn and delivered_any and memory_user_text:
+            self._memory.append_turn(task.account_id, task.chat_key, memory_user_text, reply_text)
+
+    async def _synthesize_and_deliver_voice(
+        self,
+        task: CommandTask,
+        reply_text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        extra_detail: str = "",
+        text_lang: str | None = None,
+    ) -> bool:
+        valid, reason = self._is_task_still_valid(task, mode_version)
+        if not valid:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="pre_tts_check",
+                status="cancelled",
+                start_ts=start_ts,
+                detail=reason,
+            )
+            return False
+
+        try:
+            if text_lang is not None:
+                wav_path = await self._tts.synthesize(reply_text, text_lang=text_lang)
+            else:
+                wav_path = await self._tts.synthesize(reply_text)
+        except TTSError as exc:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="tts",
+                status="failed",
+                start_ts=start_ts,
+                detail=str(exc),
+            )
+            return False
+
+        return await self._deliver_voice(
+            task, wav_path, mode, mode_version, start_ts, extra_detail=extra_detail
+        )
+
+    def _notify_sent_receipt(self, receipt: dict[str, object] | None) -> None:
+        if not self._on_bot_message_sent or not isinstance(receipt, dict):
+            return
+        data = receipt.get("data")
+        if isinstance(data, dict) and data.get("message_id") is not None:
+            self._on_bot_message_sent(str(data["message_id"]))
+
+    async def _deliver_text(
+        self,
+        task: CommandTask,
+        text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        stage: str,
+        extra_detail: str = "",
+    ) -> bool:
+        at_user_id: str | None = None
+        if (
+            task.chat_type == "group"
+            and not task.is_chime_in
+            and stage == "send_text"
+            and self._crowd_checker is not None
+            and self._crowd_checker(task.target_id, task.sender_id, task.enqueued_monotonic)
+        ):
+            at_user_id = task.sender_id
+
+        async with self._delivery_lock:
+            valid, reason = self._is_task_still_valid(task, mode_version)
+            if not valid:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="pre_send_check",
+                    status="cancelled",
+                    start_ts=start_ts,
+                    detail=reason,
+                )
+                return False
+            try:
+                if at_user_id is not None:
+                    receipt = await self._transport.send_text(
+                        task.chat_type, task.target_id, text, at_user_id=at_user_id
+                    )
+                else:
+                    receipt = await self._transport.send_text(
+                        task.chat_type, task.target_id, text
+                    )
+                self._notify_sent_receipt(receipt)
+            except OneBotUncertainSendError as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage=stage,
+                    status="send_uncertain",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+                return False
+            except OneBotSendError as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage=stage,
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+                return False
+
+        at_note = ",@sender" if at_user_id else ""
+        detail = f"chars={len(text)}{at_note}" + (f" ({extra_detail})" if extra_detail else "")
+        self._record_log(
+            task,
+            mode=mode,
+            stage=stage,
+            status="ok",
+            start_ts=start_ts,
+            detail=detail,
+        )
+        return True
+
+    async def _deliver_voice(
+        self,
+        task: CommandTask,
+        wav_path: Path,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        extra_detail: str = "",
+    ) -> bool:
+        should_cleanup = True
+        try:
+            async with self._delivery_lock:
+                valid, reason = self._is_task_still_valid(task, mode_version)
+                if not valid:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="pre_send_check",
+                        status="cancelled",
+                        start_ts=start_ts,
+                        detail=reason,
+                    )
+                    return False
+
+                try:
+                    receipt = await self._transport.send_voice(
+                        task.chat_type, task.target_id, wav_path
+                    )
+                    self._notify_sent_receipt(receipt)
+                except OneBotUncertainSendError as exc:
+                    should_cleanup = False
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="send_voice",
+                        status="send_uncertain",
+                        start_ts=start_ts,
+                        detail=f"{exc}; kept_file={wav_path}",
+                    )
+                    return False
+                except OneBotSendError as exc:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="send_voice",
+                        status="failed",
+                        start_ts=start_ts,
+                        detail=str(exc),
+                    )
+                    return False
+
+            detail = f"file={wav_path.name}" + (f" ({extra_detail})" if extra_detail else "")
+            self._record_log(
+                task,
+                mode=mode,
+                stage="send_voice",
+                status="ok",
+                start_ts=start_ts,
+                detail=detail,
+            )
+            return True
+        finally:
+            if should_cleanup:
+                self._tts.cleanup_file(wav_path)

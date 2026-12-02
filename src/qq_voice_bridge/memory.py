@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Literal, cast
+
+from .models import ChatMessage, utc_now_iso
+
+
+class ConversationMemoryStore:
+    """Persists bounded per-(account, chat) multi-turn conversation history with TTL."""
+
+    def __init__(
+        self,
+        memory_path: Path,
+        *,
+        max_turns: int = 10,
+        ttl_sec: int = 7200,
+    ) -> None:
+        self._path = memory_path
+        self._max_messages = max(2, max_turns * 2)
+        self._ttl_sec = max(60, ttl_sec)
+        self._lock = threading.RLock()
+        self._sessions: dict[str, list[dict[str, Any]]] = {}
+        self._load()
+
+    @staticmethod
+    def _session_key(account_id: str, chat_key: str) -> str:
+        return f"{account_id.strip()}:{chat_key.strip()}"
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self._path.exists():
+                self._sessions = {}
+                return
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+            except Exception:
+                self._sessions = {}
+                return
+            if not isinstance(raw, dict):
+                self._sessions = {}
+                return
+            sessions = raw.get("sessions", {})
+            if not isinstance(sessions, dict):
+                self._sessions = {}
+                return
+            parsed: dict[str, list[dict[str, Any]]] = {}
+            for key, items in sessions.items():
+                if not isinstance(items, list):
+                    continue
+                clean_items = [
+                    {
+                        "role": item["role"],
+                        "content": str(item["content"]),
+                        "ts": float(item.get("ts", time.time())),
+                        "timestamp": str(item.get("timestamp", utc_now_iso())),
+                    }
+                    for item in items
+                    if isinstance(item, dict)
+                    and item.get("role") in {"user", "assistant"}
+                    and isinstance(item.get("content"), str)
+                    and item["content"].strip()
+                ]
+                if clean_items:
+                    parsed[str(key)] = clean_items[-self._max_messages :]
+            self._sessions = parsed
+            self._prune_expired_locked(time.time())
+
+    def _prune_expired_locked(self, now: float) -> bool:
+        changed = False
+        cutoff = now - self._ttl_sec
+        for key in list(self._sessions.keys()):
+            items = self._sessions[key]
+            kept = [m for m in items if float(m.get("ts", 0.0)) >= cutoff]
+            if len(kept) != len(items):
+                changed = True
+            if kept:
+                self._sessions[key] = kept[-self._max_messages :]
+            else:
+                del self._sessions[key]
+                changed = True
+        return changed
+
+    def get_history(self, account_id: str, chat_key: str) -> list[ChatMessage]:
+        key = self._session_key(account_id, chat_key)
+        with self._lock:
+            self._prune_expired_locked(time.time())
+            items = self._sessions.get(key, [])
+            return [
+                ChatMessage(
+                    role=cast(Literal["user", "assistant"], item["role"]),
+                    content=str(item["content"]),
+                    timestamp=str(item.get("timestamp", "")),
+                )
+                for item in items
+            ]
+
+    def append_turn(
+        self,
+        account_id: str,
+        chat_key: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> None:
+        u = user_text.strip()
+        a = assistant_text.strip()
+        if not u or not a:
+            return
+
+        key = self._session_key(account_id, chat_key)
+        now = time.time()
+        ts_str = utc_now_iso()
+        with self._lock:
+            self._prune_expired_locked(now)
+            items = list(self._sessions.get(key, []))
+            items.append({"role": "user", "content": u, "ts": now, "timestamp": ts_str})
+            items.append({"role": "assistant", "content": a, "ts": now, "timestamp": ts_str})
+            self._sessions[key] = items[-self._max_messages :]
+            self._write_atomic_locked()
+
+    def clear_chat(self, account_id: str, chat_key: str) -> int:
+        key = self._session_key(account_id, chat_key)
+        with self._lock:
+            removed = len(self._sessions.pop(key, []))
+            if removed:
+                self._write_atomic_locked()
+            return removed
+
+    def clear_all(self, account_id: str | None = None) -> int:
+        with self._lock:
+            removed = 0
+            if account_id is None:
+                for items in self._sessions.values():
+                    removed += len(items)
+                self._sessions.clear()
+            else:
+                prefix = f"{account_id.strip()}:"
+                for key in list(self._sessions.keys()):
+                    if key.startswith(prefix):
+                        removed += len(self._sessions.pop(key))
+            if removed:
+                self._write_atomic_locked()
+            return removed
+
+    def summary(self, account_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            self._prune_expired_locked(time.time())
+            rows: list[dict[str, Any]] = []
+            prefix = f"{account_id.strip()}:" if account_id else None
+            for key, items in self._sessions.items():
+                if prefix and not key.startswith(prefix):
+                    continue
+                acct, _, chat_key = key.partition(":")
+                last = items[-1]
+                rows.append(
+                    {
+                        "account_id": acct,
+                        "chat_key": chat_key,
+                        "messages": len(items),
+                        "turns": len(items) // 2,
+                        "last_timestamp": last.get("timestamp", ""),
+                        "last_preview": str(last.get("content", ""))[:50],
+                    }
+                )
+            rows.sort(key=lambda r: str(r["last_timestamp"]), reverse=True)
+            return rows
+
+    def _write_atomic_locked(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"sessions": self._sessions}, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self._path.name}.",
+            suffix=".tmp",
+            dir=str(self._path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._path)
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise

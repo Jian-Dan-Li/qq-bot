@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local secrets & runtime data
+.env
+.env.*
+!.env.example
+data/
+*.wav
+*.log
+
+# Personal server docs & local shortcuts (contain private IP / SSH alias / local paths)
+WINDOWS_SSH_SCP_DEPLOY_GUIDE.md
+deploy-easy.ps1
+open-easy-console.bat
+open-easy-with-local-tts.bat

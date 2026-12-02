@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+def _parse_id_set(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_int(raw: str | None, default: int, *, minimum: int = 1) -> int:
+    if raw is None or not raw.strip():
+        return default
+    value = int(raw.strip())
+    if value < minimum:
+        raise ValueError(f"Expected integer >= {minimum}, got {value}")
+    return value
+
+
+def _parse_float(
+    raw: str | None,
+    default: float,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float:
+    if raw is None or not raw.strip():
+        return default
+    value = float(raw.strip())
+    if value < minimum:
+        raise ValueError(f"Expected float >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"Expected float <= {maximum}, got {value}")
+    return value
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+DEFAULT_PERSONA = (
+    "你叫哈基米，是一个活泼、温柔又有点俏皮的聊天伙伴。"
+    "平时像真实朋友一样在 QQ 里自然聊天，口语化、简短接地气，不要像客服或百科全书。"
+)
+
+
+@dataclass(frozen=True)
+class BridgeConfig:
+    # OneBot 11
+    onebot_ws_url: str = "ws://127.0.0.1:3001"
+    onebot_token: str = ""
+    expected_self_qq: str = ""
+    onebot_action_timeout_sec: float = 15.0
+    onebot_reconnect_delay_sec: float = 3.0
+
+    # Access allowlists & conversation behavior
+    allowed_private_qq: frozenset[str] = field(default_factory=frozenset)
+    allowed_group_ids: frozenset[str] = field(default_factory=frozenset)
+    group_vip_qq: frozenset[str] = field(default_factory=frozenset)
+    natural_chat_enabled: bool = True
+    group_cooldown_sec: float = 3.0
+    group_other_cooldown_sec: float = 25.0
+    group_at_crowd_window_sec: float = 45.0
+    group_at_min_speakers: int = 2
+    group_chime_enabled: bool = True
+    group_chime_cooldown_sec: float = 300.0
+    group_chime_prob: float = 0.12
+    group_chime_min_msgs: int = 5
+    bot_trigger_keywords: frozenset[str] = field(default_factory=lambda: frozenset({"哈基米"}))
+
+    # LLM & Persona
+    llm_provider: str = "gemini"
+    llm_model: str = "gemini-2.5-flash"
+    llm_fallback_model: str = ""
+    gemini_api_key: str = ""
+    openai_api_key: str = ""
+    deepseek_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    openai_base_url: str = "https://api.openai.com"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    cf_aig_token: str = ""
+    llm_timeout_sec: float = 30.0
+    max_reply_chars: int = 100
+    bot_persona: str = DEFAULT_PERSONA
+
+    # Hybrid voice behavior
+    occasional_voice_prob: float = 0.25
+    voice_language: str = "same"
+
+    # Multi-turn conversation memory
+    memory_file: Path = field(default_factory=lambda: Path("./data/memory.json"))
+    memory_max_turns: int = 10
+    memory_ttl_sec: int = 7200
+
+    # GPT-SoVITS V5 Turbo (/tts)
+    tts_url: str = "http://127.0.0.1:9880/tts"
+    tts_ref_audio: str = ""
+    tts_ref_text: str = ""
+    tts_ref_lang: str = "zh"
+    tts_text_lang: str = "zh"
+    tts_sample_steps: int = 4
+    tts_timeout_sec: float = 60.0
+
+    # Storage & queue
+    outbox_dir: Path = field(default_factory=lambda: Path("./data/outbox"))
+    settings_file: Path = field(default_factory=lambda: Path("./data/account_modes.json"))
+    max_pending_queue: int = 2
+    dedup_ttl_sec: int = 3600
+    uncertain_file_retention_sec: int = 86400
+
+    # Local admin server
+    admin_host: str = "127.0.0.1"
+    admin_port: int = 8787
+    admin_token: str = ""
+
+    def effective_group_vip_qq(self) -> frozenset[str]:
+        return self.allowed_private_qq | self.group_vip_qq
+
+    def active_llm_api_key(self) -> str:
+        provider = self.llm_provider.lower()
+        if provider == "gemini":
+            return self.gemini_api_key
+        if provider == "openai":
+            return self.openai_api_key
+        if provider == "deepseek":
+            return self.deepseek_api_key
+        raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
+
+    def validate(self) -> None:
+        provider = self.llm_provider.lower()
+        if provider not in {"gemini", "openai", "deepseek"}:
+            raise ValueError(
+                f"LLM_PROVIDER must be 'gemini', 'openai', or 'deepseek', got {self.llm_provider!r}"
+            )
+        if self.admin_host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(
+                f"ADMIN_HOST must bind to loopback (127.0.0.1/localhost/::1), got {self.admin_host!r}"
+            )
+        if not (0.0 <= self.occasional_voice_prob <= 1.0):
+            raise ValueError("OCCASIONAL_VOICE_PROB must be between 0.0 and 1.0.")
+        if not (0.0 <= self.group_chime_prob <= 1.0):
+            raise ValueError("GROUP_CHIME_PROB must be between 0.0 and 1.0.")
+        if self.voice_language.lower() not in {"same", "ja"}:
+            raise ValueError(
+                f"VOICE_LANGUAGE must be 'same' or 'ja', got {self.voice_language!r}"
+            )
+
+    @classmethod
+    def from_env(cls, env_file: str | Path | None = None) -> BridgeConfig:
+        if env_file is not None:
+            load_dotenv(dotenv_path=env_file, override=False)
+        else:
+            load_dotenv(override=False)
+
+        provider = (os.getenv("LLM_PROVIDER", "gemini").strip() or "gemini").lower()
+        default_models = {
+            "gemini": "gemini-2.5-flash",
+            "openai": "gpt-4o-mini",
+            "deepseek": "deepseek-chat",
+        }
+        llm_model = os.getenv("LLM_MODEL", "").strip() or default_models.get(
+            provider, "gemini-2.5-flash"
+        )
+        gemini_base = os.getenv("GEMINI_BASE_URL", "").strip() or "https://generativelanguage.googleapis.com"
+        openai_base = os.getenv("OPENAI_BASE_URL", "").strip() or "https://api.openai.com"
+        deepseek_base = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
+        persona = os.getenv("BOT_PERSONA", "").strip() or DEFAULT_PERSONA
+
+        cfg = cls(
+            onebot_ws_url=os.getenv("ONEBOT_WS_URL", "ws://127.0.0.1:3001").strip(),
+            onebot_token=os.getenv("ONEBOT_TOKEN", "").strip(),
+            expected_self_qq=os.getenv("EXPECTED_SELF_QQ", "").strip(),
+            onebot_action_timeout_sec=_parse_float(os.getenv("ONEBOT_ACTION_TIMEOUT_SEC"), 15.0, minimum=0.1),
+            onebot_reconnect_delay_sec=_parse_float(os.getenv("ONEBOT_RECONNECT_DELAY_SEC"), 3.0, minimum=0.1),
+            allowed_private_qq=_parse_id_set(os.getenv("ALLOWED_PRIVATE_QQ")),
+            allowed_group_ids=_parse_id_set(os.getenv("ALLOWED_GROUP_IDS")),
+            group_vip_qq=_parse_id_set(os.getenv("GROUP_VIP_QQ")),
+            natural_chat_enabled=_parse_bool(os.getenv("NATURAL_CHAT_ENABLED"), True),
+            group_cooldown_sec=_parse_float(os.getenv("GROUP_COOLDOWN_SEC"), 3.0, minimum=0.0),
+            group_other_cooldown_sec=_parse_float(
+                os.getenv("GROUP_OTHER_COOLDOWN_SEC"), 25.0, minimum=0.0
+            ),
+            group_at_crowd_window_sec=_parse_float(
+                os.getenv("GROUP_AT_CROWD_WINDOW_SEC"), 45.0, minimum=0.0
+            ),
+            group_at_min_speakers=_parse_int(os.getenv("GROUP_AT_MIN_SPEAKERS"), 2, minimum=0),
+            group_chime_enabled=_parse_bool(os.getenv("GROUP_CHIME_ENABLED"), True),
+            group_chime_cooldown_sec=_parse_float(
+                os.getenv("GROUP_CHIME_COOLDOWN_SEC"), 300.0, minimum=0.0
+            ),
+            group_chime_prob=_parse_float(
+                os.getenv("GROUP_CHIME_PROB"), 0.12, minimum=0.0, maximum=1.0
+            ),
+            group_chime_min_msgs=_parse_int(os.getenv("GROUP_CHIME_MIN_MSGS"), 5, minimum=1),
+            bot_trigger_keywords=(
+                _parse_id_set(os.getenv("BOT_TRIGGER_KEYWORDS"))
+                if os.getenv("BOT_TRIGGER_KEYWORDS") is not None
+                else frozenset({"哈基米"})
+            ),
+            llm_provider=provider,
+            llm_model=llm_model,
+            llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+            gemini_base_url=gemini_base.rstrip("/"),
+            openai_base_url=openai_base.rstrip("/"),
+            deepseek_base_url=deepseek_base.rstrip("/"),
+            cf_aig_token=os.getenv("CF_AIG_TOKEN", "").strip(),
+            llm_timeout_sec=_parse_float(os.getenv("LLM_TIMEOUT_SEC"), 30.0, minimum=1.0),
+            max_reply_chars=_parse_int(os.getenv("MAX_REPLY_CHARS"), 100, minimum=20),
+            bot_persona=persona,
+            occasional_voice_prob=_parse_float(
+                os.getenv("OCCASIONAL_VOICE_PROB"), 0.25, minimum=0.0, maximum=1.0
+            ),
+            voice_language=(os.getenv("VOICE_LANGUAGE", "same").strip() or "same").lower(),
+            memory_file=Path(
+                os.getenv("MEMORY_FILE", "./data/memory.json").strip() or "./data/memory.json"
+            ),
+            memory_max_turns=_parse_int(os.getenv("MEMORY_MAX_TURNS"), 10, minimum=1),
+            memory_ttl_sec=_parse_int(os.getenv("MEMORY_TTL_SEC"), 7200, minimum=60),
+            tts_url=os.getenv("TTS_URL", "http://127.0.0.1:9880/tts").strip(),
+            tts_ref_audio=os.getenv("TTS_REF_AUDIO", "").strip(),
+            tts_ref_text=os.getenv("TTS_REF_TEXT", "").strip(),
+            tts_ref_lang=os.getenv("TTS_REF_LANG", "zh").strip() or "zh",
+            tts_text_lang=os.getenv("TTS_TEXT_LANG", "zh").strip() or "zh",
+            tts_sample_steps=_parse_int(os.getenv("TTS_SAMPLE_STEPS"), 4, minimum=1),
+            tts_timeout_sec=_parse_float(os.getenv("TTS_TIMEOUT_SEC"), 60.0, minimum=1.0),
+            outbox_dir=Path(os.getenv("OUTBOX_DIR", "./data/outbox").strip() or "./data/outbox"),
+            settings_file=Path(
+                os.getenv("SETTINGS_FILE", "./data/account_modes.json").strip()
+                or "./data/account_modes.json"
+            ),
+            max_pending_queue=_parse_int(os.getenv("MAX_PENDING_QUEUE"), 2, minimum=0),
+            dedup_ttl_sec=_parse_int(os.getenv("DEDUP_TTL_SEC"), 3600, minimum=10),
+            uncertain_file_retention_sec=_parse_int(
+                os.getenv("UNCERTAIN_FILE_RETENTION_SEC"), 86400, minimum=60
+            ),
+            admin_host=os.getenv("ADMIN_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            admin_port=_parse_int(os.getenv("ADMIN_PORT"), 8787, minimum=1),
+            admin_token=os.getenv("ADMIN_TOKEN", "").strip(),
+        )
+        cfg.validate()
+        return cfg

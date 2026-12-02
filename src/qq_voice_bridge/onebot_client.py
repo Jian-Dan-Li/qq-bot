@@ -1,0 +1,315 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Protocol
+
+import aiohttp
+
+from .config import BridgeConfig
+from .models import ChatType, SessionState
+
+logger = logging.getLogger(__name__)
+
+
+class OneBotSendError(RuntimeError):
+    """Definite failure when calling an OneBot action."""
+
+
+class OneBotUncertainSendError(RuntimeError):
+    """Action frame was transmitted, but receipt timed out or WS closed before confirmation."""
+
+
+class OneBotTransport(Protocol):
+    @property
+    def session_state(self) -> SessionState: ...
+
+    async def send_text(
+        self,
+        chat_type: ChatType,
+        target_id: str,
+        text: str,
+        *,
+        at_user_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def send_voice(
+        self, chat_type: ChatType, target_id: str, audio_path: Path
+    ) -> dict[str, Any]: ...
+
+
+EventCallback = Callable[[dict[str, Any], SessionState], Awaitable[None]]
+SessionCallback = Callable[[SessionState, SessionState], Awaitable[None]]
+
+
+def _as_numeric_or_str(identifier: str) -> int | str:
+    return int(identifier) if identifier.isdigit() else identifier
+
+
+class OneBotWSClient:
+    """Forward WebSocket client for LLBot OneBot 11 with echo matching and auto-reconnect."""
+
+    def __init__(
+        self,
+        config: BridgeConfig,
+        on_event: EventCallback,
+        on_session_change: SessionCallback | None = None,
+    ) -> None:
+        self._config = config
+        self._on_event = on_event
+        self._on_session_change = on_session_change
+        self._session: aiohttp.ClientSession | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._stop_event = asyncio.Event()
+        self._runner_task: asyncio.Task[None] | None = None
+        self._state = SessionState(
+            connected=False,
+            authorized=False,
+            account_id=None,
+            nickname="",
+            connection_id=None,
+            reason="disconnected",
+        )
+
+    @property
+    def session_state(self) -> SessionState:
+        return self._state
+
+    async def start(self) -> None:
+        if self._runner_task is not None:
+            return
+        self._stop_event.clear()
+        self._session = aiohttp.ClientSession()
+        self._runner_task = asyncio.create_task(self._run_loop(), name="onebot-ws-loop")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._ws is not None and not self._ws.closed:
+            await self._ws.close()
+        if self._runner_task is not None:
+            self._runner_task.cancel()
+            try:
+                await self._runner_task
+            except asyncio.CancelledError:
+                pass
+            self._runner_task = None
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+        await self._set_state(
+            SessionState(
+                connected=False,
+                authorized=False,
+                account_id=None,
+                nickname="",
+                connection_id=None,
+                reason="stopped",
+            )
+        )
+
+    async def _set_state(self, new_state: SessionState) -> None:
+        old_state = self._state
+        self._state = new_state
+        if self._on_session_change is not None and old_state != new_state:
+            await self._on_session_change(old_state, new_state)
+
+    async def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await self._connect_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("OneBot WebSocket error: %s", exc)
+                await self._set_state(
+                    SessionState(
+                        connected=False,
+                        authorized=False,
+                        account_id=None,
+                        nickname="",
+                        connection_id=None,
+                        reason=f"connection_error: {exc}",
+                    )
+                )
+            finally:
+                self._fail_all_pending(
+                    OneBotUncertainSendError("WebSocket disconnected before action receipt.")
+                )
+                self._ws = None
+
+            if not self._stop_event.is_set():
+                await asyncio.sleep(self._config.onebot_reconnect_delay_sec)
+
+    async def _connect_once(self) -> None:
+        assert self._session is not None
+        headers: dict[str, str] = {}
+        if self._config.onebot_token:
+            headers["Authorization"] = f"Bearer {self._config.onebot_token}"
+
+        logger.info("Connecting to OneBot WS: %s", self._config.onebot_ws_url)
+        async with self._session.ws_connect(
+            self._config.onebot_ws_url,
+            headers=headers,
+            heartbeat=30.0,
+            autoping=True,
+        ) as ws:
+            self._ws = ws
+            conn_id = uuid.uuid4().hex
+            reader_task = asyncio.create_task(self._read_messages(ws), name="onebot-ws-reader")
+            try:
+                info = await self.call_action("get_login_info", {})
+                data = info.get("data") or {}
+                account_id = str(data.get("user_id", "")).strip()
+                nickname = str(data.get("nickname", "")).strip()
+                if not account_id:
+                    raise OneBotSendError(f"get_login_info returned empty user_id: {info}")
+
+                expected = self._config.expected_self_qq
+                authorized = (not expected) or (account_id == expected)
+                reason = (
+                    "ok"
+                    if authorized
+                    else f"logged_in_account_mismatch (got {account_id}, expected {expected})"
+                )
+                await self._set_state(
+                    SessionState(
+                        connected=True,
+                        authorized=authorized,
+                        account_id=account_id,
+                        nickname=nickname,
+                        connection_id=conn_id,
+                        reason=reason,
+                    )
+                )
+                if authorized:
+                    logger.info("OneBot connected: account=%s (%s)", account_id, nickname)
+                else:
+                    logger.warning("OneBot auto-reply disabled: %s", reason)
+
+                await reader_task
+            finally:
+                if not reader_task.done():
+                    reader_task.cancel()
+                    try:
+                        await reader_task
+                    except asyncio.CancelledError:
+                        pass
+
+    async def _read_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    payload = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    logger.warning("Ignored non-JSON OneBot WS frame.")
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+
+                echo = payload.get("echo")
+                if isinstance(echo, str) and echo in self._pending:
+                    fut = self._pending.pop(echo)
+                    if not fut.done():
+                        fut.set_result(payload)
+                    continue
+
+                if payload.get("post_type") == "message":
+                    asyncio.create_task(self._safe_dispatch_event(payload))
+            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+                break
+
+    async def _safe_dispatch_event(self, payload: dict[str, Any]) -> None:
+        try:
+            await self._on_event(payload, self._state)
+        except Exception:
+            logger.exception("Unhandled error while processing OneBot event.")
+
+    def _fail_all_pending(self, exc: Exception) -> None:
+        for echo, fut in list(self._pending.items()):
+            self._pending.pop(echo, None)
+            if not fut.done():
+                fut.set_exception(exc)
+
+    async def call_action(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise OneBotSendError("OneBot WebSocket is not connected.")
+
+        echo = f"ob-{uuid.uuid4().hex}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[echo] = fut
+        frame = {"action": action, "params": params, "echo": echo}
+
+        try:
+            await ws.send_json(frame)
+        except Exception as exc:
+            self._pending.pop(echo, None)
+            raise OneBotSendError(f"Failed sending action {action}: {exc}") from exc
+
+        try:
+            response = await asyncio.wait_for(
+                fut, timeout=self._config.onebot_action_timeout_sec
+            )
+        except asyncio.TimeoutError as exc:
+            self._pending.pop(echo, None)
+            raise OneBotUncertainSendError(
+                f"Timed out waiting for receipt of action {action} (echo={echo})."
+            ) from exc
+
+        status = str(response.get("status", "")).lower()
+        retcode = response.get("retcode")
+        if status == "failed" or (isinstance(retcode, int) and retcode != 0):
+            raise OneBotSendError(
+                f"OneBot action {action} failed: status={status!r}, retcode={retcode!r}, "
+                f"wording={response.get('wording') or response.get('message') or ''}"
+            )
+        return response
+
+    async def send_text(
+        self,
+        chat_type: ChatType,
+        target_id: str,
+        text: str,
+        *,
+        at_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        action, key = (
+            ("send_private_msg", "user_id")
+            if chat_type == "private"
+            else ("send_group_msg", "group_id")
+        )
+        segments: list[dict[str, Any]] = []
+        if chat_type == "group" and at_user_id:
+            segments.append({"type": "at", "data": {"qq": str(at_user_id)}})
+            segments.append({"type": "text", "data": {"text": f" {text}"}})
+        else:
+            segments.append({"type": "text", "data": {"text": text}})
+        return await self.call_action(
+            action,
+            {
+                key: _as_numeric_or_str(target_id),
+                "message": segments,
+            },
+        )
+
+    async def send_voice(
+        self, chat_type: ChatType, target_id: str, audio_path: Path
+    ) -> dict[str, Any]:
+        action, key = (
+            ("send_private_msg", "user_id")
+            if chat_type == "private"
+            else ("send_group_msg", "group_id")
+        )
+        file_uri = audio_path.resolve().as_uri()
+        return await self.call_action(
+            action,
+            {
+                key: _as_numeric_or_str(target_id),
+                "message": [{"type": "record", "data": {"file": file_uri}}],
+            },
+        )
