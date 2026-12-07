@@ -55,6 +55,8 @@ async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None
     cfg = BridgeConfig(
         outbox_dir=tmp_path / "outbox",
         settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+        stickers_dir=tmp_path / "stickers",
         admin_token="secret-token",
     )
     settings = AccountSettingsStore(cfg.settings_file)
@@ -141,6 +143,8 @@ async def test_demo_application_end_to_end_ping(tmp_path: Path) -> None:
     cfg = BridgeConfig(
         outbox_dir=tmp_path / "outbox",
         settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+        stickers_dir=tmp_path / "stickers",
         admin_token="demo-secret",
     )
     app = BridgeApplication(cfg, demo_mode=True)
@@ -176,6 +180,8 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
     cfg = BridgeConfig(
         outbox_dir=tmp_path / "outbox",
         settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+        stickers_dir=tmp_path / "stickers",
         admin_token="secret-token",
     )
     settings = AccountSettingsStore(cfg.settings_file)

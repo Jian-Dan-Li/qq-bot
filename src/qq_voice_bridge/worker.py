@@ -8,6 +8,7 @@ from collections import deque
 from pathlib import Path
 from typing import Awaitable, Callable, Sequence
 
+from . import _worker_commands, _worker_reply
 from .config import BridgeConfig
 from .llm_client import LLMError, LLMProviderProtocol, download_images_for_vision
 from .memory import ConversationMemoryStore
@@ -330,295 +331,64 @@ class BridgeWorker:
             )
             return
 
-        # 0. Memory clear command
         if task.command == "clear":
-            cleared = self._memory.clear_chat(task.account_id, task.chat_key)
-            if mode == "voice":
-                await self._synthesize_and_deliver_voice(
-                    task, MEMORY_CLEARED_MESSAGE, mode, mode_version, start_ts
-                )
-            else:
-                await self._deliver_text(
-                    task,
-                    MEMORY_CLEARED_MESSAGE,
-                    mode,
-                    mode_version,
-                    start_ts,
-                    stage="clear_memory",
-                    extra_detail=f"cleared={cleared}",
-                )
+            await _worker_commands.handle_clear(
+                self, task, mode, mode_version, start_ts, message=MEMORY_CLEARED_MESSAGE
+            )
             return
 
-        # 0b. Poke interaction (local tsundere reply pool, zero LLM/TTS cost + optional poke-back)
         if task.command == "poke":
-            extra = "poke_back" if task.poke_back else "text_only"
-            text_ok = await self._deliver_text(
-                task,
-                task.argument,
-                mode,
-                mode_version,
-                start_ts,
-                stage="send_text",
-                extra_detail=extra,
-            )
-            if text_ok and task.poke_back and hasattr(self._transport, "send_poke"):
-                try:
-                    await self._transport.send_poke(  # type: ignore[attr-defined]
-                        task.chat_type, task.target_id, task.sender_id
-                    )
-                    self._record_log(
-                        task,
-                        mode=mode,
-                        stage="poke_back",
-                        status="ok",
-                        start_ts=start_ts,
-                        detail=f"target={task.sender_id}",
-                    )
-                except (OneBotSendError, OneBotUncertainSendError) as exc:
-                    self._record_log(
-                        task,
-                        mode=mode,
-                        stage="poke_back",
-                        status="failed",
-                        start_ts=start_ts,
-                        detail=str(exc),
-                    )
-            if text_ok:
-                await self._maybe_deliver_sticker(
-                    task,
-                    ("tsundere", "angry"),
-                    mode,
-                    mode_version,
-                    start_ts,
-                )
+            await _worker_commands.handle_poke(self, task, mode, mode_version, start_ts)
             return
 
-        # 0c. Objective group chat topic summary (pure text, no voice/sticker, no memory write)
         if task.command == "summary":
-            if not task.ambient_context:
-                await self._deliver_text(
-                    task,
-                    SUMMARY_EMPTY_MESSAGE,
-                    mode,
-                    mode_version,
-                    start_ts,
-                    stage="summary_empty",
-                )
-                return
-            transcript = "\n".join(task.ambient_context)
-            try:
-                if hasattr(self._llm, "summarize_group_chat"):
-                    digest = await self._llm.summarize_group_chat(  # type: ignore[attr-defined]
-                        transcript, scope_label=task.argument
-                    )
-                else:
-                    digest = await self._llm.generate_reply(transcript)
-            except LLMError as exc:
-                self._record_log(
-                    task,
-                    mode=mode,
-                    stage="summary_llm",
-                    status="failed",
-                    start_ts=start_ts,
-                    detail=str(exc),
-                )
-                await self._deliver_text(
-                    task,
-                    SUMMARY_ERROR_MESSAGE,
-                    mode,
-                    mode_version,
-                    start_ts,
-                    stage="summary_fallback",
-                )
-                return
-            header = f"【群聊省流｜{task.argument}】" if task.argument else "【群聊省流】"
-            await self._deliver_text(
+            await _worker_commands.handle_summary(
+                self,
                 task,
-                f"{header}\n{digest}",
                 mode,
                 mode_version,
                 start_ts,
-                stage="send_text",
-                extra_detail=f"msgs={len(task.ambient_context)}",
+                empty_message=SUMMARY_EMPTY_MESSAGE,
+                error_message=SUMMARY_ERROR_MESSAGE,
             )
             return
 
-        # 0d. Group +1 repeat (zero LLM/TTS/sticker cost, pure text echo, no memory write)
         if task.command == "repeat":
-            await self._deliver_text(
-                task,
-                task.argument,
-                mode,
-                mode_version,
-                start_ts,
-                stage="send_text",
-                extra_detail="repeat+1",
-            )
+            await _worker_commands.handle_repeat(self, task, mode, mode_version, start_ts)
             return
 
-        # 1. Decide text vs voice plan upfront so bilingual Japanese voice uses 1 single LLM call
-        send_text_flag = _mode_sends_text(mode)
-        send_voice_flag, voice_reason = self._should_attach_voice(mode, task)
-        voice_lang = self._settings.get_voice_language()
-        use_ja_voice = send_voice_flag and voice_lang == "ja"
-        tts_lang_override: str | None = "all_ja" if use_ja_voice else None
-
-        is_llm_turn = task.command in {"chat", "ask"}
-        memory_user_text = ""
-        voice_text = ""
-        voice_emotion: str | None = task.voice_emotion or None
-        chosen_sticker: str | None = None
-        persona = self._settings.get_persona()
-        avail_emotions: list[str] = (
-            self._tts.available_emotions()  # type: ignore[attr-defined]
-            if (send_voice_flag and hasattr(self._tts, "available_emotions"))
-            else []
+        # Plan delivery first so Japanese voice can use a single bilingual LLM call.
+        send_text = _mode_sends_text(mode)
+        send_voice, voice_reason = self._should_attach_voice(mode, task)
+        # Keep the legacy bindings live across awaited provider calls.
+        reply = await _worker_reply.prepare_reply(
+            self,
+            task,
+            send_text=send_text,
+            send_voice=send_voice,
+            download_images_for_vision=download_images_for_vision,
+            infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
+            get_logger=lambda: logger,
         )
-        avail_stickers: list[str] = (
-            self._stickers.available_categories()
-            if (
-                is_llm_turn
-                and send_text_flag
-                and not send_voice_flag
-                and self._can_send_sticker_now(task)
-                and self._stickers is not None
+        if isinstance(reply, LLMError):
+            self._record_log(
+                task,
+                mode=mode,
+                stage="llm",
+                status="failed",
+                start_ts=start_ts,
+                detail=str(reply),
             )
-            else []
-        )
-
-        if task.command == "ping":
-            reply_text = "pong"
-            voice_text = "pong"
-            tts_lang_override = None
-        elif task.command == "say":
-            reply_text = task.argument
-            voice_text = task.argument
-            if use_ja_voice and hasattr(self._llm, "translate_to_japanese"):
-                try:
-                    voice_text = await self._llm.translate_to_japanese(  # type: ignore[attr-defined]
-                        reply_text, persona=persona
-                    )
-                except LLMError as exc:
-                    logger.warning("Japanese translation for /say failed (%s); falling back to raw text.", exc)
-                    voice_text = reply_text
-                    tts_lang_override = None
-            if send_voice_flag and not voice_emotion and avail_emotions:
-                inferred = infer_voice_emotion(reply_text, avail_emotions)
-                if inferred == "normal" and voice_text != reply_text:
-                    inferred = infer_voice_emotion(voice_text, avail_emotions)
-                voice_emotion = inferred
-        else:
-            history = self._memory.get_history(task.account_id, task.chat_key)
-            if task.chat_type == "group":
-                suffix = task.sender_id[-4:] if len(task.sender_id) >= 4 else (task.sender_id or "")
-                speaker_tag = f"群友#{suffix}" if suffix else "群友"
-                memory_user_text = f"[{speaker_tag}]: {task.argument}"
-            else:
-                memory_user_text = task.argument
-
-            if task.is_chime_in and task.ambient_context:
-                context_block = "\n".join(task.ambient_context)
-                llm_prompt = (
-                    "（下面是群里大家刚聊的几句话，没人专门艾特你，你路过听见了，"
-                    "顺着话题像熟人一样简短自然地插一句嘴或接个梗，一两句话就行）\n"
-                    f"{context_block}"
-                )
-            else:
-                prompt_parts: list[str] = []
-                if task.ambient_context and len(task.ambient_context) > 1:
-                    context_block = "\n".join(task.ambient_context[:-1])
-                    prompt_parts.append(f"（群里刚才的上下文：\n{context_block}\n）")
-                if task.quoted_context:
-                    prompt_parts.append(task.quoted_context)
-                prompt_parts.append(memory_user_text)
-                llm_prompt = "\n".join(prompt_parts)
-
-            vision_images: list[ImageAttachment] = []
-            if (
-                task.image_urls
-                and self._config.vision_enabled
-                and self._config.llm_provider.lower() == "gemini"
-            ):
-                if self._image_downloader is not None:
-                    vision_images = await self._image_downloader(task.image_urls)
-                else:
-                    vision_images = await download_images_for_vision(
-                        task.image_urls,
-                        max_images=self._config.vision_max_images,
-                        max_bytes=self._config.vision_max_bytes,
-                    )
-                if not vision_images:
-                    llm_prompt = (
-                        f"{llm_prompt}\n"
-                        "（提示：对方附带或引用了图片，但图片暂时加载失败或超过体积上限，"
-                        "请坦白说明没看清这张图，不要瞎编图片内容。）"
-                    )
-
-            try:
-                if use_ja_voice and hasattr(self._llm, "generate_bilingual_ja_reply"):
-                    bi_kwargs: dict[str, object] = {
-                        "history": history,
-                        "persona": persona,
-                    }
-                    if vision_images:
-                        bi_kwargs["images"] = vision_images
-                    if len(avail_emotions) > 1:
-                        bi_kwargs["voice_emotions"] = avail_emotions
-                    bilingual = await self._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
-                        llm_prompt,
-                        **bi_kwargs,
-                    )
-                    reply_text = bilingual.text
-                    voice_text = bilingual.voice_text
-                    if bilingual.emotion:
-                        voice_emotion = bilingual.emotion
-                    elif avail_emotions:
-                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-                elif (avail_stickers or vision_images) and hasattr(
-                    self._llm, "generate_reply_with_sticker"
-                ):
-                    kwargs: dict[str, object] = {
-                        "history": history,
-                        "persona": persona,
-                        "sticker_categories": avail_stickers or None,
-                    }
-                    if vision_images:
-                        kwargs["images"] = vision_images
-                    reply_text, chosen_sticker = await self._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
-                        llm_prompt,
-                        **kwargs,
-                    )
-                    voice_text = reply_text
-                    if send_voice_flag and not voice_emotion and avail_emotions:
-                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-                else:
-                    reply_text = await self._llm.generate_reply(
-                        llm_prompt,
-                        history=history,
-                        persona=persona,
-                    )
-                    voice_text = reply_text
-                    if send_voice_flag and not voice_emotion and avail_emotions:
-                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-            except LLMError as exc:
-                self._record_log(
+            if _mode_sends_text(mode):
+                await self._deliver_text(
                     task,
-                    mode=mode,
-                    stage="llm",
-                    status="failed",
-                    start_ts=start_ts,
-                    detail=str(exc),
+                    TEXT_LLM_ERROR_MESSAGE,
+                    mode,
+                    mode_version,
+                    start_ts,
+                    stage="llm_fallback",
                 )
-                if _mode_sends_text(mode):
-                    await self._deliver_text(
-                        task,
-                        TEXT_LLM_ERROR_MESSAGE,
-                        mode,
-                        mode_version,
-                        start_ts,
-                        stage="llm_fallback",
-                    )
-                return
+            return
 
         # Re-check validity before delivery / TTS
         valid, reason = self._is_task_still_valid(task, mode_version)
@@ -636,10 +406,10 @@ class BridgeWorker:
         delivered_any = False
 
         # 2. Deliver text first when mode includes text (text / both / text_mostly)
-        if send_text_flag:
+        if send_text:
             text_ok = await self._deliver_text(
                 task,
-                reply_text,
+                reply.text,
                 mode,
                 mode_version,
                 start_ts,
@@ -652,30 +422,30 @@ class BridgeWorker:
                 return
 
         # 3. Deliver voice when required (voice / both / text_mostly hit)
-        if send_voice_flag:
+        if send_voice:
             detail_parts = [voice_reason]
-            if tts_lang_override in {"ja", "all_ja"}:
+            if reply.tts_lang in {"ja", "all_ja"}:
                 detail_parts.append("lang=ja")
-            if voice_emotion:
-                detail_parts.append(f"emo={voice_emotion}")
+            if reply.voice_emotion:
+                detail_parts.append(f"emo={reply.voice_emotion}")
             detail_tag = ",".join(detail_parts)
             voice_ok = await self._synthesize_and_deliver_voice(
                 task,
-                voice_text,
+                reply.voice_text,
                 mode,
                 mode_version,
                 start_ts,
                 extra_detail=detail_tag,
-                text_lang=tts_lang_override,
-                emotion=voice_emotion,
+                text_lang=reply.tts_lang,
+                emotion=reply.voice_emotion,
             )
             if voice_ok:
                 delivered_any = True
-        elif delivered_any and avail_stickers:
+        elif delivered_any and reply.sticker_categories:
             target_cats = (
-                (chosen_sticker,)
-                if chosen_sticker
-                else tuple(avail_stickers)
+                (reply.chosen_sticker,)
+                if reply.chosen_sticker
+                else tuple(reply.sticker_categories)
             )
             await self._maybe_deliver_sticker(
                 task,
@@ -686,8 +456,10 @@ class BridgeWorker:
             )
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
-        if is_llm_turn and delivered_any and memory_user_text:
-            self._memory.append_turn(task.account_id, task.chat_key, memory_user_text, reply_text)
+        if delivered_any and reply.memory_user_text:
+            self._memory.append_turn(
+                task.account_id, task.chat_key, reply.memory_user_text, reply.text
+            )
 
     async def _synthesize_and_deliver_voice(
         self,
