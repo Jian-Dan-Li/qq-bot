@@ -356,6 +356,19 @@ def _extract_event_epoch(event: dict[str, Any], fallback_epoch: float) -> float:
     return fallback_epoch
 
 
+def _is_pure_text_message(message: Any) -> bool:
+    if not isinstance(message, list) or not message:
+        return False
+    has_text = False
+    for seg in message:
+        if not isinstance(seg, dict) or seg.get("type") != "text":
+            return False
+        data = seg.get("data")
+        if isinstance(data, dict) and isinstance(data.get("text"), str) and data["text"].strip():
+            has_text = True
+    return has_text
+
+
 EnqueueCallback = Callable[[CommandTask], Awaitable[bool]]
 SkipLogCallback = Callable[[str, str, str, str], None]
 FetchMessageCallback = Callable[[str], Awaitable[dict[str, Any] | None]]
@@ -417,6 +430,8 @@ class MessageHandler:
         self._group_ambient: dict[str, deque[str]] = {}
         self._group_summary_log: dict[str, deque[tuple[float, str, str, str]]] = {}
         self._group_summary_other_last_trigger: dict[str, float] = {}
+        self._group_repeat_state: dict[str, tuple[str, set[str], bool]] = {}
+        self._group_repeat_last_trigger: dict[str, float] = {}
         self._group_recent_speakers: dict[str, deque[tuple[float, str]]] = {}
         self._bot_sent_msg_ids: OrderedDict[str, str] = OrderedDict()
         self._seen_msg_index: OrderedDict[str, tuple[str, str, tuple[str, ...]]] = OrderedDict()
@@ -631,6 +646,8 @@ class MessageHandler:
             and self._config.vision_enabled
         )
         if not rich_text and not (is_quote_only_mention or is_private_image_only or is_group_image_mention):
+            if chat_type == "group":
+                self._group_repeat_state.pop(target_id, None)
             return False
 
         chat_key = f"{chat_type}:{target_id}"
@@ -727,6 +744,7 @@ class MessageHandler:
             summary_buf.append((msg_epoch, message_id, summary_speaker, plain_text[:160]))
 
         if summary_arg is not None:
+            self._group_repeat_state.pop(target_id, None)
             if not self._check_and_mark_summary_cooldown(
                 account_id, target_id, sender_id, is_vip, now
             ):
@@ -756,6 +774,34 @@ class MessageHandler:
                 command="summary",
                 argument=scope_label,
                 ambient_context=tuple(lines),
+                enqueued_monotonic=now,
+            )
+            return await self._enqueue(task)
+
+        # +1 Repeat detection: when >= N distinct senders consecutively send the same pure text
+        repeat_text = self._update_and_check_group_repeat(
+            account_id=account_id,
+            group_id=target_id,
+            sender_id=sender_id,
+            plain_text=plain_text,
+            raw_segments=raw_msg_segments,
+            is_direct=is_direct,
+            now=now,
+        )
+        if repeat_text is not None:
+            self._group_msgs_since_reply[target_id] = 0
+            self._group_last_chime[target_id] = now
+            task = CommandTask(
+                request_id=uuid.uuid4().hex[:10],
+                account_id=account_id,
+                connection_id=session.connection_id,
+                chat_type=chat_type,
+                target_id=target_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                message_id=message_id,
+                command="repeat",
+                argument=repeat_text,
                 enqueued_monotonic=now,
             )
             return await self._enqueue(task)
@@ -899,6 +945,55 @@ class MessageHandler:
                 return False
             self._group_summary_other_last_trigger[group_id] = now
         return True
+
+    def _update_and_check_group_repeat(
+        self,
+        *,
+        account_id: str,
+        group_id: str,
+        sender_id: str,
+        plain_text: str,
+        raw_segments: Any,
+        is_direct: bool,
+        now: float,
+    ) -> str | None:
+        if not self._config.group_repeat_enabled:
+            return None
+        if is_direct or not _is_pure_text_message(raw_segments):
+            self._group_repeat_state.pop(group_id, None)
+            return None
+        norm = re.sub(r"\s+", " ", plain_text).strip()
+        if not norm or norm.startswith("/") or len(norm) > self._config.group_repeat_max_chars:
+            self._group_repeat_state.pop(group_id, None)
+            return None
+
+        prev = self._group_repeat_state.get(group_id)
+        if prev is not None and prev[0] == norm:
+            key, senders, repeated = prev
+            senders.add(sender_id)
+            if not repeated and len(senders) >= self._config.group_repeat_min_senders:
+                self._group_repeat_state[group_id] = (key, senders, True)
+                cooldown = self._config.group_repeat_cooldown_sec
+                last = self._group_repeat_last_trigger.get(group_id)
+                if cooldown > 0 and last is not None and (now - last) < cooldown:
+                    remaining = cooldown - (now - last)
+                    detail = f"senders={len(senders)} remaining={remaining:.1f}s/{cooldown:.0f}s"
+                    logger.info("Group repeat cooldown skipped: group=%s %s", group_id, detail)
+                    if self._on_skip is not None:
+                        self._on_skip(account_id, f"group:{group_id}", "repeat_cooldown", detail)
+                    return None
+                self._group_repeat_last_trigger[group_id] = now
+                logger.info(
+                    "Group +1 repeat triggered: group=%s senders=%d chars=%d",
+                    group_id,
+                    len(senders),
+                    len(norm),
+                )
+                return plain_text.strip()
+            return None
+
+        self._group_repeat_state[group_id] = (norm, {sender_id}, False)
+        return None
 
     async def _collect_group_summary_lines(
         self,

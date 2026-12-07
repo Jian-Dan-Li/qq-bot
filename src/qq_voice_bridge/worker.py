@@ -120,6 +120,8 @@ class BridgeWorker:
             cmd_label = "拍一拍"
         elif task.command == "summary":
             cmd_label = "群聊总结"
+        elif task.command == "repeat":
+            cmd_label = "复读+1"
         elif task.command == "chat":
             cmd_label = "对话"
         else:
@@ -441,12 +443,25 @@ class BridgeWorker:
             )
             return
 
+        # 0d. Group +1 repeat (zero LLM/TTS/sticker cost, pure text echo, no memory write)
+        if task.command == "repeat":
+            await self._deliver_text(
+                task,
+                task.argument,
+                mode,
+                mode_version,
+                start_ts,
+                stage="send_text",
+                extra_detail="repeat+1",
+            )
+            return
+
         # 1. Decide text vs voice plan upfront so bilingual Japanese voice uses 1 single LLM call
         send_text_flag = _mode_sends_text(mode)
         send_voice_flag, voice_reason = self._should_attach_voice(mode, task)
         voice_lang = self._settings.get_voice_language()
         use_ja_voice = send_voice_flag and voice_lang == "ja"
-        tts_lang_override: str | None = "ja" if use_ja_voice else None
+        tts_lang_override: str | None = "all_ja" if use_ja_voice else None
 
         is_llm_turn = task.command in {"chat", "ask"}
         memory_user_text = ""
@@ -639,7 +654,7 @@ class BridgeWorker:
         # 3. Deliver voice when required (voice / both / text_mostly hit)
         if send_voice_flag:
             detail_parts = [voice_reason]
-            if tts_lang_override == "ja":
+            if tts_lang_override in {"ja", "all_ja"}:
                 detail_parts.append("lang=ja")
             if voice_emotion:
                 detail_parts.append(f"emo={voice_emotion}")
@@ -748,7 +763,7 @@ class BridgeWorker:
         if (
             task.chat_type == "group"
             and not task.is_chime_in
-            and task.command != "summary"
+            and task.command not in {"summary", "repeat"}
             and stage == "send_text"
             and self._crowd_checker is not None
             and self._crowd_checker(task.target_id, task.sender_id, task.enqueued_monotonic)

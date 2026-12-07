@@ -34,7 +34,7 @@ EMOTION_LABELS_ZH: dict[str, str] = {
     "stern": "威严冷峻/严肃审判/认真警告",
     "surprised": "惊讶慌张/害羞/傲娇炸毛",
     "happy": "开心活泼/轻快元气",
-    "soft": "温柔轻声/低语安慰",
+    "soft": "温柔轻声/深情低语/感伤安慰",
 }
 
 EMOTION_ALIASES: dict[str, str] = {
@@ -103,11 +103,20 @@ EMOTION_ALIASES: dict[str, str] = {
     "soft": "soft",
     "gentle": "soft",
     "whisper": "soft",
+    "sad": "soft",
+    "emotional": "soft",
+    "tender": "soft",
     "温柔": "soft",
     "轻声": "soft",
     "低语": "soft",
     "柔和": "soft",
     "安慰": "soft",
+    "深情": "soft",
+    "感伤": "soft",
+    "悲伤": "soft",
+    "难过": "soft",
+    "哽咽": "soft",
+    "低落": "soft",
 }
 
 _SAY_PREFIX_RE = re.compile(
@@ -124,6 +133,20 @@ _INTENSE_RE = re.compile(
     r"(净化|邪恶|斩|必胜|冲啊|杀|觉悟|绝对|可恶|混蛋|气死|受不了|滚开|燃烧|正义|灯火|"
     r"邪悪|斬り|覚悟|許さない|払う|絶対に)"
 )
+_SOFT_RE = re.compile(
+    r"(回来吧|现身吧|别走|想你|对不起|拜托了|求你|无所谓|辛苦了|晚安|没关系|不要哭|"
+    r"戻ってきて|ごめん|おやすみ|大丈夫よ|そばにいる)"
+)
+_INVALID_SMALL_HIRA_RE = re.compile(r"(?<![きしちにひみりぎじびぴてでふゔ])[ゃゅょ]")
+_INVALID_SMALL_KATA_RE = re.compile(r"(?<![キシチニヒミリギジビピテデフヴ])[ャュョ]")
+_SMALL_TO_BIG_KANA: dict[str, str] = {
+    "ゃ": "や",
+    "ゅ": "ゆ",
+    "ょ": "よ",
+    "ャ": "ヤ",
+    "ュ": "ユ",
+    "ョ": "ヨ",
+}
 
 
 def normalize_voice_emotion(raw: str | None) -> str:
@@ -174,6 +197,15 @@ def infer_voice_emotion(text: str, available: Sequence[str] | None = None) -> st
         hit = _pick("stern")
         if hit:
             return hit
+    if _SOFT_RE.search(clean) or (
+        ("……" in clean or "..." in clean)
+        and clean.count("!") == 0
+        and clean.count("！") == 0
+        and len(clean) >= 16
+    ):
+        hit = _pick("soft")
+        if hit:
+            return hit
     excl_count = clean.count("!") + clean.count("！")
     if excl_count >= 2 or (excl_count >= 1 and len(clean) >= 6):
         hit = _pick("intense")
@@ -201,9 +233,19 @@ def is_valid_wav_bytes(data: bytes) -> bool:
     return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
 
+def fix_invalid_japanese_small_kana(text: str) -> str:
+    """Repair stray small ya/yu/yo (ゃゅょ/ャュョ) that cannot attach to the preceding character."""
+    fixed = _INVALID_SMALL_HIRA_RE.sub(lambda m: _SMALL_TO_BIG_KANA[m.group(0)], text)
+    fixed = _INVALID_SMALL_KATA_RE.sub(lambda m: _SMALL_TO_BIG_KANA[m.group(0)], fixed)
+    return fixed
+
+
 def _clean_tts_text(raw: str) -> str:
     # Strip decorative quotation marks that interfere with GPT-SoVITS cut5 sentence splitting.
     cleaned = re.sub(r'[“”"「」『』]', "", raw)
+    # Normalize dash-ellipsis mixtures into clean Japanese ellipsis pause
+    cleaned = re.sub(r"[—―\-]{1,2}\.{2,}|[—―]{2,}", "……", cleaned)
+    cleaned = fix_invalid_japanese_small_kana(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 

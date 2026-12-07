@@ -88,6 +88,10 @@ class BridgeConfig:
     group_summary_default_count: int = 100
     group_summary_max_count: int = 300
     group_summary_buffer_size: int = 300
+    group_repeat_enabled: bool = True
+    group_repeat_min_senders: int = 3
+    group_repeat_cooldown_sec: float = 60.0
+    group_repeat_max_chars: int = 80
 
     # LLM & Persona
     llm_provider: str = "gemini"
@@ -254,6 +258,16 @@ class BridgeConfig:
             ),
             group_summary_buffer_size=_parse_int(
                 os.getenv("GROUP_SUMMARY_BUFFER_SIZE"), 300, minimum=50
+            ),
+            group_repeat_enabled=_parse_bool(os.getenv("GROUP_REPEAT_ENABLED"), True),
+            group_repeat_min_senders=_parse_int(
+                os.getenv("GROUP_REPEAT_MIN_SENDERS"), 3, minimum=2
+            ),
+            group_repeat_cooldown_sec=_parse_float(
+                os.getenv("GROUP_REPEAT_COOLDOWN_SEC"), 60.0, minimum=0.0
+            ),
+            group_repeat_max_chars=_parse_int(
+                os.getenv("GROUP_REPEAT_MAX_CHARS"), 80, minimum=10
             ),
             llm_provider=provider,
             llm_model=llm_model,

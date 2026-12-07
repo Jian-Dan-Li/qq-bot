@@ -426,7 +426,7 @@ async def test_bilingual_ja_voice_sends_chinese_text_japanese_tts_and_chinese_me
     assert len(llm.bilingual_calls) == 1
     assert transport.sent_texts[0][2] == "哼，早点睡觉啦笨蛋。"
     assert tts.calls == ["ふぅん、早く寝なさいよバカ。"]
-    assert tts.call_langs == ["ja"]
+    assert tts.call_langs == ["all_ja"]
     assert len(transport.sent_voices) == 1
 
     # Multi-turn memory stores the Chinese text, keeping future Chinese context clean

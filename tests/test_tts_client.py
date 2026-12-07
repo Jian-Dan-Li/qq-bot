@@ -9,6 +9,7 @@ import pytest
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.tts_client import (
     GPTSoVITSClient,
+    fix_invalid_japanese_small_kana,
     infer_voice_emotion,
     parse_say_emotion_prefix,
 )
@@ -17,18 +18,31 @@ from qq_voice_bridge.tts_client import (
 def test_parse_say_emotion_prefix_variants() -> None:
     assert parse_say_emotion_prefix("#强烈 我的灯将净化邪恶！") == ("intense", "我的灯将净化邪恶！")
     assert parse_say_emotion_prefix("#激昂 绝对不原谅！") == ("intense", "绝对不原谅！")
+    assert parse_say_emotion_prefix("#深情 所以回来吧，沃尔夫。") == ("soft", "所以回来吧，沃尔夫。")
     assert parse_say_emotion_prefix("【威严】无谓的辩解毫无意义。") == ("stern", "无谓的辩解毫无意义。")
     assert parse_say_emotion_prefix("[surprised] 诶！？怎么是你！") == ("surprised", "诶！？怎么是你！")
     assert parse_say_emotion_prefix("#不存在标签 随便说一句") == ("", "#不存在标签 随便说一句")
     assert parse_say_emotion_prefix("今天天气不错") == ("", "今天天气不错")
 
 
+def test_fix_invalid_japanese_small_kana() -> None:
+    # Stray small ya/yu/yo repaired to full size
+    assert fix_invalid_japanese_small_kana("ゃみが淵にある") == "やみが淵にある"
+    assert fix_invalid_japanese_small_kana("だゃらゅかょ") == "だやらゆかよ"
+    assert fix_invalid_japanese_small_kana("アャカュ") == "アヤカユ"
+    # Valid palatalized digraphs preserved untouched
+    assert fix_invalid_japanese_small_kana("ちょっとしゃべっちゃったよ、きょうりゅう、デュエル") == (
+        "ちょっとしゃべっちゃったよ、きょうりゅう、デュエル"
+    )
+
+
 def test_infer_voice_emotion_heuristics() -> None:
-    avail = ["normal", "intense", "stern", "surprised"]
+    avail = ["normal", "intense", "stern", "surprised", "soft"]
     assert infer_voice_emotion("我的灯将净化邪恶！", avail) == "intense"
     assert infer_voice_emotion("无谓的辩解，在此宣判。", avail) == "stern"
     assert infer_voice_emotion("恐魚！？ああ、あなたですか。", avail) == "surprised"
     assert infer_voice_emotion("诶！？吓我一跳！", avail) == "surprised"
+    assert infer_voice_emotion("所以回来吧，再一次……在我的面前现身吧。沃尔夫。", avail) == "soft"
     assert infer_voice_emotion("今天天气真不错。", avail) == "normal"
     # Respects available list
     assert infer_voice_emotion("无谓的辩解，在此宣判。", ["normal", "intense"]) == "normal"

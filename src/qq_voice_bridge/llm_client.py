@@ -104,7 +104,7 @@ def build_bilingual_ja_system_prompt(
         )
         emo_rule = (
             f"\n4. emotion 必须严格从以下可用语音语气中选择最贴合本句情绪的一项：{emo_desc}。"
-            "日常聊天选 normal，情绪强烈/热血/愤怒选 intense，冷峻/严肃/认真宣判选 stern，惊讶/害羞/炸毛选 surprised。"
+            "日常聊天选 normal，情绪强烈/热血/愤怒选 intense，冷峻/严肃/认真宣判选 stern，惊讶/害羞/炸毛选 surprised，温柔/深情/感伤/安慰选 soft。"
         )
     else:
         json_schema = (
@@ -437,11 +437,11 @@ class CloudLLMClient:
             return sanitize_spoken_text(clean_text, max(self._config.max_reply_chars, len(clean_text)))
         system_prompt = (
             "你是一个严格的日文配音台词翻译器。\n"
-            "任务：把用户提供的【原文】忠实、准确地翻译成自然有力、适合语音朗读的纯日语台词。\n"
+            "任务：把用户提供的【原文】忠实、富有表演张力地翻译成自然流畅、适合二次元女声配音朗读的纯日语台词。\n"
             "硬性规则：\n"
             "1. 只做忠实翻译，绝对禁止回复、吐槽、评价、拒绝、续写或解释原文。\n"
-            "2. 必须严格保留原文的语气强度与每句句末标点（尤其是「！」「？」「。」），每句之间必须用清晰的句末标点断句；严禁把多句粘连成一句，严禁省略感叹号或把「！」改成逗号。\n"
-            "3. 使用自然有力的标准日语语序（不要使用拗口倒装），不要输出多余引号（「」『』“”）、括号动作描写、罗马音、中文解释或 Markdown。"
+            "2. 必须严格保留原文的情感起伏、语气强度、省略号停顿（……）与每句句末标点（尤其是「！」「？」「。」），每句之间必须用清晰标点断句；严禁把多句粘连成一句，严禁省略感叹号或把「！」改成逗号。\n"
+            "3. 使用自然生动的日语口语表达与标准汉字假名写法（严禁把普通「や/ゆ/よ」错写成小假名「ゃ/ゅ/ょ」），不要使用拗口倒装、多余引号（「」『』“”）、括号动作描写、罗马音、中文解释或 Markdown。"
         )
         wrapped_prompt = f"【原文】\n{clean_text}\n\n请直接输出对应的纯日语朗读台词："
         raw = await self._dispatch(system_prompt, [], wrapped_prompt, temperature=0.2)
