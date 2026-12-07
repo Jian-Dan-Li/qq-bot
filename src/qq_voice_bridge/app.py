@@ -11,12 +11,12 @@ from typing import Any
 from .admin_server import AdminServer
 from .config import BridgeConfig
 from .handlers import MessageHandler
-from .llm_client import CloudLLMClient, LLMProviderProtocol
+from .llm_client import CloudLLMClient
 from .models import ChatType, SessionState, utc_now_iso
 from .onebot_client import OneBotTransport, OneBotWSClient
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
-from .tts_client import GPTSoVITSClient, TTSClientProtocol
+from .tts_client import GPTSoVITSClient
 from .worker import BridgeWorker
 
 logger = logging.getLogger(__name__)
@@ -125,7 +125,6 @@ class BridgeApplication:
     """Composes settings, OneBot client, handlers, worker, and local admin server."""
 
     def __init__(self, config: BridgeConfig, *, demo_mode: bool = False) -> None:
-        self._demo_mode = demo_mode
         if demo_mode:
             demo_allow = config.allowed_private_qq or frozenset({"200002"})
             demo_token = config.admin_token or "demo-token"
