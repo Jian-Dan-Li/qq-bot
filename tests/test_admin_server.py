@@ -6,7 +6,7 @@ from typing import Any
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from qq_voice_bridge.admin_server import AdminServer
+from qq_voice_bridge.admin_server import ADMIN_HTML, AdminServer
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.models import ChatType, SessionState
 from qq_voice_bridge.settings import AccountSettingsStore
@@ -169,4 +169,38 @@ async def test_demo_application_end_to_end_ping(tmp_path: Path) -> None:
         await app._worker.stop()
         await app._llm.close()
         await app._tts.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) -> None:
+    cfg = BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        settings_file=tmp_path / "modes.json",
+        admin_token="secret-token",
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    transport = DummyTransport("123456789")
+    worker = BridgeWorker(cfg, settings, DummyLLM(), DummyTTS(), transport)
+    admin = AdminServer(cfg, settings, transport, worker)
+
+    async with TestClient(TestServer(admin.app)) as client:
+        resp = await client.get("/")
+        assert resp.status == 200
+        assert resp.content_type == "text/html"
+        assert resp.charset == "utf-8"
+        body = await resp.text()
+        assert body == ADMIN_HTML
+        for element_id in (
+            'id="adminToken"',
+            'id="saveModeBtn"',
+            'id="savePersonaBtn"',
+            'id="stickerTabs"',
+            'id="logsBody"',
+        ):
+            assert element_id in body
+
+        head_resp = await client.head("/")
+        assert head_resp.status == 200
+        assert await head_resp.read() == b""
+
 
