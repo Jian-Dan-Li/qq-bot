@@ -54,26 +54,32 @@ async def handle_poke(
         extra_detail=extra,
     )
     if text_ok and task.poke_back and hasattr(worker._transport, "send_poke"):
-        try:
-            await worker._transport.send_poke(  # type: ignore[attr-defined]
-                task.chat_type, task.target_id, task.sender_id
-            )
+        async with worker._delivery_lock:
+            valid, reason = worker._is_task_still_valid(task, mode_version)
+            if not valid:
+                worker._record_log(
+                    task,
+                    mode=mode,
+                    stage="poke_back",
+                    status="cancelled",
+                    start_ts=start_ts,
+                    detail=reason,
+                )
+                return
+            try:
+                await worker._transport.send_poke(  # type: ignore[attr-defined]
+                    task.chat_type, task.target_id, task.sender_id
+                )
+                status, detail = "ok", f"target={task.sender_id}"
+            except (OneBotSendError, OneBotUncertainSendError) as exc:
+                status, detail = "failed", str(exc)
             worker._record_log(
                 task,
                 mode=mode,
                 stage="poke_back",
-                status="ok",
+                status=status,
                 start_ts=start_ts,
-                detail=f"target={task.sender_id}",
-            )
-        except (OneBotSendError, OneBotUncertainSendError) as exc:
-            worker._record_log(
-                task,
-                mode=mode,
-                stage="poke_back",
-                status="failed",
-                start_ts=start_ts,
-                detail=str(exc),
+                detail=detail,
             )
     if text_ok:
         await worker._maybe_deliver_sticker(

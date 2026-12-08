@@ -10,6 +10,35 @@ from qq_voice_bridge.models import ChatMessage
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "openai", "deepseek"])
+async def test_http_error_summary_is_sanitized(provider: str) -> None:
+    body = (
+        '\x1b[31mupstream denied\x1b[0m\r\nAuthorization: Bearer bearer-secret\n'
+        '{"x-goog-api-key": "json-secret", "message": "known-key"}\x00\u202e'
+        + "x" * 2000
+        + "END"
+    )
+    cfg = BridgeConfig(
+        llm_provider=provider,
+        llm_model="test-model",
+        gemini_api_key="known-key",
+        openai_api_key="known-key",
+        deepseek_api_key="known-key",
+    )
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, text=body))
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = CloudLLMClient(cfg, http_client=http_client)
+        with pytest.raises(LLMError, match=r"HTTP 400: upstream denied") as caught:
+            await client.generate_reply("hello")
+
+    message = str(caught.value)
+    assert message.isprintable()
+    assert len(message) <= 200
+    for fragment in ("bearer-secret", "json-secret", "known-key", "[31m", "END"):
+        assert fragment not in message
+
+
+@pytest.mark.asyncio
 async def test_deepseek_provider_sends_chat_completions_with_history_and_persona() -> None:
     captured: dict[str, object] = {}
 
@@ -173,28 +202,8 @@ async def test_gemini_sends_cf_aig_authorization_header_when_configured() -> Non
 
 
 @pytest.mark.asyncio
-async def test_gemini_vision_sends_inline_data_and_downloader_enforces_limits() -> None:
-    from qq_voice_bridge.llm_client import download_images_for_vision
+async def test_gemini_vision_sends_inline_data() -> None:
     from qq_voice_bridge.models import ImageAttachment
-
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
-
-    def img_handler(request: httpx.Request) -> httpx.Response:
-        if "ok.png" in str(request.url):
-            return httpx.Response(200, content=png_bytes)
-        if "big.png" in str(request.url):
-            return httpx.Response(200, content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 2048)
-        return httpx.Response(200, content=b"not-an-image")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(img_handler)) as dl_client:
-        imgs = await download_images_for_vision(
-            ["https://img.example/big.png", "https://img.example/bad.txt", "https://img.example/ok.png"],
-            max_images=2,
-            max_bytes=512,
-            http_client=dl_client,
-        )
-    assert len(imgs) == 1
-    assert imgs[0].mime_type == "image/png"
 
     captured_body: dict[str, object] = {}
 

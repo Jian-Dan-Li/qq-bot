@@ -1,0 +1,672 @@
+let displayedAccountId = null;
+let lastSavedMode = "text";
+let personaDirty = false;
+let selectedStickerFilter = "all";
+let lastStickerSummary = null;
+let lastStickerKey = "";
+let authenticated = false;
+let rejectedToken = null;
+let statusRequest = null;
+let tokenTimer;
+let previewRequest = null;
+let previewObserver = null;
+const previewURLs = new Set();
+
+const ICON_PATHS = {
+  radio: "M5 16a10 10 0 0 1 0-8m14 0a10 10 0 0 1 0 8M8 14a5 5 0 0 1 0-4m8 0a5 5 0 0 1 0 4m-2-2a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
+  activity: "M2 12h5l3-8 4 16 3-8h5",
+  "sliders-horizontal": "M3 6h7m4 0h7M3 12h11m4 0h3M3 18h3m4 0h11M10 4v4m8 2v4M6 16v4",
+  sparkles: "m10 2 2.5 6.5L19 11l-6.5 2.5L10 20l-2.5-6.5L1 11l6.5-2.5L10 2Zm9 12v6m-3-3h6m-2-15v4m-2-2h4",
+  smile: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM8 14c2 3 6 3 8 0M9 9h.01M15 9h.01",
+  database: "M21 5c0 2-4 3-9 3S3 7 3 5s4-3 9-3 9 1 9 3ZM3 5v14c0 2 4 3 9 3s9-1 9-3V5M3 12c0 2 4 3 9 3s9-1 9-3",
+  "key-round": "M15 3a6 6 0 0 0-5.6 8.2L2 18.6V22h4v-3h3v-3l2.8-2.4A6 6 0 1 0 15 3Zm2 4h.01",
+  "refresh-cw": "M20 7a9 9 0 0 0-15-2L2 8m0-5v5h5m-3 9a9 9 0 0 0 15 2l3-3m0 5v-5h-5",
+  wifi: "M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0m-11 4a6 6 0 0 1 8 0m-4 4h.01",
+  "user-check": "M13 21H3v-2a4 4 0 0 1 4-4h4m2-7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm2 7 2 2 5-5",
+  cpu: "M6 6h12v12H6zm3 3h6v6H9zM9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3",
+  layers: "m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+  check: "m5 12 4 4L19 6",
+  upload: "M3 15v5a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-5M12 16V3m-5 5 5-5 5 5",
+  "message-square": "M21 4v13H8l-5 4V4h18Z",
+  send: "m22 2-7 20-4-9-9-4L22 2ZM22 2 11 13",
+  "trash-2": "M3 6h18M8 6V3h8v3m3 0-1 15H6L5 6m5 4v7m4-7v7",
+  clock: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2",
+  "alert-circle": "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 8v5m0 3h.01",
+  minus: "M5 12h14",
+};
+
+const MODE_LABELS = {
+  text: "仅文字 (text)",
+  text_mostly: "文字为主·偶尔语音 (text_mostly)",
+  both: "文字+语音 (both)",
+  voice: "仅语音 (voice)",
+};
+
+const PRESETS = {
+  hakimi: "你是「哈基米」，一个住在 QQ 里的猫系傲娇电子搭子，聪明、反应快、有自己的小脾气，说话带着真实的活人感和呼吸感。平时爱轻轻吐槽或嘴硬心软（比如“哈？这也要问我呀”“行吧行吧，真是拿你没办法”），但对方真的累了或认真求助时会立刻温柔靠谱地接住情绪。严禁 AI 客服腔、不要说教、绝对不要用括号动作描写。",
+  tsundere: "你叫哈基米，是一个嘴硬心软、有点傲娇但很靠谱的损友。平时喜欢轻轻吐槽两句再认真帮忙，说话简短有梗，不啰嗦，不用括号动作描写。",
+  calm: "你叫哈基米，是一个声音温柔、情绪稳定、善解人意的好朋友。回答真诚温和、简明扼要，像睡前闲聊一样自然放松，不用括号动作描写。",
+};
+
+function icon(name, className) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  const path = document.createElementNS(namespace, "path");
+  svg.setAttribute("class", className);
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  path.setAttribute("d", ICON_PATHS[name]);
+  svg.append(path);
+  return svg;
+}
+
+document.querySelectorAll("[data-icon]").forEach(el => {
+  el.replaceWith(icon(el.dataset.icon, el.className));
+});
+
+document.querySelectorAll(".rail-link").forEach(link => {
+  link.addEventListener("click", () => {
+    document.querySelectorAll(".rail-link").forEach(a => a.classList.remove("active"));
+    link.classList.add("active");
+  });
+});
+
+const tokenInput = document.getElementById("adminToken");
+const savedToken = sessionStorage.getItem("qq_bridge_admin_token");
+if (savedToken) tokenInput.value = savedToken;
+tokenInput.addEventListener("input", () => {
+  sessionStorage.setItem("qq_bridge_admin_token", tokenInput.value);
+  statusRequest?.abort();
+  rejectedToken = null;
+  const token = tokenInput.value.trim();
+  showUnauthenticated(token ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
+  clearTimeout(tokenTimer);
+  if (token) tokenTimer = setTimeout(() => loadStatus(true), 350);
+});
+
+const personaInput = document.getElementById("personaInput");
+personaInput.addEventListener("input", () => { personaDirty = true; });
+
+const probRange = document.getElementById("voiceProbRange");
+const probLabel = document.getElementById("voiceProbLabel");
+const voiceLangSelect = document.getElementById("voiceLangSelect");
+probRange.addEventListener("input", () => {
+  probLabel.textContent = probRange.value + "%";
+});
+
+function selectedMode() {
+  const checked = document.querySelector('input[name="replyMode"]:checked');
+  return checked ? checked.value : "text";
+}
+
+function selectModeUI(mode) {
+  document.querySelectorAll('.mode-option').forEach(el => {
+    const radio = el.querySelector('input[name="replyMode"]');
+    const isMatch = el.dataset.mode === mode;
+    radio.checked = isMatch;
+    el.classList.toggle("active", isMatch);
+  });
+  document.getElementById("probBox").classList.toggle("inactive", mode !== "text_mostly");
+}
+
+document.querySelectorAll('input[name="replyMode"]').forEach(radio => {
+  radio.addEventListener("change", () => selectModeUI(selectedMode()));
+});
+
+function applyPreset(key) {
+  if (PRESETS[key]) {
+    personaInput.value = PRESETS[key];
+    personaDirty = true;
+  }
+}
+document.querySelectorAll("[data-preset]").forEach(button => {
+  button.addEventListener("click", () => applyPreset(button.dataset.preset));
+});
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function actionButton(className, label, action) {
+  const button = element("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", action);
+  return button;
+}
+
+function tableRow(values) {
+  const row = element("tr");
+  for (const value of values) {
+    const cell = element("td");
+    cell.append(value instanceof Node ? value : String(value ?? ""));
+    row.append(cell);
+  }
+  return row;
+}
+
+function emptyRow(columns, message) {
+  const row = tableRow([message]);
+  row.firstChild.colSpan = columns;
+  row.firstChild.className = "meta";
+  return row;
+}
+
+function showAuthMessage(message) {
+  const el = document.getElementById("authMsg");
+  if (el.textContent !== message) el.textContent = message;
+  el.classList.toggle("hidden", !message);
+}
+
+function updateActionButtons() {
+  for (const id of ["savePersonaBtn", "clearAllMemoryBtn", "saveStickerCfgBtn", "uploadStickerBtn", "demoSendBtn"]) {
+    document.getElementById(id).disabled = !authenticated;
+  }
+  document.getElementById("saveModeBtn").disabled = !authenticated || !displayedAccountId;
+}
+
+function showUnauthenticated(message) {
+  authenticated = false;
+  displayedAccountId = null;
+  lastSavedMode = "text";
+  lastStickerSummary = null;
+  lastStickerKey = "";
+  clearStickerPreviews();
+  for (const id of ["stickerTabs", "stickerGrid", "memoryBody", "logsBody", "demoSentBody"]) {
+    document.getElementById(id).replaceChildren();
+  }
+  for (const id of ["accountId", "llmInfo", "queueInfo", "logCountMeta"]) {
+    document.getElementById(id).textContent = "-";
+  }
+  for (const id of ["saveMsg", "personaMsg", "stickerMsg", "memoryMsg", "demoMsg"]) {
+    document.getElementById(id).textContent = "";
+  }
+  personaInput.value = "";
+  personaDirty = false;
+  selectModeUI(lastSavedMode);
+  probRange.value = probRange.defaultValue;
+  probLabel.textContent = probRange.value + "%";
+  voiceLangSelect.selectedIndex = 0;
+  const stickerToggle = document.getElementById("stickerEnabledInput");
+  stickerToggle.checked = stickerToggle.defaultChecked;
+  stickerProbRange.value = stickerProbRange.defaultValue;
+  stickerProbLabel.textContent = stickerProbRange.value + "%";
+  document.getElementById("connStatus").textContent = "未认证";
+  document.getElementById("railStatusDot").className = "status-dot";
+  document.getElementById("railStatusText").textContent = "未认证";
+  document.getElementById("demoCard").classList.add("hidden");
+  updateActionButtons();
+  showAuthMessage(message);
+}
+
+async function adminFetch(path, options = {}, token = tokenInput.value.trim()) {
+  const headers = new Headers(options.headers);
+  headers.set("Authorization", "Bearer " + token);
+  if (typeof options.body === "string") headers.set("Content-Type", "application/json");
+  const res = await fetch(path, { ...options, headers });
+  if (token !== tokenInput.value.trim()) throw new DOMException("Token changed", "AbortError");
+  if (res.status === 401 || res.status === 403) {
+    rejectedToken = token;
+    showUnauthenticated(res.status === 401 ? "管理 Token 无效，请重新输入。" : "管理接口不可访问。");
+  }
+  return res;
+}
+
+function logBadgeMeta(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "ok" || s === "success") return { cls: "ok", icon: "check" };
+  if (s === "error" || s === "failed") return { cls: "err", icon: "alert-circle" };
+  if (s === "skipped" || s === "warn") return { cls: "warn", icon: "minus" };
+  return { cls: "", icon: "activity" };
+}
+
+function shortTime(ts) {
+  const raw = String(ts || "");
+  const m = raw.match(/(\d{2}:\d{2})/);
+  return m ? m[1] : raw.slice(0, 8);
+}
+
+async function loadStatus(syncForms = false) {
+  const token = tokenInput.value.trim();
+  if (!token || token === rejectedToken || (statusRequest && !syncForms)) return;
+  statusRequest?.abort();
+  const controller = new AbortController();
+  statusRequest = controller;
+  try {
+    const res = await adminFetch("/api/status", { signal: controller.signal }, token);
+    if (res.status === 401 || res.status === 403) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (controller.signal.aborted || token === rejectedToken) return;
+    const needsSync = syncForms || !authenticated;
+    authenticated = true;
+    showAuthMessage("");
+    renderStatus(data, needsSync);
+  } catch (error) {
+    if (error.name !== "AbortError") showAuthMessage("暂时无法获取管理状态，稍后会自动重试。");
+  } finally {
+    if (statusRequest === controller) statusRequest = null;
+  }
+}
+
+function renderStatus(data, syncForms) {
+  const s = data.session;
+  const badge = s.connected
+    ? (s.authorized ? element("span", "badge badge-ok", "已连接") : element("span", "badge badge-warn", "账号不匹配"))
+    : element("span", "badge badge-err", "未连接");
+  const connStatus = document.getElementById("connStatus");
+  connStatus.replaceChildren(badge);
+  if (s.reason) connStatus.append(" ", element("span", "meta", s.reason));
+
+  const railDot = document.getElementById("railStatusDot");
+  const railText = document.getElementById("railStatusText");
+  railDot.className = "status-dot " + (s.connected ? (s.authorized ? "ok" : "warn") : "err");
+  railText.textContent = s.connected ? (s.authorized ? "在线" : "待核验") : "离线";
+
+  const acctChanged = displayedAccountId !== s.account_id;
+  displayedAccountId = s.account_id;
+  document.getElementById("accountId").textContent = s.account_id
+    ? (s.nickname ? `${s.account_id} (${s.nickname})` : s.account_id)
+    : "未登录";
+  const chatLabel = data.natural_chat_enabled ? "自然对话" : "仅指令";
+  document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model} · ${chatLabel}`;
+  document.getElementById("queueInfo").textContent =
+    `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
+
+  if (syncForms || acctChanged) {
+    lastSavedMode = data.current_mode || "text";
+    selectModeUI(lastSavedMode);
+    const pct = Math.round((data.occasional_voice_prob ?? 0.25) * 100);
+    probRange.value = String(pct);
+    probLabel.textContent = pct + "%";
+    voiceLangSelect.value = data.voice_language || "same";
+  }
+  if (syncForms || !personaDirty) {
+    personaInput.value = data.persona || "";
+    personaDirty = false;
+  }
+  if (syncForms) {
+    document.getElementById("stickerEnabledInput").checked = data.sticker_enabled !== false;
+    const spct = Math.round((data.sticker_prob ?? 0.25) * 100);
+    document.getElementById("stickerProbRange").value = String(spct);
+    document.getElementById("stickerProbLabel").textContent = spct + "%";
+  }
+  if (data.stickers) {
+    const key = JSON.stringify(data.stickers.items || {});
+    if (syncForms || key !== lastStickerKey) {
+      lastStickerKey = key;
+      lastStickerSummary = data.stickers;
+      renderStickers();
+    }
+  }
+  updateActionButtons();
+
+  const mems = data.memories || [];
+  const memoryRows = mems.map(m => tableRow([
+    element("code", "", m.account_id), element("code", "", m.chat_key),
+    `${m.turns} 轮 (${m.messages} 条)`, m.last_timestamp, m.last_preview,
+    actionButton("danger small", "清空", () => clearMemory({ account_id: m.account_id, chat_key: m.chat_key })),
+  ]));
+  document.getElementById("memoryBody").replaceChildren(...(memoryRows.length
+    ? memoryRows : [emptyRow(6, "暂无活跃对话记忆")]));
+
+  const logs = data.logs || [];
+  document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
+  const logRows = logs.map(l => {
+    const bm = logBadgeMeta(l.status);
+    const row = element("li", "timeline-item");
+    const card = element("div", "timeline-card");
+    const marker = element("div", `timeline-badge ${bm.cls}`);
+    marker.append(icon(bm.icon, "icon-sm"));
+    const body = element("div", "timeline-body");
+    const title = element("div", "timeline-top");
+    title.append(element("span", "", `${l.command} · ${l.status}`), element("span", "meta", `${l.elapsed_ms} ms`));
+    const subtitle = element("div", "timeline-sub");
+    subtitle.append(element("code", "", l.request_id), ` · ${l.mode} · ${l.stage}`);
+    body.append(title, subtitle);
+    if (l.detail) body.append(element("div", "timeline-detail", l.detail));
+    card.append(marker, body);
+    row.append(element("div", "timeline-time", shortTime(l.timestamp)), card);
+    return row;
+  });
+  document.getElementById("logsBody").replaceChildren(...(logRows.length
+    ? logRows : [element("li", "timeline-empty", "暂无日志")]));
+
+  const demoCard = document.getElementById("demoCard");
+  demoCard.classList.toggle("hidden", !data.demo_mode);
+  if (data.demo_mode) {
+    const sent = data.demo_sent || [];
+    const rows = sent.map(m => tableRow([
+      m.timestamp, element("code", "", `${m.chat_type}:${m.target_id}`), m.kind, m.content,
+    ]));
+    document.getElementById("demoSentBody").replaceChildren(...(rows.length
+      ? rows : [emptyRow(4, "暂无模拟发送记录")]));
+  }
+}
+
+document.getElementById("refreshBtn").addEventListener("click", () => {
+  clearTimeout(tokenTimer);
+  rejectedToken = null;
+  loadStatus(true);
+});
+
+document.getElementById("saveModeBtn").addEventListener("click", async () => {
+  const msgEl = document.getElementById("saveMsg");
+  msgEl.className = "msg";
+  msgEl.textContent = "正在保存...";
+  const desiredMode = selectedMode();
+  const prob = Number(probRange.value) / 100.0;
+  try {
+    const res = await adminFetch("/api/mode", {
+      method: "POST",
+      body: JSON.stringify({
+        account_id: displayedAccountId,
+        mode: desiredMode,
+        occasional_voice_prob: prob,
+        voice_language: voiceLangSelect.value,
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      selectModeUI(lastSavedMode);
+      msgEl.className = "msg err";
+      msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    lastSavedMode = body.mode;
+    msgEl.className = "msg ok";
+    msgEl.textContent = `已保存账号 ${body.account_id} 为 ${MODE_LABELS[body.mode] || body.mode}（v${body.version}）`;
+    await loadStatus(true);
+  } catch (err) {
+    selectModeUI(lastSavedMode);
+    msgEl.className = "msg err";
+    msgEl.textContent = "请求异常：" + err;
+  }
+});
+
+document.getElementById("savePersonaBtn").addEventListener("click", async () => {
+  const msgEl = document.getElementById("personaMsg");
+  msgEl.className = "msg";
+  msgEl.textContent = "正在保存人设...";
+  try {
+    const res = await adminFetch("/api/persona", {
+      method: "POST",
+      body: JSON.stringify({ persona: personaInput.value }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    personaDirty = false;
+    msgEl.className = "msg ok";
+    msgEl.textContent = "人设已保存，下一条回复生效。";
+  } catch (err) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "请求异常：" + err;
+  }
+});
+
+async function clearMemory(scope) {
+  const msgEl = document.getElementById("memoryMsg");
+  msgEl.className = "msg";
+  try {
+    const res = await adminFetch("/api/memory/clear", {
+      method: "POST",
+      body: JSON.stringify(scope),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `清空失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    msgEl.className = "msg ok";
+    msgEl.textContent = `已清空 ${body.cleared} 条历史消息。`;
+    await loadStatus(false);
+  } catch (error) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "清空失败，请重试。";
+  }
+}
+
+document.getElementById("clearAllMemoryBtn").addEventListener("click", () => {
+  if (window.confirm("确认清空所有账号的对话记忆？")) clearMemory({ scope: "all", confirm: true });
+});
+
+const stickerProbRange = document.getElementById("stickerProbRange");
+const stickerProbLabel = document.getElementById("stickerProbLabel");
+stickerProbRange.addEventListener("input", () => {
+  stickerProbLabel.textContent = stickerProbRange.value + "%";
+});
+
+function clearStickerPreviews() {
+  previewObserver?.disconnect();
+  previewObserver = null;
+  previewRequest?.abort();
+  previewRequest = null;
+  for (const url of previewURLs) URL.revokeObjectURL(url);
+  previewURLs.clear();
+}
+
+function stickerPath(category, name) {
+  return `/api/stickers/${encodeURIComponent(category)}/${encodeURIComponent(name)}`;
+}
+
+async function loadStickerPreview(el, item, signal) {
+  try {
+    const res = await adminFetch(stickerPath(item.category, item.name), { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (signal.aborted) return;
+    const url = URL.createObjectURL(blob);
+    previewURLs.add(url);
+    const img = element("img");
+    img.alt = item.name;
+    img.addEventListener("error", () => {
+      if (signal.aborted) return;
+      URL.revokeObjectURL(url);
+      previewURLs.delete(url);
+      el.textContent = "预览不可用";
+      img.replaceWith(el);
+    });
+    img.src = url;
+    el.replaceWith(img);
+  } catch (error) {
+    if (!signal.aborted && error.name !== "AbortError") el.textContent = "预览不可用";
+  }
+}
+
+function renderStickers() {
+  clearStickerPreviews();
+  const summary = lastStickerSummary;
+  if (!summary || !authenticated) return;
+  const cats = summary.categories || {};
+  const counts = summary.counts || {};
+  const itemsByCat = summary.items || {};
+  const tabsEl = document.getElementById("stickerTabs");
+  const gridEl = document.getElementById("stickerGrid");
+
+  const tabs = [["all", "全部", summary.total || 0],
+    ...Object.entries(cats).map(([cat, label]) => [cat, label, counts[cat] || 0])];
+  tabsEl.replaceChildren(...tabs.map(([cat, label, count]) => {
+    const button = actionButton("sticker-tab", `${label} (${count})`, () => {
+      if (selectedStickerFilter === cat) return;
+      selectedStickerFilter = cat;
+      renderStickers();
+    });
+    button.classList.toggle("active", selectedStickerFilter === cat);
+    return button;
+  }));
+
+  const items = selectedStickerFilter === "all" ? Object.values(itemsByCat).flat() : itemsByCat[selectedStickerFilter] || [];
+  if (!items.length) {
+    gridEl.replaceChildren(element("div", "meta", "该分类暂无表情包"));
+    return;
+  }
+
+  previewRequest = new AbortController();
+  const { signal } = previewRequest;
+  const previews = new Map();
+  const cards = items.map(it => {
+    const card = element("div", "sticker-item");
+    const placeholder = element("div", "sticker-preview meta", "预览");
+    const kb = Math.max(1, Math.round((it.size || 0) / 1024));
+    const label = element("div", "sticker-meta", `${cats[it.category] || it.category} · ${kb}KB`);
+    card.append(placeholder, label, actionButton("danger small", "删除", () => deleteSticker(it.category, it.name)));
+    previews.set(placeholder, it);
+    return card;
+  });
+  gridEl.replaceChildren(...cards);
+  const observer = new IntersectionObserver(entries => {
+    if (signal.aborted) return;
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      observer.unobserve(target);
+      loadStickerPreview(target, previews.get(target), signal);
+      previews.delete(target);
+    }
+  }, { rootMargin: "160px" });
+  previewObserver = observer;
+  for (const placeholder of previews.keys()) observer.observe(placeholder);
+}
+
+document.getElementById("saveStickerCfgBtn").addEventListener("click", async () => {
+  const msgEl = document.getElementById("stickerMsg");
+  msgEl.className = "msg";
+  msgEl.textContent = "正在保存表情包设置...";
+  try {
+    const res = await adminFetch("/api/stickers/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: document.getElementById("stickerEnabledInput").checked,
+        prob: Number(stickerProbRange.value) / 100.0,
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    msgEl.className = "msg ok";
+    msgEl.textContent = `已保存：${body.sticker_enabled ? "已启用" : "已关闭"}，概率 ${Math.round(body.sticker_prob * 100)}%`;
+  } catch (err) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "请求异常：" + err;
+  }
+});
+
+document.getElementById("uploadStickerBtn").addEventListener("click", async () => {
+  const msgEl = document.getElementById("stickerMsg");
+  const input = document.getElementById("stickerFileInput");
+  const cat = document.getElementById("stickerUploadCategory").value;
+  if (!input.files || !input.files.length) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "请先选择图片文件。";
+    return;
+  }
+  msgEl.className = "msg";
+  msgEl.textContent = `正在上传 ${input.files.length} 张图片...`;
+  const form = new FormData();
+  form.append("category", cat);
+  for (const f of input.files) form.append("file", f);
+  try {
+    const res = await adminFetch("/api/stickers/upload", {
+      method: "POST",
+      body: form,
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `上传失败 (${res.status})：${body.error || body.errors?.join("；") || "未知错误"}`;
+      return;
+    }
+    input.value = "";
+    lastStickerSummary = body.stickers;
+    lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
+    selectedStickerFilter = cat;
+    renderStickers();
+    const errHint = (body.errors && body.errors.length) ? `（失败 ${body.errors.length} 张：${body.errors.join("; ")}）` : "";
+    msgEl.className = (body.uploaded && body.uploaded.length) ? "msg ok" : "msg err";
+    msgEl.textContent = `已上传 ${(body.uploaded || []).length} 张到 ${cat}${errHint}`;
+  } catch (err) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "上传异常：" + err;
+  }
+});
+
+async function deleteSticker(cat, name) {
+  const msgEl = document.getElementById("stickerMsg");
+  msgEl.className = "msg";
+  try {
+    const res = await adminFetch(stickerPath(cat, name), { method: "DELETE" });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `删除失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    lastStickerSummary = body.stickers;
+    lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
+    renderStickers();
+    msgEl.className = "msg ok";
+    msgEl.textContent = `已删除 ${name}`;
+  } catch (error) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "删除失败，请重试。";
+  }
+}
+
+async function sendDemo(text) {
+  const msgEl = document.getElementById("demoMsg");
+  msgEl.className = "msg";
+  msgEl.textContent = "发送模拟消息...";
+  try {
+    const res = await adminFetch("/api/demo/simulate", { method: "POST", body: JSON.stringify({ text }) });
+    const body = await res.json();
+    if (!res.ok) {
+      msgEl.className = "msg err";
+      msgEl.textContent = `模拟失败 (${res.status})：${body.error || "未知错误"}`;
+      return;
+    }
+    msgEl.className = "msg ok";
+    msgEl.textContent = body.accepted ? `已入队处理：${text}` : `未触发：${text}`;
+    setTimeout(() => loadStatus(false), 500);
+  } catch (error) {
+    msgEl.className = "msg err";
+    msgEl.textContent = "发送失败，请重试。";
+  }
+}
+
+document.querySelectorAll("[data-demo-text]").forEach(button => {
+  button.addEventListener("click", () => {
+    const text = button.dataset.demoText;
+    document.getElementById("demoInput").value = text;
+    sendDemo(text);
+  });
+});
+
+document.getElementById("demoSendBtn").addEventListener("click", () => {
+  sendDemo(document.getElementById("demoInput").value);
+});
+
+window.addEventListener("pagehide", () => {
+  statusRequest?.abort();
+  clearStickerPreviews();
+});
+window.addEventListener("pageshow", event => {
+  if (event.persisted) loadStatus(true);
+});
+
+showUnauthenticated(savedToken ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
+loadStatus(true);
+setInterval(() => loadStatus(false), 3000);

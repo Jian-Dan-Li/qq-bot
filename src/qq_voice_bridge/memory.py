@@ -26,6 +26,9 @@ class ConversationMemoryStore:
         self._ttl_sec = max(60, ttl_sec)
         self._lock = threading.RLock()
         self._sessions: dict[str, list[dict[str, Any]]] = {}
+        self._clear_generation = 0
+        self._account_clear_generations: dict[str, int] = {}
+        self._chat_clear_generations: dict[tuple[str, str], int] = {}
         self._load()
 
     @staticmethod
@@ -106,6 +109,8 @@ class ConversationMemoryStore:
         chat_key: str,
         user_text: str,
         assistant_text: str,
+        *,
+        expected_generation: tuple[int, int, int] | None = None,
     ) -> None:
         u = user_text.strip()
         a = assistant_text.strip()
@@ -116,6 +121,11 @@ class ConversationMemoryStore:
         now = time.time()
         ts_str = utc_now_iso()
         with self._lock:
+            if (
+                expected_generation is not None
+                and expected_generation != self.get_clear_generation(account_id, chat_key)
+            ):
+                return
             self._prune_expired_locked(now)
             items = list(self._sessions.get(key, []))
             items.append({"role": "user", "content": u, "ts": now, "timestamp": ts_str})
@@ -123,9 +133,22 @@ class ConversationMemoryStore:
             self._sessions[key] = items[-self._max_messages :]
             self._write_atomic_locked()
 
+    def get_clear_generation(self, account_id: str, chat_key: str) -> tuple[int, int, int]:
+        """Capture the clear generations for a turn before awaiting its reply."""
+        account = account_id.strip()
+        chat = (account, chat_key.strip())
+        with self._lock:
+            return (
+                self._clear_generation,
+                self._account_clear_generations.get(account, 0),
+                self._chat_clear_generations.get(chat, 0),
+            )
+
     def clear_chat(self, account_id: str, chat_key: str) -> int:
         key = self._session_key(account_id, chat_key)
+        chat = (account_id.strip(), chat_key.strip())
         with self._lock:
+            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
             removed = len(self._sessions.pop(key, []))
             if removed:
                 self._write_atomic_locked()
@@ -135,11 +158,18 @@ class ConversationMemoryStore:
         with self._lock:
             removed = 0
             if account_id is None:
+                self._clear_generation += 1
+                self._account_clear_generations.clear()
+                self._chat_clear_generations.clear()
                 for items in self._sessions.values():
                     removed += len(items)
                 self._sessions.clear()
             else:
-                prefix = f"{account_id.strip()}:"
+                account = account_id.strip()
+                self._account_clear_generations[account] = (
+                    self._account_clear_generations.get(account, 0) + 1
+                )
+                prefix = f"{account}:"
                 for key in list(self._sessions.keys()):
                     if key.startswith(prefix):
                         removed += len(self._sessions.pop(key))

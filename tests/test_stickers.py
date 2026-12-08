@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 from typing import Any, Sequence
+from unittest.mock import Mock
 
 import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 import httpx
 import pytest
 
+from qq_voice_bridge import stickers
 from qq_voice_bridge.admin_server import AdminServer
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.llm_client import CloudLLMClient, extract_sticker_tag
@@ -19,6 +23,28 @@ from qq_voice_bridge.worker import BridgeWorker
 # Minimal valid 1x1 PNG header bytes (passes magic-byte check)
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 GIF_BYTES = b"GIF89a" + b"\x00" * 24
+
+
+def test_sticker_upload_grants_group_read_after_publish(tmp_path: Path, monkeypatch) -> None:
+    store = StickerStore(tmp_path / "stickers")
+    chmod_calls = []
+    real_chmod = Path.chmod
+
+    def record_chmod(path: Path, mode: int) -> None:
+        assert path.read_bytes() == PNG_BYTES
+        chmod_calls.append((path, mode))
+        if os.name == "posix":
+            real_chmod(path, mode)
+
+    monkeypatch.setattr(stickers, "os", Mock(wraps=os, name="sticker_os"))
+    monkeypatch.setattr(stickers.os, "name", "posix")
+    monkeypatch.setattr(Path, "chmod", record_chmod)
+    uploaded = store.save_upload("happy", "cat.png", PNG_BYTES)
+    path = store.resolve_file("happy", str(uploaded["name"]))
+    assert path is not None
+    assert chmod_calls == [(path, 0o640)]
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
 
 def test_sticker_store_upload_pick_security_and_delete(tmp_path: Path) -> None:
@@ -57,6 +83,62 @@ def test_sticker_store_upload_pick_security_and_delete(tmp_path: Path) -> None:
     assert store.delete("tsundere", str(item1["name"])) is True
     assert store.delete("tsundere", str(item1["name"])) is False
     assert store.summary()["total"] == 1
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction", "outside_root", "other_category"])
+def test_unsafe_category_is_rejected_by_all_sticker_operations(tmp_path, monkeypatch, kind) -> None:
+    store = StickerStore(tmp_path / "stickers")
+    category = store.root_dir / "happy"
+    image = category / "cat.png"
+    image.write_bytes(PNG_BYTES)
+    assert store.summary()["counts"]["happy"] == 1
+
+    if kind in {"symlink", "junction"}:
+        probe = "is_symlink" if kind == "symlink" else "is_junction"
+        real_probe = getattr(Path, probe, lambda path: False)
+        monkeypatch.setattr(Path, probe, lambda path: path == category or real_probe(path), raising=False)
+    else:
+        outside = tmp_path / "elsewhere" if kind == "outside_root" else store.root_dir / "angry"
+        real_resolve = Path.resolve
+        monkeypatch.setattr(Path, "resolve", lambda path, *a, **kw: outside if path == category else real_resolve(path, *a, **kw))
+
+    store.ensure_dirs()
+    assert store.summary()["counts"]["happy"] == 0
+    assert not store.has_any()
+    assert store.resolve_file("happy", image.name) is None
+    assert store.pick("happy", "chat") is None
+    assert store.pick_from_any(["happy"], "chat") is None
+    assert not store.delete("happy", image.name)
+    with pytest.raises(ValueError):
+        store.save_upload("happy", "new.png", PNG_BYTES)
+    assert list(category.iterdir()) == [image]
+
+
+@pytest.mark.parametrize("kind", ["symlink", "outside_root", "other_category"])
+def test_unsafe_sticker_file_is_rejected_even_when_listing_is_cached(tmp_path, monkeypatch, kind) -> None:
+    store = StickerStore(tmp_path / "stickers")
+    image = store.root_dir / "happy" / "stk-0123456789ab.png"
+    image.write_bytes(PNG_BYTES)
+    assert store.summary()["total"] == 1
+
+    if kind == "symlink":
+        real_probe = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == image or real_probe(path))
+    else:
+        outside = tmp_path if kind == "outside_root" else store.root_dir / "angry"
+        real_resolve = Path.resolve
+        monkeypatch.setattr(Path, "resolve", lambda path, *a, **kw: outside / image.name if path == image else real_resolve(path, *a, **kw))
+
+    assert store.summary()["total"] == 0
+    assert store.available_categories() == []
+    assert store.resolve_file("happy", image.name) is None
+    assert store.pick("happy", "chat") is None
+    assert store.pick_from_any(["happy"], "chat") is None
+    assert not store.delete("happy", image.name)
+    monkeypatch.setattr(stickers.uuid, "uuid4", lambda: Mock(hex="0123456789ab"))
+    with pytest.raises(ValueError):
+        store.save_upload("happy", "new.png", PNG_BYTES + b"new")
+    assert image.read_bytes() == PNG_BYTES
 
 
 @pytest.mark.asyncio
@@ -264,6 +346,8 @@ async def test_admin_server_sticker_upload_settings_get_and_delete(tmp_path: Pat
 
         # Preview GET
         r3 = await client.get(f"/api/stickers/tsundere/{fname}")
+        assert r3.status == 401
+        r3 = await client.get(f"/api/stickers/tsundere/{fname}", headers=headers)
         assert r3.status == 200
         assert await r3.read() == PNG_BYTES
 

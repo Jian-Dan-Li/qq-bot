@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -28,21 +29,41 @@ async def _run(args: argparse.Namespace) -> None:
     env_path = Path(args.env) if args.env else None
     config = BridgeConfig.from_env(env_file=env_path)
     app = BridgeApplication(config, demo_mode=args.demo)
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    assert main_task is not None
+    registered_signals: list[signal.Signals] = []
+    stopping = False
 
-    await app.start()
-    print(
-        f"管理页已启动：http://{app.config.admin_host}:{app.config.admin_port}"
-        + (f"  (Demo 模式默认 ADMIN_TOKEN={app.config.admin_token})" if args.demo else "")
-    )
-    print("按 Ctrl+C 停止服务。")
+    def request_stop() -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            main_task.cancel()
 
-    stop_event = asyncio.Event()
     try:
-        await stop_event.wait()
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(signum, request_stop)
+            except (NotImplementedError, RuntimeError):
+                # Windows event loops and non-main threads cannot register these handlers.
+                continue
+            registered_signals.append(signum)
+        await app.start()
+        print(f"管理页已启动：http://{app.config.admin_host}:{app.config.admin_port}")
+        if args.demo:
+            print(f"Demo 临时会话 Token：{app.config.admin_token}")
+        print("按 Ctrl+C 停止服务。")
+        await asyncio.Event().wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
-        await app.stop()
+        stopping = True
+        try:
+            await app.stop()
+        finally:
+            for signum in registered_signals:
+                loop.remove_signal_handler(signum)
 
 
 def main() -> None:

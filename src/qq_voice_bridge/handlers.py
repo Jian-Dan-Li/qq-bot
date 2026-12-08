@@ -5,7 +5,8 @@ import random
 import time
 import uuid
 from collections import OrderedDict, deque
-from typing import Any, Awaitable, Callable, Sequence
+from enum import Enum
+from typing import Any, Awaitable, Callable
 
 from . import _group_message, _message_content, _poke_notice
 from .config import BridgeConfig
@@ -18,6 +19,7 @@ from ._group_message import (
     parse_summary_scope,
 )
 from ._message_content import (
+    MessageCacheKey,
     _extract_sender_id,
     _extract_sender_name,
     detect_voice_intent,
@@ -102,31 +104,42 @@ class MessageHandler:
         self._group_repeat_state: dict[str, tuple[str, set[str], bool]] = {}
         self._group_repeat_last_trigger: dict[str, float] = {}
         self._group_recent_speakers: dict[str, deque[tuple[float, str]]] = {}
-        self._bot_sent_msg_ids: OrderedDict[str, str] = OrderedDict()
-        self._seen_msg_index: OrderedDict[str, tuple[str, str, tuple[str, ...]]] = OrderedDict()
+        self._bot_sent_msg_ids: OrderedDict[MessageCacheKey, str] = OrderedDict()
+        self._seen_msg_index: OrderedDict[MessageCacheKey, tuple[str, str, tuple[str, ...]]] = OrderedDict()
         self._poke_last_trigger: dict[str, float] = {}
         self._poke_last_sender: dict[str, str] = {}
         self._poke_warned_in_cooldown: dict[str, bool] = {}
         self._poke_back_last_trigger: dict[str, float] = {}
         self._poke_last_reply: dict[str, str] = {}
 
-    def record_bot_message_id(self, message_id: str, text: str = "") -> None:
-        _message_content.record_bot_message_id(self, message_id, text)
-
-    def _cache_seen_message(
+    def record_bot_message_id(
         self,
         message_id: str,
-        sender_id: str,
-        text: str,
-        image_urls: Sequence[str] = (),
+        text: str = "",
+        *,
+        account_id: str,
+        chat_type: str | Enum,
+        target_id: str,
     ) -> None:
-        _message_content._cache_seen_message(self, message_id, sender_id, text, image_urls)
+        _message_content.record_bot_message_id(
+            self, message_id, text, account_id=account_id, chat_type=chat_type, target_id=target_id
+        )
 
-    async def _resolve_quoted(
-        self, reply_ids: set[str], account_id: str, chat_type: ChatType
-    ) -> tuple[bool, str, str, tuple[str, ...]]:
-        """Return (is_reply_to_bot, quoted_sender_id, quoted_context_text, quoted_image_urls)."""
-        return await _message_content._resolve_quoted(self, reply_ids, account_id, chat_type)
+    def _group_quote_lookup_allowed(
+        self, group_id: str, sender_id: str, text: str, now: float
+    ) -> bool:
+        command = parse_command(text, natural_chat=False)
+        if command and command[0] == "summary" and self._config.group_summary_enabled:
+            return False  # Explicit summaries do not consume quote content.
+        if command and command[0] == "ping":
+            return True  # Group /ping is exempt from the chat cooldown.
+        if sender_id in self._config.effective_group_vip_qq():
+            last = self._group_vip_last_trigger.get(group_id)
+            cooldown = self._config.group_cooldown_sec
+        else:
+            last = self._group_other_last_trigger.get(group_id)
+            cooldown = self._config.group_other_cooldown_sec
+        return last is None or now - last >= cooldown
 
     def _record_group_speaker(self, group_id: str, sender_id: str, now: float) -> None:
         _group_message._record_group_speaker(self, group_id, sender_id, now)
@@ -172,21 +185,33 @@ class MessageHandler:
         else:
             return False
 
+        raw_msg_id = event.get("message_id")
+        message_id = str(raw_msg_id).strip() if raw_msg_id is not None else ""
+        chat_key = f"{chat_type}:{target_id}"
+        if message_id and not self._dedup.mark_if_new(account_id, chat_key, message_id):
+            logger.info(
+                "Duplicate message skipped: account=%s chat=%s msg=%s",
+                account_id,
+                chat_key,
+                message_id,
+            )
+            return False
+
         raw_msg_segments = event.get("message")
-        plain_text, mentions, reply_ids, own_image_urls = extract_message_content(
+        plain_text, mentions, reply_ids, own_image_urls = _message_content._extract_message_content(
             raw_msg_segments,
             self_id=account_id,
-            include_other_at_names=False,
             max_image_bytes=self._config.vision_max_bytes,
             max_images=self._config.vision_max_images,
         )
-        raw_msg_id = event.get("message_id")
-        message_id = str(raw_msg_id).strip() if raw_msg_id is not None else ""
-
-        # Resolve quote first so we know quoted_sender_id and quoted_image_urls,
-        # and can strip QQ's auto-inserted leading @quoted_sender cleanly.
+        allow_lookup = (
+            chat_type != "group" or not reply_ids
+            or self._group_quote_lookup_allowed(target_id, sender_id, plain_text, self._clock())
+        )
         is_reply_to_bot, quoted_sender_id, quoted_context, quoted_image_urls = (
-            await self._resolve_quoted(reply_ids, account_id, chat_type)
+            await _message_content._resolve_quoted(
+                self, reply_ids, account_id, chat_type, target_id, allow_lookup=allow_lookup
+            )
         )
         rich_text, _, _, _ = extract_message_content(
             raw_msg_segments,
@@ -204,7 +229,8 @@ class MessageHandler:
 
         # Cache every incoming message (including pure-image messages!) so later quotes find it in 0ms
         if message_id and (rich_text or own_image_urls):
-            self._cache_seen_message(message_id, sender_id, rich_text, own_image_urls)
+            key = _message_content._message_cache_key(account_id, chat_type, target_id, message_id)
+            _message_content._cache_seen_message(self, key, sender_id, rich_text, own_image_urls)
 
         is_quote_only_mention = bool(
             not rich_text and chat_type == "group" and reply_ids and account_id in mentions
@@ -222,16 +248,6 @@ class MessageHandler:
         if not rich_text and not (is_quote_only_mention or is_private_image_only or is_group_image_mention):
             if chat_type == "group":
                 self._group_repeat_state.pop(target_id, None)
-            return False
-
-        chat_key = f"{chat_type}:{target_id}"
-        if message_id and not self._dedup.mark_if_new(account_id, chat_key, message_id):
-            logger.info(
-                "Duplicate message skipped: account=%s chat=%s msg=%s",
-                account_id,
-                chat_key,
-                message_id,
-            )
             return False
 
         sender_name = _extract_sender_name(event, sender_id)

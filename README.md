@@ -13,6 +13,7 @@
 - **中文字幕 + 日语口语双语语音 & 多情绪参考音动态切换**：
   - 设置 `VOICE_LANGUAGE=ja` 后，单次 LLM JSON 请求同时生成 QQ 中文回复、地道日语语音台词与语气标签（`normal` / `intense` / `stern` / `surprised` 等）。
   - 支持热加载多情绪参考音配置（参考 `voice_refs.example.json` 复制到 `data/voice_refs.json`），要求每条参考音频在 3～10 秒内。
+    `ref_audio` 和 `TTS_REF_AUDIO` 由实际运行 GPT-SoVITS 的主机解析。Windows 宿主使用 Windows 路径，例如 `D:/qq-voice/voices/ref_normal.wav`。Linux 宿主将其改为 Linux 路径，例如 `/home/user/gpt-sovits/refs/ref_normal.wav`。通过 SSH 反向隧道连接 Windows 上的 GPT-SoVITS 时，仍使用 Windows 路径。
   - `/say` 指令（群内仅 VIP 可用）强制附带语音，支持 `#强烈` / `#威严` / `#惊讶` / `#平静` 手动指定语气与自动语义推断，并采用低温（`0.2`）严格保标点翻译（原句已是日语假名时直通合成）。
 - **多供应商 LLM + 429/503/超时自动降级 + Cloudflare AI Gateway**：
   - 支持 `gemini`、`deepseek`（兼容任意 OpenAI `/chat/completions` 中转站）与 `openai`。
@@ -73,6 +74,9 @@ Windows 也可直接使用根目录启动脚本：
    ```powershell
    .\deploy-linux.ps1 -Target <your-ssh-alias>
    ```
+   默认要求工作区干净，并从 `HEAD` 提交打包。用 `-Ref <commit-or-tag>` 指定其他 Git 提交，发布目录中的 `.commit_sha` 记录实际提交。传入 `-AllowDirty` 会改为打包当前工作区，并在 `.commit_sha` 中记录 `dirty`。两种包均包含 `voice_refs.example.json`。
+
+   部署成功后保留最近 5 个发布目录，并额外保护当前版本和上一版回滚目录。上传目录中超过 7 天的 `.tar` 与 `deploy-*.sh` 文件会被清理。
 3. 通过 SSH 隧道在本机安全访问远端管理台（`8787`）与 LLBot WebUI（`3080`）：
    - 纯管理：`open-remote-console.bat <your-ssh-alias>`
    - 管理 + 反向映射本机显卡 TTS（`-R 127.0.0.1:9880:127.0.0.1:9880`）：`open-remote-with-local-tts.bat <your-ssh-alias>`

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
+from enum import Enum
 from typing import Any
 
 import pytest
@@ -94,12 +97,52 @@ async def test_private_summary_is_ignored_and_same_id_can_trigger_group_summary(
 
 
 @pytest.mark.asyncio
-async def test_ignored_group_image_can_be_quoted_in_private_chat() -> None:
+async def test_summary_falls_back_per_invalid_timestamp() -> None:
+    enqueued: list[CommandTask] = []
+    now = 1_700_000_000.0
+    invalid = (float("nan"), float("inf"), float("-inf"), 1e20, 10**500, True)
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    async def fetch_history(_group_id: str, *, count: int) -> list[dict[str, Any]]:
+        return [
+            dict(_message("20003", f"history-{i}", f"历史发言 {i}"), time=timestamp)
+            for i, timestamp in enumerate((*invalid, now - 120))
+        ]
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_group_ids=frozenset({"88888"}), group_chime_enabled=False),
+        enqueue,
+        fetch_group_history=fetch_history,
+        wall_clock_fn=lambda: now,
+    )
+    local = dict(_message("20003", "local", "本地发言"), time=float("inf"))
+    assert not await handler.handle_event(local, SESSION)
+    assert await handler.handle_event(_message("20002", "summary", "/summary 15"), SESSION)
+
+    lines = enqueued[0].ambient_context
+    assert lines[0].endswith(f"]: 历史发言 {len(invalid)}")
+    assert {line.split("]: ")[1] for line in lines[1:]} == {
+        "本地发言", *(f"历史发言 {i}" for i in range(len(invalid))),
+    }
+    assert len({line.split(" ")[0] for line in lines[1:]}) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_image_cannot_be_quoted_in_private_chat(caplog: pytest.LogCaptureFixture) -> None:
     enqueued: list[CommandTask] = []
 
     async def enqueue(task: CommandTask) -> bool:
         enqueued.append(task)
         return True
+
+    fetched: list[str] = []
+
+    async def fetch_message(mid: str) -> dict[str, Any]:
+        fetched.append(mid)
+        return image
 
     handler = MessageHandler(
         BridgeConfig(
@@ -108,6 +151,7 @@ async def test_ignored_group_image_can_be_quoted_in_private_chat() -> None:
             vision_enabled=True,
         ),
         enqueue,
+        fetch_message=fetch_message,
     )
     image_url = "https://img.example/plan.png"
     image = _message(
@@ -120,16 +164,213 @@ async def test_ignored_group_image_can_be_quoted_in_private_chat() -> None:
         "quote-1",
         "帮我看看",
         private=True,
-        segments=(
-            {"type": "reply", "data": {"id": "image-1"}},
-            {"type": "at", "data": {"qq": "20003", "name": "群友"}},
-        ),
+        segments=({"type": "reply", "data": {"id": "image-1"}},),
     )
     assert await handler.handle_event(quote, SESSION)
     assert len(enqueued) == 1
-    assert enqueued[0].image_urls == (image_url,)
+    assert fetched == ["image-1"]
+    assert enqueued[0].image_urls == ()
     assert enqueued[0].argument == "帮我看看"
-    assert "一张图片" in enqueued[0].quoted_context
+    assert enqueued[0].quoted_context == ""
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["same", "group", "account"])
+async def test_group_quote_cache_is_scoped(scope: str) -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_group_ids=frozenset({"88888", "99999"}), vision_enabled=True),
+        enqueue,
+    )
+    url = "https://img.example/plan.png"
+    await handler.handle_event(
+        _message("20003", "cached", "路线图", segments=({"type": "image", "data": {"url": url}},)),
+        SESSION,
+    )
+    session = replace(SESSION, account_id="10002") if scope == "account" else SESSION
+    quote = _message("20002", "quote", "帮我看看", segments=(
+        {"type": "reply", "data": {"id": "cached"}},
+        {"type": "at", "data": {"qq": session.account_id}},
+    ))
+    quote["self_id"] = session.account_id
+    if scope == "group":
+        quote["group_id"] = "99999"
+    assert await handler.handle_event(quote, session)
+    assert enqueued[-1].image_urls == ((url,) if scope == "same" else ())
+    assert ("路线图" in enqueued[-1].quoted_context) == (scope == "same")
+
+
+@pytest.mark.asyncio
+async def test_bot_receipt_scope_accepts_chat_type_enum() -> None:
+    class Chat(Enum):
+        GROUP = "group"
+
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_group_ids=frozenset({"88888", "99999"})), enqueue)
+    handler.record_bot_message_id(
+        "sent", "同群消息", account_id="10001", chat_type=Chat.GROUP, target_id="88888",
+    )
+    quote = _message("20002", "quote", "回复", segments=({"type": "reply", "data": {"id": "sent"}},))
+    assert not await handler.handle_event(dict(quote, group_id="99999"), SESSION)
+    assert await handler.handle_event(quote, SESSION)
+    assert "同群消息" in enqueued[-1].quoted_context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ownership", "accepted"), [
+    ({"user_id": 20002}, True),
+    ({"sender": {"user_id": 20002}, "target_id": 10001}, True),
+    ({"user_id": 10001, "target_id": 20002}, True),
+    ({"user_id": 10001}, False),
+    ({"user_id": 20003}, False),
+    ({"user_id": 20002, "target_id": 20003}, False),
+    ({"user_id": 20002, "self_id": 10002}, False),
+    ({"user_id": 20002, "message_type": None}, False),
+])
+async def test_private_quote_lookup_checks_ownership(ownership: dict[str, Any], accepted: bool) -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    url = "https://img.example/plan.png"
+
+    async def fetch_message(_mid: str) -> dict[str, Any]:
+        return {"message_type": "private", "message": [
+            {"type": "text", "data": {"text": "引用原文"}},
+            {"type": "image", "data": {"url": url}},
+        ], **ownership}
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_private_qq=frozenset({"20002"}), vision_enabled=True),
+        enqueue,
+        fetch_message=fetch_message,
+    )
+    quote = _message("20002", "quote", "帮我看看", private=True, segments=(
+        {"type": "reply", "data": {"id": "old"}},
+    ))
+    assert await handler.handle_event(quote, SESSION)
+    assert enqueued[-1].image_urls == ((url,) if accepted else ())
+    assert ("引用原文" in enqueued[-1].quoted_context) == accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("group_id", "accepted"), [(88888, True), (99999, False), (None, False)])
+async def test_group_sticker_receipt_requires_matching_lookup_for_image(
+    group_id: int | None, accepted: bool
+) -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    url = "https://img.example/sticker.png"
+
+    async def fetch_message(_mid: str) -> dict[str, Any]:
+        return {
+            "message_type": "group", "group_id": group_id, "user_id": 10001, "self_id": 10001,
+            "message": [{"type": "image", "data": {"url": url}}],
+        }
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_group_ids=frozenset({"88888"}), vision_enabled=True),
+        enqueue,
+        fetch_message=fetch_message,
+    )
+    handler.record_bot_message_id("sticker", account_id="10001", chat_type="group", target_id="88888")
+    quote = _message("20002", "quote", "你发了什么", segments=(
+        {"type": "reply", "data": {"id": "sticker"}},
+    ))
+    assert await handler.handle_event(quote, SESSION)
+    assert enqueued[-1].image_urls == ((url,) if accepted else ())
+    assert ("一张图片" in enqueued[-1].quoted_context) == accepted
+
+
+@pytest.mark.asyncio
+async def test_duplicate_event_is_rejected_while_first_quote_lookup_is_pending() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    fetched: list[str] = []
+
+    async def fetch_message(mid: str) -> None:
+        fetched.append(mid)
+        if len(fetched) == 1:
+            started.set()
+            await release.wait()
+
+    async def enqueue(_task: CommandTask) -> bool:
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_private_qq=frozenset({"20002"})), enqueue, fetch_message=fetch_message,
+    )
+    quote = _message("20002", "duplicate", "看这条", private=True, segments=(
+        {"type": "reply", "data": {"id": "old"}},
+    ))
+    first = asyncio.create_task(handler.handle_event(quote, SESSION))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert not await handler.handle_event(quote, SESSION)
+    finally:
+        release.set()
+        await first
+    assert fetched == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_group_cooldown_precedes_quote_lookup() -> None:
+    fetched: list[str] = []
+
+    async def fetch_message(mid: str) -> None:
+        fetched.append(mid)
+
+    async def enqueue(_task: CommandTask) -> bool:
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_group_ids=frozenset({"88888"}), group_other_cooldown_sec=30),
+        enqueue, fetch_message=fetch_message, clock_fn=lambda: 10,
+    )
+    at = {"type": "at", "data": {"qq": "10001"}}
+    assert await handler.handle_event(_message("20002", "first", "问个问题", segments=(at,)), SESSION)
+    quote = _message("20002", "second", "还想问", segments=(
+        at, {"type": "reply", "data": {"id": "old"}},
+    ))
+    assert not await handler.handle_event(quote, SESSION)
+    assert fetched == []
+
+
+@pytest.mark.asyncio
+async def test_quote_lookup_attempts_are_limited_to_two_distinct_ids() -> None:
+    fetched: list[str] = []
+
+    async def fetch_message(mid: str) -> None:
+        fetched.append(mid)
+
+    async def enqueue(_task: CommandTask) -> bool:
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_private_qq=frozenset({"20002"})), enqueue, fetch_message=fetch_message,
+    )
+    quote = _message("20002", "quote", "看这些消息", private=True, segments=tuple(
+        {"type": "reply", "data": {"id": mid}} for mid in ("z", "z", "b", "a", "c")
+    ))
+    assert await handler.handle_event(quote, SESSION)
+    assert fetched == ["z", "b"]
 
 
 @pytest.mark.asyncio

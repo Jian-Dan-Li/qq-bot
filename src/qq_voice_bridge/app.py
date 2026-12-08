@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
+import tempfile
 import uuid
 from collections import deque
 from dataclasses import replace
@@ -124,14 +126,26 @@ class DemoOneBotTransport:
 class BridgeApplication:
     """Composes settings, OneBot client, handlers, worker, and local admin server."""
 
-    def __init__(self, config: BridgeConfig, *, demo_mode: bool = False) -> None:
+    def __init__(
+        self, config: BridgeConfig, *, demo_mode: bool = False, demo_token: str | None = None
+    ) -> None:
+        self._demo_dir: tempfile.TemporaryDirectory[str] | None = None
         if demo_mode:
             demo_allow = config.allowed_private_qq or frozenset({"200002"})
-            demo_token = config.admin_token or "demo-token"
+            token = (demo_token or "").strip()
+            if not token or token == config.admin_token.strip():
+                token = secrets.token_urlsafe(24)
+            self._demo_dir = tempfile.TemporaryDirectory(prefix="qq-bridge-demo-")
+            demo_root = Path(self._demo_dir.name)
             config = replace(
                 config,
                 allowed_private_qq=demo_allow,
-                admin_token=demo_token,
+                admin_token=token,
+                outbox_dir=demo_root / "outbox",
+                settings_file=demo_root / "account_modes.json",
+                memory_file=demo_root / "memory.json",
+                stickers_dir=demo_root / "stickers",
+                tts_emotion_refs_file=demo_root / "voice_refs.json",
             )
 
         self._config = config
@@ -244,18 +258,22 @@ class BridgeApplication:
         )
 
     async def stop(self) -> None:
-        if self._cleanup_task is not None:
-            self._cleanup_task.cancel()
-            try:
-                await self._cleanup_task
-            except asyncio.CancelledError:
-                pass
-            self._cleanup_task = None
-        await self._admin.stop()
-        if self._ws_client is not None:
-            await self._ws_client.stop()
-        if self._demo_transport is not None:
-            await self._demo_transport.stop()
-        await self._worker.stop()
-        await self._llm.close()
-        await self._tts.close()
+        try:
+            if self._cleanup_task is not None:
+                self._cleanup_task.cancel()
+                try:
+                    await self._cleanup_task
+                except asyncio.CancelledError:
+                    pass
+                self._cleanup_task = None
+            await self._admin.stop()
+            if self._ws_client is not None:
+                await self._ws_client.stop()
+            if self._demo_transport is not None:
+                await self._demo_transport.stop()
+            await self._worker.stop()
+            await self._llm.close()
+            await self._tts.close()
+        finally:
+            if self._demo_dir is not None:
+                self._demo_dir.cleanup()

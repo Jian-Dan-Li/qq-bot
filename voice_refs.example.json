@@ -1,4 +1,5 @@
 {
+  "_path_note": "Paths in ref_audio are resolved on the host running GPT-SoVITS. Use Windows paths on Windows. On Linux, use Linux paths such as /home/user/gpt-sovits/refs/ref_normal.wav.",
   "normal": {
     "ref_audio": "D:/qq-voice/voices/ref_normal.wav",
     "ref_text": "Replace with the exact transcript of your normal reference clip (3-10s).",

@@ -1,7 +1,9 @@
 """OneBot message content parsing and quote resolution."""
 from __future__ import annotations
 
+import logging
 import re
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Sequence
 
 from .models import ChatType, CommandName
@@ -9,6 +11,10 @@ from .models import ChatType, CommandName
 if TYPE_CHECKING:
     from .handlers import MessageHandler
 
+logger = logging.getLogger(__name__)
+
+MessageCacheKey = tuple[str, str, str, str]
+MAX_REPLY_LOOKUPS = 2
 _VOICE_NEGATION_RE = re.compile(r"(别|不要|不用|别再|先别|不发).{0,4}语音")
 _VOICE_REQUEST_RE = re.compile(
     r"(发条?语音|发个语音|用语音|语音说|语音回|语音讲|语音聊|"
@@ -19,7 +25,7 @@ MAX_AT_NAME_CHARS = 24
 _CQ_TAG_RE = re.compile(r"\[CQ:[^\]]+\]")
 
 
-def extract_message_content(
+def _extract_message_content(
     message: Any,
     *,
     self_id: str = "",
@@ -27,7 +33,7 @@ def extract_message_content(
     include_other_at_names: bool = False,
     max_image_bytes: int = 3 * 1024 * 1024,
     max_images: int = 2,
-) -> tuple[str, set[str], set[str], list[str]]:
+) -> tuple[str, set[str], tuple[str, ...], list[str]]:
     """Extract text, @mentions, quoted reply IDs, and image URLs from OneBot 11 message arrays.
 
     When include_other_at_names=True, preserves intentional inline @mentions of OTHER users
@@ -35,11 +41,11 @@ def extract_message_content(
     @strip_leading_at_qq that QQ prepends when quoting someone.
     """
     if not isinstance(message, list):
-        return "", set(), set(), []
+        return "", set(), (), []
 
     text_parts: list[str] = []
     mentions: set[str] = set()
-    reply_ids: set[str] = set()
+    reply_ids: dict[str, None] = {}
     image_urls: list[str] = []
     seen_real_text = False
     clean_self = str(self_id or "").strip()
@@ -76,7 +82,7 @@ def extract_message_content(
         elif seg_type == "reply":
             rid = str(data.get("id", "")).strip()
             if rid:
-                reply_ids.add(rid)
+                reply_ids[rid] = None
         elif seg_type == "image" and len(image_urls) < max_images:
             url = str(data.get("url") or "").strip()
             if not url.startswith(("http://", "https://")):
@@ -91,7 +97,28 @@ def extract_message_content(
             image_urls.append(url)
 
     joined = re.sub(r"[ \t]{2,}", " ", "".join(text_parts)).strip()
-    return joined, mentions, reply_ids, image_urls
+    return joined, mentions, tuple(reply_ids), image_urls
+
+
+def extract_message_content(
+    message: Any,
+    *,
+    self_id: str = "",
+    strip_leading_at_qq: str = "",
+    include_other_at_names: bool = False,
+    max_image_bytes: int = 3 * 1024 * 1024,
+    max_images: int = 2,
+) -> tuple[str, set[str], set[str], list[str]]:
+    """Extract text, mentions, unique reply IDs, and image URLs from message segments."""
+    text, mentions, reply_ids, image_urls = _extract_message_content(
+        message,
+        self_id=self_id,
+        strip_leading_at_qq=strip_leading_at_qq,
+        include_other_at_names=include_other_at_names,
+        max_image_bytes=max_image_bytes,
+        max_images=max_images,
+    )
+    return text, mentions, set(reply_ids), image_urls
 
 
 def extract_message_parts(message: Any) -> tuple[str, set[str], set[str]]:
@@ -177,15 +204,16 @@ def _extract_sender_name(event: dict[str, Any], fallback_id: str) -> str:
 
 
 def _extract_plain_text_from_msg_obj(
-    msg_obj: dict[str, Any], *, self_id: str = "", max_image_bytes: int = 3 * 1024 * 1024
+    msg_obj: dict[str, Any], *, self_id: str, max_image_bytes: int, max_images: int
 ) -> tuple[str, str, tuple[str, ...]]:
     """Return (sender_id, plain_text_preview, image_urls) from a OneBot 11 get_msg data object."""
     sender_id = _extract_sender_id(msg_obj)
-    text, _, _, imgs = extract_message_content(
+    text, _, _, imgs = _extract_message_content(
         msg_obj.get("message"),
         self_id=self_id,
         include_other_at_names=True,
         max_image_bytes=max_image_bytes,
+        max_images=max_images,
     )
     if not text:
         raw = msg_obj.get("raw_message")
@@ -196,33 +224,83 @@ def _extract_plain_text_from_msg_obj(
     return sender_id, text, tuple(imgs)
 
 
-def record_bot_message_id(handler: MessageHandler, message_id: str, text: str = "") -> None:
-    mid = str(message_id).strip()
-    if not mid:
+def _id(value: Any) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def _chat_type_value(chat_type: object) -> str:
+    return str(getattr(chat_type, "value", chat_type)).strip().lower()
+
+
+def _message_cache_key(
+    account_id: str, chat_type: str | Enum, target_id: str, message_id: str
+) -> MessageCacheKey:
+    return _id(account_id), _chat_type_value(chat_type), _id(target_id), _id(message_id)
+
+
+def record_bot_message_id(
+    handler: MessageHandler,
+    message_id: str,
+    text: str = "",
+    *,
+    account_id: str,
+    chat_type: str | Enum,
+    target_id: str,
+) -> None:
+    key = _message_cache_key(account_id, chat_type, target_id, message_id)
+    if not all(key):
         return
     preview = text.strip()[:200] if text else ""
-    handler._bot_sent_msg_ids[mid] = preview
+    handler._bot_sent_msg_ids[key] = preview
+    handler._bot_sent_msg_ids.move_to_end(key)
     while len(handler._bot_sent_msg_ids) > 500:
         handler._bot_sent_msg_ids.popitem(last=False)
 
 
 def _cache_seen_message(
     handler: MessageHandler,
-    message_id: str,
+    key: MessageCacheKey,
     sender_id: str,
     text: str,
     image_urls: Sequence[str] = (),
 ) -> None:
-    mid = str(message_id).strip()
-    if not mid:
+    if not all(key):
         return
-    handler._seen_msg_index[mid] = (sender_id, text[:200], tuple(image_urls))
+    handler._seen_msg_index[key] = (sender_id, text[:200], tuple(image_urls))
+    handler._seen_msg_index.move_to_end(key)
     while len(handler._seen_msg_index) > 500:
         handler._seen_msg_index.popitem(last=False)
 
 
+def _quote_belongs_to_chat(
+    msg_obj: dict[str, Any], account_id: str, chat_type: str, target_id: str
+) -> bool:
+    if (
+        _chat_type_value(msg_obj.get("message_type")) != chat_type
+        or ("self_id" in msg_obj and _id(msg_obj["self_id"]) != account_id)
+    ):
+        return False
+    if chat_type == "group":
+        return _id(msg_obj.get("group_id")) == target_id
+    if chat_type != "private" or _id(msg_obj.get("group_id")) not in {"", "0"}:
+        return False
+    sender = msg_obj.get("sender")
+    peer_ids = {
+        _id(msg_obj.get("user_id")),
+        _id(sender.get("user_id")) if isinstance(sender, dict) else "",
+        _id(msg_obj.get("target_id")),
+    } - {"", account_id}
+    return peer_ids == {target_id}
+
+
 async def _resolve_quoted(
-    handler: MessageHandler, reply_ids: set[str], account_id: str, chat_type: ChatType
+    handler: MessageHandler,
+    reply_ids: Sequence[str],
+    account_id: str,
+    chat_type: ChatType,
+    target_id: str,
+    *,
+    allow_lookup: bool = True,
 ) -> tuple[bool, str, str, tuple[str, ...]]:
     if not reply_ids:
         return False, "", "", ()
@@ -232,35 +310,39 @@ async def _resolve_quoted(
     quoted_text = ""
     quoted_imgs: tuple[str, ...] = ()
 
+    attempts = 0
     for rid in reply_ids:
-        if rid in handler._bot_sent_msg_ids:
-            is_reply_to_bot = True
-            quoted_sender = account_id
-            quoted_text = handler._bot_sent_msg_ids[rid]
-            if quoted_text:
-                break
-        elif rid in handler._seen_msg_index:
-            quoted_sender, quoted_text, quoted_imgs = handler._seen_msg_index[rid]
-            if quoted_sender == account_id:
-                is_reply_to_bot = True
+        key = _message_cache_key(account_id, chat_type, target_id, rid)
+        if key in handler._seen_msg_index:
+            quoted_sender, quoted_text, quoted_imgs = handler._seen_msg_index[key]
+            is_reply_to_bot = quoted_sender == account_id
             break
-
-        if handler._fetch_message is not None:
-            msg_obj = await handler._fetch_message(rid)
-            if isinstance(msg_obj, dict):
-                q_sender, q_text, q_imgs = _extract_plain_text_from_msg_obj(
-                    msg_obj,
-                    self_id=account_id,
-                    max_image_bytes=handler._config.vision_max_bytes,
-                )
-                handler._cache_seen_message(rid, q_sender, q_text, q_imgs)
-                quoted_sender = q_sender
-                quoted_text = q_text
-                quoted_imgs = q_imgs
-                if q_sender == account_id:
-                    is_reply_to_bot = True
-                    handler.record_bot_message_id(rid, q_text)
+        bot_preview = handler._bot_sent_msg_ids.get(key)
+        if bot_preview is not None:
+            is_reply_to_bot, quoted_sender, quoted_text = True, account_id, bot_preview
+            if bot_preview:
                 break
+
+        if not allow_lookup or handler._fetch_message is None or attempts >= MAX_REPLY_LOOKUPS:
+            continue
+        attempts += 1
+        msg_obj = await handler._fetch_message(rid)
+        if not isinstance(msg_obj, dict) or not _quote_belongs_to_chat(
+            msg_obj, key[0], key[1], key[2]
+        ):
+            logger.warning("Ignored quoted message %r: unable to verify conversation ownership", rid[:64])
+            continue
+        quoted_sender, quoted_text, quoted_imgs = _extract_plain_text_from_msg_obj(
+            msg_obj,
+            self_id=account_id,
+            max_image_bytes=handler._config.vision_max_bytes,
+            max_images=handler._config.vision_max_images,
+        )
+        if bot_preview is not None:
+            quoted_sender = account_id
+        _cache_seen_message(handler, key, quoted_sender, quoted_text, quoted_imgs)
+        is_reply_to_bot = quoted_sender == account_id
+        break
 
     if not quoted_text:
         if quoted_imgs:

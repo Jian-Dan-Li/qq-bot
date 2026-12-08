@@ -57,13 +57,20 @@ class OneBotWSClient:
         config: BridgeConfig,
         on_event: EventCallback,
         on_session_change: SessionCallback | None = None,
+        *,
+        max_event_tasks: int = 64,
     ) -> None:
+        if max_event_tasks < 1:
+            raise ValueError("max_event_tasks must be positive")
         self._config = config
         self._on_event = on_event
         self._on_session_change = on_session_change
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._max_event_tasks = max_event_tasks
+        self._event_tasks: set[asyncio.Task[None]] = set()
+        self._next_event_drop_warning = 0.0
         self._stop_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._state = SessionState(
@@ -97,6 +104,7 @@ class OneBotWSClient:
             except asyncio.CancelledError:
                 pass
             self._runner_task = None
+        await self._cancel_event_tasks()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -198,6 +206,7 @@ class OneBotWSClient:
                         await reader_task
                     except asyncio.CancelledError:
                         pass
+                await self._cancel_event_tasks()
 
     async def _read_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for msg in ws:
@@ -218,13 +227,31 @@ class OneBotWSClient:
                     continue
 
                 if payload.get("post_type") in {"message", "notice"}:
-                    asyncio.create_task(self._safe_dispatch_event(payload))
+                    self._dispatch_event(payload)
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                 break
 
-    async def _safe_dispatch_event(self, payload: dict[str, Any]) -> None:
+    def _dispatch_event(self, payload: dict[str, Any]) -> None:
+        if len(self._event_tasks) >= self._max_event_tasks:
+            now = asyncio.get_running_loop().time()
+            if now >= self._next_event_drop_warning:
+                logger.warning("Dropping OneBot events: %d handlers in flight", self._max_event_tasks)
+                self._next_event_drop_warning = now + 5
+            return
+        task = asyncio.create_task(self._safe_dispatch_event(payload, self._state))
+        self._event_tasks.add(task)
+        task.add_done_callback(self._event_tasks.discard)
+
+    async def _cancel_event_tasks(self) -> None:
+        tasks = tuple(self._event_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _safe_dispatch_event(self, payload: dict[str, Any], state: SessionState) -> None:
         try:
-            await self._on_event(payload, self._state)
+            await self._on_event(payload, state)
         except Exception:
             logger.exception("Unhandled error while processing OneBot event.")
 

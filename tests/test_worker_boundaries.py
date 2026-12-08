@@ -4,17 +4,183 @@ import asyncio
 import logging
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Sequence
+from types import SimpleNamespace
+from typing import Any, Collection, Sequence
 
 import pytest
 
 from qq_voice_bridge import worker as worker_module
 from qq_voice_bridge.llm_client import LLMError
-from qq_voice_bridge.models import ChatMessage, ChatType, ImageAttachment
+from qq_voice_bridge.models import ChatMessage, ChatType, CommandTask, ImageAttachment
 from qq_voice_bridge.onebot_client import OneBotSendError
 from qq_voice_bridge.settings import AccountSettingsStore
 from qq_voice_bridge.worker import BridgeWorker, SUMMARY_ERROR_MESSAGE, TEXT_LLM_ERROR_MESSAGE
-from tests.test_worker import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
+from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["connection", "mode"])
+async def test_poke_back_rechecks_session_after_waiting_for_delivery_lock(
+    tmp_path: Path, change: str,
+) -> None:
+    cfg = _cfg(tmp_path)
+    settings = AccountSettingsStore(cfg.settings_file)
+    sending = asyncio.Event()
+    release = asyncio.Event()
+    waiting_for_lock = asyncio.Event()
+
+    class GatedTransport(FakeTransport):
+        async def send_text(
+            self, chat_type: ChatType, target_id: str, text: str, *, at_user_id: str | None = None
+        ) -> dict[str, Any]:
+            sending.set()
+            await release.wait()
+            return await super().send_text(chat_type, target_id, text, at_user_id=at_user_id)
+
+    transport = GatedTransport()
+    worker = BridgeWorker(cfg, settings, FakeLLM(), FakeTTS(cfg.outbox_dir), transport)
+
+    async def change_while_holding_lock() -> None:
+        waiting_for_lock.set()
+        async with worker._delivery_lock:
+            if change == "connection":
+                transport.switch_account("10001", "conn-2")
+            else:
+                settings.set_mode("10001", "voice")
+
+    processing = [asyncio.create_task(worker.process_one(replace(_task("poke", "你好"), poke_back=True)))]
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=5)
+        processing.append(asyncio.create_task(change_while_holding_lock()))
+        await asyncio.wait_for(waiting_for_lock.wait(), timeout=5)
+    finally:
+        release.set()
+        await asyncio.gather(*processing)
+
+    assert transport.sent_texts == [("private", "20002", "你好")]
+    assert transport.sent_pokes == []
+    log = worker.recent_logs()[0]
+    assert (log["stage"], log["status"]) == ("poke_back", "cancelled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["chat", "account", "all", "other_chat", "other_account"])
+async def test_clear_invalidates_only_matching_inflight_memory(
+    tmp_path: Path, scope: str,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedLLM(FakeLLM):
+        async def generate_reply(
+            self,
+            prompt: str,
+            *,
+            history: Sequence[ChatMessage] | None = None,
+            persona: str | None = None,
+        ) -> str:
+            started.set()
+            await release.wait()
+            return await super().generate_reply(prompt, history=history, persona=persona)
+
+    cfg = _cfg(tmp_path)
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "text")
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, GatedLLM(reply="答复"), FakeTTS(cfg.outbox_dir), transport)
+    task = _task("chat", "旧消息")
+    processing = asyncio.create_task(worker.process_one(task))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if scope == "chat":
+            assert worker.memory.clear_chat(task.account_id, task.chat_key) == 0
+        elif scope == "account":
+            assert worker.memory.clear_all(task.account_id) == 0
+        elif scope == "all":
+            assert worker.memory.clear_all() == 0
+        elif scope == "other_chat":
+            assert worker.memory.clear_chat(task.account_id, "private:99999") == 0
+        else:
+            assert worker.memory.clear_all("10002") == 0
+    finally:
+        release.set()
+        await processing
+
+    assert transport.sent_texts == [("private", "20002", "答复")]
+    expected = ["旧消息", "答复"] if scope.startswith("other_") else []
+    assert [msg.content for msg in worker.memory.get_history(task.account_id, task.chat_key)] == expected
+    await worker.process_one(_task("chat", "新消息"))
+    assert [msg.content for msg in worker.memory.get_history(task.account_id, task.chat_key)] == [
+        *expected, "新消息", "答复",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unexpected_worker_error_is_sanitized_in_task_and_process_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _cfg(tmp_path)
+    worker = BridgeWorker(
+        cfg, AccountSettingsStore(cfg.settings_file), FakeLLM(), FakeTTS(cfg.outbox_dir),
+        FakeTransport(),
+    )
+
+    async def fail(_task: CommandTask) -> None:
+        raise RuntimeError("\x1b[31mfailed\x1b[0m\nAuthorization: Bearer worker-secret\x00" + "x" * 500)
+
+    worker.process_one = fail
+    await worker.enqueue(_task("ping"))
+    with caplog.at_level(logging.INFO, logger=worker_module.__name__):
+        await worker.start()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            await worker.stop()
+
+    detail = worker.recent_logs()[0]["detail"]
+    assert isinstance(detail, str) and detail.isprintable()
+    assert detail.startswith("failed")
+    assert len(detail) <= 200
+    assert "worker-secret" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_busy_receipts_are_bounded_globally_and_throttled_per_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(worker_module, "time", SimpleNamespace(monotonic=lambda: now))
+    cfg = replace(_cfg(tmp_path), max_pending_queue=1)
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "text")
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, FakeLLM(), FakeTTS(cfg.outbox_dir), transport)
+    task = _task("ping")
+    worker._in_flight = task
+    assert await worker.enqueue(task)
+    try:
+        async with worker._delivery_lock:
+            for _ in range(5):
+                assert not await worker.enqueue(task)
+            for target in ("20003", "20004", "20005", "20006", "20007"):
+                assert not await worker.enqueue(replace(task, target_id=target))
+            await asyncio.sleep(0)
+            assert transport.sent_texts == []
+        await asyncio.gather(*worker._busy_notices.values())
+        assert [target for _, target, _ in transport.sent_texts] == ["20002", "20003", "20004", "20005"]
+        assert not await worker.enqueue(task)
+        assert not await worker.enqueue(replace(task, target_id="20006"))
+        await asyncio.sleep(0)
+        assert [target for _, target, _ in transport.sent_texts] == [
+            "20002", "20003", "20004", "20005", "20006",
+        ]
+        now += 10
+        assert not await worker.enqueue(task)
+        await asyncio.gather(*worker._busy_notices.values())
+        assert [target for _, target, _ in transport.sent_texts].count("20002") == 2
+    finally:
+        await worker.stop()
 
 
 @pytest.mark.asyncio
@@ -152,15 +318,18 @@ async def test_default_image_downloader_replacement_adds_hint_for_empty_result(
     llm = FakeLLM(reply="我没看清图片。")
     transport = FakeTransport()
     worker = BridgeWorker(
-        cfg, AccountSettingsStore(cfg.settings_file), llm, FakeTTS(cfg.outbox_dir), transport
+        cfg, AccountSettingsStore(cfg.settings_file), llm, FakeTTS(cfg.outbox_dir), transport,
+        vision_allowed_hosts={"example.test"},
     )
     urls = ("https://example.test/image.png",)
     downloads: list[tuple[tuple[str, ...], int, int]] = []
 
     async def download(
-        image_urls: Sequence[str], *, max_images: int, max_bytes: int
+        image_urls: Sequence[str], *, max_images: int, max_bytes: int,
+        allowed_hosts: Collection[str] | None,
     ) -> list[ImageAttachment]:
         downloads.append((tuple(image_urls), max_images, max_bytes))
+        assert allowed_hosts == {"example.test"}
         return []
 
     monkeypatch.setattr(worker_module, "download_images_for_vision", download)
@@ -375,10 +544,12 @@ async def test_callbacks_replaced_after_construction_are_used_when_sending(tmp_p
         transport,
         crowd_checker=lambda *_args: False,
     )
-    receipts: list[tuple[str, str]] = []
+    receipts: list[tuple[str, str, str, str, str]] = []
 
-    def record_receipt(message_id: str, text: str) -> None:
-        receipts.append((message_id, text))
+    def record_receipt(
+        message_id: str, text: str, *, account_id: str, chat_type: ChatType, target_id: str
+    ) -> None:
+        receipts.append((message_id, text, account_id, chat_type, target_id))
 
     worker._crowd_checker = lambda *_args: True
     worker._on_bot_message_sent = record_receipt
@@ -388,4 +559,4 @@ async def test_callbacks_replaced_after_construction_are_used_when_sending(tmp_p
 
     assert transport.sent_texts == [("group", "20002", "欢迎！")]
     assert transport.sent_at_users == [task.sender_id]
-    assert receipts == [("m-sent-1", "欢迎！")]
+    assert receipts == [("m-sent-1", "欢迎！", "10001", "group", "20002")]

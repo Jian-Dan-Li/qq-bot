@@ -1,15 +1,25 @@
 from __future__ import annotations
 
+import argparse
+import asyncio
+import importlib.util
+import re
+import runpy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
+from qq_voice_bridge import admin_server, stickers
 from qq_voice_bridge.admin_server import ADMIN_HTML, AdminServer
+from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.models import ChatType, SessionState
 from qq_voice_bridge.settings import AccountSettingsStore
+from qq_voice_bridge.stickers import StickerStore
 from qq_voice_bridge.worker import BridgeWorker
 
 
@@ -50,6 +60,32 @@ class DummyTTS:
         return
 
 
+AUTH = {"Authorization": "Bearer secret-token"}
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> BridgeConfig:
+    return BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        settings_file=tmp_path / "modes.json",
+        memory_file=tmp_path / "memory.json",
+        stickers_dir=tmp_path / "stickers",
+        tts_emotion_refs_file=tmp_path / "voice_refs.json",
+        admin_token="secret-token",
+        admin_host="admin.example.test",
+    )
+
+
+@pytest.fixture
+def admin_parts(config: BridgeConfig) -> tuple[AdminServer, BridgeWorker, StickerStore]:
+    settings = AccountSettingsStore(config.settings_file)
+    transport = DummyTransport()
+    store = StickerStore(config.stickers_dir)
+    worker = BridgeWorker(config, settings, DummyLLM(), DummyTTS(), transport, sticker_store=store)
+    return AdminServer(config, settings, transport, worker, sticker_store=store), worker, store
+
+
 @pytest.mark.asyncio
 async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None:
     cfg = BridgeConfig(
@@ -65,9 +101,12 @@ async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None
     admin = AdminServer(cfg, settings, transport, worker)
 
     async with TestClient(TestServer(admin.app)) as client:
-        # GET status works without token
         resp = await client.get("/api/status")
+        assert resp.status == 401
+        assert resp.headers["Cache-Control"] == "no-store"
+        resp = await client.get("/api/status", headers=AUTH)
         assert resp.status == 200
+        assert resp.headers["Cache-Control"] == "no-store"
         status_json = await resp.json()
         assert status_json["session"]["account_id"] == "123456789"
         assert status_json["current_mode"] == "text"
@@ -137,42 +176,38 @@ async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None
 
 @pytest.mark.asyncio
 async def test_demo_application_end_to_end_ping(tmp_path: Path) -> None:
-    import asyncio
-    from qq_voice_bridge.app import BridgeApplication
-
     cfg = BridgeConfig(
         outbox_dir=tmp_path / "outbox",
         settings_file=tmp_path / "modes.json",
         memory_file=tmp_path / "memory.json",
         stickers_dir=tmp_path / "stickers",
-        admin_token="demo-secret",
+        admin_token="production-secret",
     )
-    app = BridgeApplication(cfg, demo_mode=True)
+    app = BridgeApplication(cfg, demo_mode=True, demo_token="demo-secret")
+    headers = {"Authorization": "Bearer demo-secret"}
     await app._worker.start()
     try:
         async with TestClient(TestServer(app._admin.app)) as client:
-            r1 = await client.get("/api/status")
+            r1 = await client.get("/api/status", headers=headers)
             assert r1.status == 200
             assert (await r1.json())["demo_mode"] is True
 
             r2 = await client.post(
                 "/api/demo/simulate",
-                headers={"Authorization": "Bearer demo-secret"},
+                headers=headers,
                 json={"text": "/ping"},
             )
             assert r2.status == 200
             assert (await r2.json())["accepted"] is True
 
             await asyncio.sleep(0.05)
-            r3 = await client.get("/api/status")
+            r3 = await client.get("/api/status", headers=headers)
             status_body = await r3.json()
             assert len(status_body["demo_sent"]) == 1
             assert status_body["demo_sent"][0]["kind"] == "text"
             assert status_body["demo_sent"][0]["content"] == "pong"
     finally:
-        await app._worker.stop()
-        await app._llm.close()
-        await app._tts.close()
+        await app.stop()
 
 
 @pytest.mark.asyncio
@@ -194,6 +229,15 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert resp.status == 200
         assert resp.content_type == "text/html"
         assert resp.charset == "utf-8"
+        csp = resp.headers["Content-Security-Policy"]
+        for directive in (
+            "default-src 'self'", "script-src 'self'", "img-src 'self' blob: data:",
+            "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+        ):
+            assert directive in csp.split("; ")
+        assert "'unsafe-inline'" not in csp
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert resp.headers["Referrer-Policy"] == "no-referrer"
         body = await resp.text()
         assert body == ADMIN_HTML
         for element_id in (
@@ -209,4 +253,417 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert head_resp.status == 200
         assert await head_resp.read() == b""
 
+        assert re.findall(r"<script\b[^>]*>", body) == ['<script src="/assets/admin.js" defer>']
+        assert not re.search(r"(?:src|href)=[\"'](?:https?:)?//|\son\w+\s*=", body, re.I)
+        script = await client.get("/assets/admin.js")
+        assert script.status == 200
+        assert script.content_type in {"text/javascript", "application/javascript"}
+        assert script.headers["X-Content-Type-Options"] == "nosniff"
+        js = await script.text()
+        assert not re.search(r"\b(?:onclick|innerHTML|insertAdjacentHTML)\b|unpkg\.com", js, re.I)
+        assert "createObjectURL" in js and "revokeObjectURL" in js
+        assert '<link rel="stylesheet" href="/assets/admin.css">' in body
+        stylesheet = await client.get("/assets/admin.css")
+        assert stylesheet.status == 200
+        assert stylesheet.content_type == "text/css"
+        assert stylesheet.headers["X-Content-Type-Options"] == "nosniff"
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", [
+    "unknown.test", "localhost.evil.test", "localhost@127.0.0.1", "127.0.0.1:65536",
+    "localhost:", "localhost:abc", "::1", "[::1]:-1", "localhost, 127.0.0.1",
+])
+async def test_admin_rejects_invalid_host(admin_parts, host: str) -> None:
+    admin, _, _ = admin_parts
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.get("/healthz", headers={"Host": host})
+        assert response.status == 403
+        response = await client.get("/", headers=[("Host", "localhost"), ("Host", host)])
+        assert response.status == 403
+
+
+@pytest.mark.asyncio
+async def test_anonymous_healthz_and_release_id_precedence(admin_parts, tmp_path, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    release_file = tmp_path / ".release_id"
+    monkeypatch.setattr(admin_server, "_RELEASE_ID_PATH", release_file)
+    monkeypatch.delenv("QQ_BRIDGE_RELEASE_ID", raising=False)
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.get("/healthz")
+        assert response.status == 200
+        assert await response.json() == {"status": "ok", "release_id": "dev"}
+
+        release_file.write_text("file-release\n", encoding="utf-8")
+        response = await client.get("/healthz")
+        assert await response.json() == {"status": "ok", "release_id": "file-release"}
+
+        monkeypatch.setenv("QQ_BRIDGE_RELEASE_ID", "env-release")
+        for host in ("admin.example.test:8080", "localhost", "LOCALHOST:80", "127.0.0.1", "[::1]:8080"):
+            response = await client.get("/healthz", headers={"Host": host})
+            assert response.status == 200
+            assert await response.json() == {"status": "ok", "release_id": "env-release"}
+        head = await client.head("/healthz")
+        assert head.status == 200
+        assert await head.read() == b""
+        assert (await client.post("/healthz")).status == 405
+
+
+@pytest.mark.asyncio
+async def test_admin_sticker_reads_require_auth_and_disable_cache(admin_parts) -> None:
+    admin, _, store = admin_parts
+    image = store.save_upload("happy", "test.png", PNG)
+    path = f"/api/stickers/happy/{image['name']}"
+    async with TestClient(TestServer(admin.app)) as client:
+        for request in (client.get, client.head):
+            response = await request(path)
+            assert response.status == 401
+            assert response.headers["Cache-Control"] == "no-store"
+            response = await request(path, headers=AUTH)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+        assert await (await client.get(path, headers=AUTH)).read() == PNG
+        missing = await client.get("/api/stickers/happy/missing.png", headers=AUTH)
+        assert missing.status == 404
+        assert missing.headers["Cache-Control"] == "no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    "{", "[]", "null", "{}", '{"chat_key":"private:42"}', '{"account_id":"123"}',
+    '{"account_id":"123","chat_key":" "}', '{"account_id":[],"chat_key":"private:42"}',
+    '{"account_id":"123:private","chat_key":"42"}',
+    '{"scope":"account","account_id":"123","chat_key":"private:42"}',
+    '{"scope":"all"}', '{"scope":"all","confirm":1}', '{"scope":"all","confirm":"true"}',
+    '{"scope":"all","confirm":true,"account_id":"123"}',
+])
+async def test_clear_memory_rejects_ambiguous_requests(admin_parts, payload: str) -> None:
+    admin, worker, _ = admin_parts
+    worker.memory.append_turn("123", "private:42", "hello", "hi")
+    worker.memory.append_turn("456", "private:42", "hello", "hi")
+    before = worker.memory.summary()
+    async with TestClient(TestServer(admin.app)) as client:
+        result = await client.post("/api/memory/clear", data=payload, headers=AUTH)
+        assert result.status == 400
+    assert worker.memory.summary() == before
+
+
+@pytest.mark.asyncio
+async def test_clear_memory_explicit_scopes_and_size_limit(admin_parts) -> None:
+    admin, worker, _ = admin_parts
+    for account, chat in (("123", "private:42"), ("123", "private:43"), ("456", "private:42")):
+        worker.memory.append_turn(account, chat, "hello", "hi")
+    async with TestClient(TestServer(admin.app)) as client:
+        too_large = await client.post("/api/memory/clear", data=b" " * (20 * 1024 * 1024 + 1), headers=AUTH)
+        assert too_large.status == 413
+        for payload in (
+            {"account_id": 123, "chat_key": "private:42"},
+            {"account_id": "123", "scope": "account"},
+            {"scope": "all", "confirm": True},
+        ):
+            response = await client.post("/api/memory/clear", json=payload, headers=AUTH)
+            assert response.status == 200
+            assert await response.json() == {"cleared": 2}
+    assert worker.memory.summary() == []
+
+
+def upload_form(files: list[bytes]) -> FormData:
+    form = FormData()
+    form.add_field("category", "happy")
+    for content in files:
+        form.add_field("file", content, filename="sticker.png")
+    return form
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_sizes", [
+    [40, 5 * 1024 * 1024 + 1],
+    [5 * 1024 * 1024] * 4,
+    [40] * 11,
+])
+async def test_upload_rejects_file_request_and_count_limits(admin_parts, file_sizes: list[int]) -> None:
+    admin, _, store = admin_parts
+
+    async def write_in_chunks():
+        yield b'--demo\r\nContent-Disposition: form-data; name="category"\r\n\r\nhappy\r\n'
+        for size in file_sizes:
+            yield b'--demo\r\nContent-Disposition: form-data; name="file"; filename="s.png"\r\n\r\n'
+            yield PNG
+            for start in range(len(PNG), size, 65536):
+                yield bytes(min(65536, size - start))
+            yield b"\r\n"
+        yield b"--demo--\r\n"
+
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.post(
+            "/api/stickers/upload", data=write_in_chunks(),
+            headers={**AUTH, "Content-Type": "multipart/form-data; boundary=demo"},
+        )
+        assert response.status == 413
+        assert response.headers["Cache-Control"] == "no-store"
+        await response.read()
+    assert store.summary()["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_limits_concurrent_requests(admin_parts, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    release = asyncio.Event()
+    started = asyncio.Event()
+    active = 0
+    content_type = "multipart/form-data; boundary=demo"
+    original_read = admin._read_sticker_upload
+
+    async def record_upload(request):
+        nonlocal active
+        active += 1
+        if active == 2:
+            started.set()
+        return await original_read(request)
+
+    monkeypatch.setattr(admin, "_read_sticker_upload", record_upload)
+
+    async def slow_form():
+        yield b'--demo\r\nContent-Disposition: form-data; name="category"\r\n\r\nhappy\r\n'
+        await release.wait()
+        yield b'--demo\r\nContent-Disposition: form-data; name="file"; filename="s.png"\r\n\r\n'
+        yield PNG + b"\r\n--demo--\r\n"
+
+    async with TestClient(TestServer(admin.app)) as client:
+        pending = [asyncio.create_task(client.post(
+            "/api/stickers/upload", data=slow_form(), headers={**AUTH, "Content-Type": content_type},
+        )) for _ in range(2)]
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            result = await asyncio.wait_for(client.post(
+                "/api/stickers/upload", data=upload_form([PNG]), headers=AUTH,
+            ), timeout=5)
+            assert result.status == 429
+        finally:
+            release.set()
+            completed = await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        assert [response.status for response in completed] == [200, 200]
+        assert (await client.post("/api/stickers/upload", data=upload_form([PNG]), headers=AUTH)).status == 200
+
+
+def test_gallery_limits_and_refreshes_after_mutation(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(stickers, "MAX_STICKERS_PER_CATEGORY", 2)
+    monkeypatch.setattr(stickers, "MAX_STICKERS_TOTAL", 3)
+    store = StickerStore(tmp_path / "stickers")
+    assert store.summary()["total"] == 0
+    first = store.save_upload("happy", "first.png", PNG)
+    store.save_upload("happy", "second.png", PNG)
+    assert store.summary()["counts"]["happy"] == 2
+    with pytest.raises(ValueError):
+        store.save_upload("happy", "third.png", PNG)
+    store.save_upload("angry", "third.png", PNG)
+    with pytest.raises(ValueError):
+        store.save_upload("laugh", "fourth.png", PNG)
+    assert store.delete("happy", str(first["name"]))
+    store.save_upload("laugh", "fourth.png", PNG)
+    assert store.summary()["counts"]["happy"] == 1
+    assert store.summary()["counts"]["laugh"] == 1
+
+
+def test_gallery_reuses_disk_listing_until_a_mutation(tmp_path, monkeypatch) -> None:
+    store = StickerStore(tmp_path / "stickers")
+    store.summary()
+    original_scandir = stickers.os.scandir
+    scans = []
+
+    def record_scan(path):
+        scans.append(path)
+        return original_scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stickers.os, "scandir", record_scan)
+        assert store.summary()["total"] == 0
+        assert scans == []
+        store.save_upload("happy", "one.png", PNG)
+        assert store.summary()["total"] == 1
+        assert scans == [store.root_dir / "happy"]
+        assert store.summary()["total"] == 1
+        assert len(scans) == 1
+
+
+def test_legacy_stickers_beyond_the_gallery_view_remain_eligible(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(stickers, "MAX_STICKERS_PER_CATEGORY", 2)
+    store = StickerStore(tmp_path / "stickers")
+    category = store.root_dir / "happy"
+    for name in ("third.png", "first.png", "second.png"):
+        (category / name).write_bytes(PNG)
+    assert store.summary()["counts"]["happy"] == 2
+    assert store.pick("happy", "private:42", random_fn=lambda: 0.99) == category / "third.png"
+
+
+@pytest.mark.asyncio
+async def test_demo_isolates_files_and_generates_per_instance_token(config, monkeypatch, tmp_path) -> None:
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    config.settings_file.write_text("{}", encoding="utf-8")
+    config.memory_file.write_text("{}", encoding="utf-8")
+    config.tts_emotion_refs_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("ADMIN_TOKEN", "environment-production-token")
+    first = BridgeApplication(config, demo_mode=True)
+    second = BridgeApplication(config, demo_mode=True, demo_token=config.admin_token)
+    try:
+        assert first.config.admin_token not in ("", config.admin_token, "environment-production-token")
+        assert len(first.config.admin_token) == 32
+        assert first.config.admin_token != second.config.admin_token
+        assert second.config.admin_token != config.admin_token
+        first_root = first.config.stickers_dir.parent
+        assert first_root != second.config.stickers_dir.parent
+        for attr in ("outbox_dir", "settings_file", "memory_file", "stickers_dir", "tts_emotion_refs_file"):
+            assert getattr(first.config, attr).parent == first_root
+            assert getattr(first.config, attr) != getattr(config, attr)
+        async with TestClient(TestServer(first._admin.app)) as client:
+            assert (await client.get("/api/status", headers=AUTH)).status == 401
+            headers = {"Authorization": f"Bearer {first.config.admin_token}"}
+            response = await client.post("/api/persona", json={"persona": "demo persona"}, headers=headers)
+            assert response.status == 200
+        assert config.settings_file.read_text(encoding="utf-8") == "{}"
+        assert config.memory_file.read_text(encoding="utf-8") == "{}"
+        assert not config.stickers_dir.exists()
+        assert not config.outbox_dir.exists()
+    finally:
+        await first.stop()
+        await second.stop()
+    assert not first_root.exists()
+    assert not second.config.stickers_dir.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_production_does_not_register_demo_routes(config) -> None:
+    app = BridgeApplication(config)
+    try:
+        async with TestClient(TestServer(app._admin.app)) as client:
+            response = await client.post("/api/demo/simulate", headers=AUTH, json={"text": "/ping"})
+            assert response.status == 404
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_demo_cli_prints_only_the_temporary_token(config, monkeypatch, capsys) -> None:
+    app_started = asyncio.get_running_loop().create_future()
+
+    async def record_start(app: BridgeApplication) -> None:
+        app_started.set_result(app)
+
+    monkeypatch.setattr(BridgeConfig, "from_env", classmethod(lambda cls, **kwargs: config))
+    monkeypatch.setattr(BridgeApplication, "start", record_start)
+    cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"))
+    run_task = asyncio.create_task(cli["_run"](argparse.Namespace(env=None, demo=True)))
+    try:
+        app = await asyncio.wait_for(app_started, timeout=5)
+        output = capsys.readouterr().out
+        assert "Demo 临时会话 Token" in output
+        assert app.config.admin_token in output
+        assert config.admin_token not in output
+    finally:
+        run_task.cancel()
+        await run_task
+
+
+@pytest.mark.asyncio
+async def test_json_routes_require_an_object(config, admin_parts) -> None:
+    admin, worker, store = admin_parts
+
+    async def simulate(text: str, sender: str) -> dict[str, Any]:
+        pytest.fail("An invalid JSON body reached the demo callback")
+
+    demo = AdminServer(config, admin._settings, DummyTransport(), worker, sticker_store=store, demo_simulate=simulate)
+    async with TestClient(TestServer(demo.app)) as client:
+        for route in ("mode", "persona", "memory/clear", "stickers/settings", "demo/simulate"):
+            for body in ("[]", '"str"', "123", "null"):
+                response = await client.post(
+                    f"/api/{route}", data=body, headers={**AUTH, "Content-Type": "application/json"},
+                )
+                assert response.status == 400, (route, body)
+                assert "JSON 对象" in (await response.json())["error"]
+
+
+@pytest.mark.asyncio
+async def test_sticker_settings_reject_non_boolean_enabled(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    async with TestClient(TestServer(admin.app)) as client:
+        for enabled in ("false", 0, None, [], {}):
+            response = await client.post("/api/stickers/settings", json={"enabled": enabled}, headers=AUTH)
+            assert response.status == 400, enabled
+        response = await client.post("/api/stickers/settings", json={"enabled": False}, headers=AUTH)
+        assert response.status == 200
+        assert (await response.json())["sticker_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_tokens_with_non_ascii_or_invalid_utf8(admin_parts, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    monkeypatch.setattr(admin, "_config", replace(admin._config, admin_token="管理密钥"))
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.get("/api/status", headers={"Authorization": "Bearer 管理密钥"})
+        assert response.status == 200
+        response = await client.get("/api/status", headers={"X-Admin-Token": "错误密钥"})
+        assert response.status == 401
+
+        reader, writer = await asyncio.open_connection(client.host, client.port)
+        try:
+            request = b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \xff\r\n\r\n"
+            writer.write(request)
+            await writer.drain()
+            assert b" 401 " in await asyncio.wait_for(reader.readline(), timeout=5)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [OSError, ValueError])
+async def test_internal_failures_return_a_correlatable_redacted_error(
+    admin_parts, monkeypatch, caplog, error_type,
+) -> None:
+    admin, worker, _ = admin_parts
+    detail = "internal path /private/settings.json"
+
+    def fail(*args, **kwargs):
+        raise error_type(detail)
+
+    monkeypatch.setattr(admin._settings, "_write_atomic", fail)
+    monkeypatch.setattr(worker.memory, "summary", fail)
+    async with TestClient(TestServer(admin.app)) as client:
+        responses = [
+            await client.post("/api/mode", json={"account_id": "123456789", "mode": "voice"}, headers=AUTH),
+            await client.post("/api/persona", json={"persona": "new persona"}, headers=AUTH),
+            await client.post("/api/stickers/settings", json={"enabled": False}, headers=AUTH),
+            await client.get("/api/status", headers=AUTH),
+        ]
+        ids = set()
+        for response in responses:
+            assert response.status == 500
+            assert detail not in await response.text()
+            body = await response.json()
+            assert body["code"] == "internal_error"
+            assert body["error"]
+            assert body["request_id"] in caplog.text
+            ids.add(body["request_id"])
+        assert len(ids) == len(responses)
+        assert detail in caplog.text
+
+
+@pytest.mark.parametrize("asset", ["admin.html", "admin.css", "admin.js"])
+def test_missing_admin_asset_fails_at_initialization(config, monkeypatch, asset) -> None:
+    real_read_text = Path.read_text
+
+    def read_text(path: Path, *args, **kwargs) -> str:
+        if path.name == asset:
+            raise FileNotFoundError(path)
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    spec = importlib.util.spec_from_file_location("qq_voice_bridge._admin_import_test", admin_server.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if asset != "admin.html":
+        assert module.ADMIN_HTML == ADMIN_HTML
+    with pytest.raises(RuntimeError, match=rf"(?i)admin.*{re.escape(asset)}"):
+        module.AdminServer(config, AccountSettingsStore(config.settings_file), DummyTransport(), None)

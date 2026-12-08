@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import os
 import random
+import stat
 import tempfile
 import threading
+import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -20,9 +23,12 @@ STICKER_CATEGORIES: dict[str, str] = {
 
 ALLOWED_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp"})
 MAX_STICKER_BYTES = 5 * 1024 * 1024  # 5 MiB per sticker
+MAX_STICKERS_PER_CATEGORY = 200
+MAX_STICKERS_TOTAL = 1000
+_LIST_CACHE_SECONDS = 10
 
 
-def detect_image_extension(data: bytes) -> str | None:
+def detect_image_extension(data: bytes | bytearray) -> str | None:
     """Validate image magic bytes and return a normalized file extension."""
     if len(data) < 12:
         return None
@@ -37,13 +43,22 @@ def detect_image_extension(data: bytes) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _CategoryListing:
+    modified_ns: int
+    expires_at: float
+    images: tuple[tuple[Path, int], ...]
+
+
 class StickerStore:
     """Manages categorized local sticker/meme images stored on disk."""
 
     def __init__(self, root_dir: Path) -> None:
         self._root = root_dir
+        self._resolved_root = root_dir.resolve()
         self._lock = threading.RLock()
         self._last_sent: dict[str, str] = {}
+        self._listings: dict[str, _CategoryListing] = {}
         self.ensure_dirs()
 
     @property
@@ -52,9 +67,11 @@ class StickerStore:
 
     def ensure_dirs(self) -> None:
         with self._lock:
-            self._root.mkdir(parents=True, exist_ok=True)
+            self._resolved_root.mkdir(parents=True, exist_ok=True)
             for category in STICKER_CATEGORIES:
-                (self._root / category).mkdir(parents=True, exist_ok=True)
+                cat_dir = self._safe_category_dir(category)
+                if cat_dir is not None:
+                    cat_dir.mkdir(mode=0o750, exist_ok=True)
 
     @staticmethod
     def validate_category(category: str) -> str:
@@ -64,23 +81,91 @@ class StickerStore:
             raise ValueError(f"不支持的表情包分类 {category!r}，可选：{allowed}")
         return clean
 
+    def _safe_category_dir(self, category: str) -> Path | None:
+        if category not in STICKER_CATEGORIES:
+            return None
+        cat_dir = self._resolved_root / category
+        try:
+            if cat_dir.is_symlink():
+                return None
+            is_junction = getattr(cat_dir, "is_junction", None)
+            if is_junction is not None:
+                if is_junction():
+                    return None
+            elif os.name == "nt":
+                # pathlib exposes is_junction() only from Python 3.12.
+                try:
+                    if cat_dir.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+                        return None
+                except FileNotFoundError:
+                    pass
+            if cat_dir.resolve() == cat_dir:
+                return cat_dir
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def _safe_sticker_path(self, cat_dir: Path, filename: str) -> Path | None:
+        candidate = cat_dir / filename
+        try:
+            if candidate.is_symlink():
+                return None
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(self._resolved_root) and resolved.parent == cat_dir:
+                return resolved
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def _category_listing(self, category: str) -> _CategoryListing:
+        cat_dir = self._safe_category_dir(category)
+        now = time.monotonic()
+        if cat_dir is None:
+            self._listings.pop(category, None)
+            return _CategoryListing(0, now, ())
+        try:
+            modified_ns = cat_dir.stat().st_mtime_ns
+            cached = self._listings.get(category)
+            if cached and cached.modified_ns == modified_ns and now < cached.expires_at:
+                # Validate paths again before using a cached listing.
+                images = tuple(
+                    (path, size) for path, size in cached.images
+                    if self._safe_sticker_path(cat_dir, path.name) == path
+                )
+                return _CategoryListing(modified_ns, cached.expires_at, images)
+
+            images = []
+            with os.scandir(cat_dir) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    if Path(entry.name).suffix.lower() not in ALLOWED_IMAGE_EXTS:
+                        continue
+                    path = self._safe_sticker_path(cat_dir, entry.name)
+                    if path is None or not entry.is_file(follow_symlinks=False):
+                        continue
+                    try:
+                        size = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        size = 0
+                    images.append((path, size))
+                    if len(images) >= MAX_STICKERS_TOTAL:
+                        break
+        except (FileNotFoundError, NotADirectoryError):
+            self._listings.pop(category, None)
+            return _CategoryListing(0, now, ())
+
+        images.sort(key=lambda image: image[0].name)
+        listing = _CategoryListing(modified_ns, now + _LIST_CACHE_SECONDS, tuple(images))
+        self._listings[category] = listing
+        return listing
+
     def _category_files(self, category: str) -> list[Path]:
-        cat_dir = self._root / category
-        if not cat_dir.is_dir():
-            return []
-        files = [
-            p
-            for p in cat_dir.iterdir()
-            if p.is_file()
-            and not p.name.startswith(".")
-            and p.suffix.lower() in ALLOWED_IMAGE_EXTS
-        ]
-        files.sort(key=lambda p: p.name)
-        return files
+        return [path for path, _ in self._category_listing(category).images]
 
     def available_categories(self) -> list[str]:
         with self._lock:
-            return [cat for cat in STICKER_CATEGORIES if self._category_files(cat)]
+            return [cat for cat in STICKER_CATEGORIES if self._category_listing(cat).images]
 
     def has_any(self) -> bool:
         return bool(self.available_categories())
@@ -91,20 +176,9 @@ class StickerStore:
             counts: dict[str, int] = {}
             total = 0
             for cat in STICKER_CATEGORIES:
-                files = self._category_files(cat)
-                cat_items: list[dict[str, object]] = []
-                for p in files:
-                    try:
-                        size = p.stat().st_size
-                    except OSError:
-                        size = 0
-                    cat_items.append(
-                        {
-                            "name": p.name,
-                            "category": cat,
-                            "size": size,
-                        }
-                    )
+                limit = min(MAX_STICKERS_PER_CATEGORY, MAX_STICKERS_TOTAL - total)
+                images = self._category_listing(cat).images[:limit] if limit else ()
+                cat_items = [{"name": path.name, "category": cat, "size": size} for path, size in images]
                 items[cat] = cat_items
                 counts[cat] = len(cat_items)
                 total += len(cat_items)
@@ -115,7 +189,7 @@ class StickerStore:
                 "items": items,
             }
 
-    def save_upload(self, category: str, original_name: str, data: bytes) -> dict[str, object]:
+    def save_upload(self, category: str, original_name: str, data: bytes | bytearray) -> dict[str, object]:
         cat = self.validate_category(category)
         if not data:
             raise ValueError("上传的文件为空。")
@@ -130,10 +204,18 @@ class StickerStore:
             )
 
         with self._lock:
-            cat_dir = self._root / cat
-            cat_dir.mkdir(parents=True, exist_ok=True)
+            cat_dir = self._safe_category_dir(cat)
+            if cat_dir is None:
+                raise ValueError("表情包分类目录不安全。")
+            if len(self._category_listing(cat).images) >= MAX_STICKERS_PER_CATEGORY:
+                raise ValueError(f"每个分类最多保存 {MAX_STICKERS_PER_CATEGORY} 张图片。")
+            if sum(len(self._category_listing(c).images) for c in STICKER_CATEGORIES) >= MAX_STICKERS_TOTAL:
+                raise ValueError(f"图库最多保存 {MAX_STICKERS_TOTAL} 张图片。")
+            cat_dir.mkdir(mode=0o750, exist_ok=True)
             filename = f"stk-{uuid.uuid4().hex[:12]}{ext}"
-            target = cat_dir / filename
+            target = self._safe_sticker_path(cat_dir, filename)
+            if target is None:
+                raise ValueError("表情包文件路径不安全。")
 
             fd, tmp_name = tempfile.mkstemp(prefix=".stk-", suffix=ext, dir=str(cat_dir))
             tmp_path = Path(tmp_name)
@@ -141,7 +223,15 @@ class StickerStore:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(data)
                     handle.flush()
+                if self._safe_category_dir(cat) != cat_dir or self._safe_sticker_path(cat_dir, filename) != target:
+                    raise ValueError("表情包文件路径不安全。")
                 os.replace(tmp_path, target)
+                if os.name == "posix":
+                    try:
+                        target.chmod(0o640)
+                    except OSError:
+                        target.unlink(missing_ok=True)
+                        raise
             except Exception:
                 try:
                     if tmp_path.exists():
@@ -150,6 +240,7 @@ class StickerStore:
                     pass
                 raise
 
+            self._listings.pop(cat, None)
             return {
                 "name": filename,
                 "category": cat,
@@ -165,19 +256,18 @@ class StickerStore:
             not clean_name
             or "/" in clean_name
             or "\\" in clean_name
+            or ":" in clean_name
             or ".." in clean_name
             or clean_name.startswith(".")
         ):
             return None
-        candidate = (self._root / clean_cat / clean_name).resolve()
-        cat_root = (self._root / clean_cat).resolve()
-        try:
-            candidate.relative_to(cat_root)
-        except ValueError:
+        cat_dir = self._safe_category_dir(clean_cat)
+        if cat_dir is None:
             return None
-        if not candidate.is_file() or candidate.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+        target = self._safe_sticker_path(cat_dir, clean_name)
+        if target is None or target.suffix.lower() not in ALLOWED_IMAGE_EXTS or not target.is_file():
             return None
-        return candidate
+        return target
 
     def delete(self, category: str, filename: str) -> bool:
         with self._lock:
@@ -186,6 +276,7 @@ class StickerStore:
                 return False
             try:
                 target.unlink()
+                self._listings.pop(category.strip().lower(), None)
                 return True
             except OSError:
                 return False

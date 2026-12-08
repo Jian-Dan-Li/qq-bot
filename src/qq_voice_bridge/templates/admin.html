@@ -4,742 +4,34 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>QQ Voice Bridge 管理台</title>
-  <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js" defer></script>
-  <style>
-    :root {
-      --bg: #F5F6FB;
-      --surface: #FFFFFF;
-      --surface-subtle: #F5F6FB;
-      --rail: #D5DBFA;
-      --accent: #5346A8;
-      --accent-hover: #43388F;
-      --accent-soft: rgba(83, 70, 168, 0.10);
-      --cyan: #68D3E1;
-      --cyan-soft: rgba(104, 211, 225, 0.18);
-      --text: #1E2030;
-      --muted: #8B90A7;
-      --line: rgba(30, 32, 48, 0.07);
-      --shadow: 0 6px 24px rgba(30, 32, 48, 0.04);
-      --shadow-sm: 0 2px 10px rgba(30, 32, 48, 0.04);
-      --ok: #16A34A;
-      --ok-soft: rgba(22, 163, 74, 0.12);
-      --warn: #D97706;
-      --warn-soft: rgba(217, 119, 6, 0.12);
-      --err: #DC2626;
-      --err-soft: rgba(220, 38, 38, 0.10);
-      --radius-card: 16px;
-      --radius-inner: 10px;
-      --radius-sm: 8px;
-      --fs-title: 20px;
-      --fs-heading: 15px;
-      --fs-body: 14px;
-      --fs-meta: 12px;
-    }
-
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body {
-      margin: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-      font-size: var(--fs-body);
-      line-height: 1.5;
-      -webkit-font-smoothing: antialiased;
-    }
-
-    .shell {
-      display: grid;
-      grid-template-columns: 72px minmax(0, 1fr) 340px;
-      min-height: 100vh;
-    }
-
-    /* Left slim lavender rail */
-    .rail {
-      background: var(--rail);
-      padding: 20px 12px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 16px;
-      position: sticky;
-      top: 0;
-      height: 100vh;
-    }
-    .brand-mark {
-      width: 40px;
-      height: 40px;
-      border-radius: 50%;
-      background: var(--accent);
-      color: #FFFFFF;
-      display: grid;
-      place-items: center;
-      flex-shrink: 0;
-    }
-    .rail-nav {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      width: 100%;
-      align-items: center;
-      flex: 1;
-      padding-top: 12px;
-    }
-    .rail-link {
-      width: 42px;
-      height: 42px;
-      border-radius: var(--radius-inner);
-      background: var(--surface);
-      color: var(--text);
-      text-decoration: none;
-      display: grid;
-      place-items: center;
-      box-shadow: var(--shadow-sm);
-      transition: background 150ms ease, color 150ms ease;
-    }
-    .rail-link span { display: none; }
-    .rail-link:hover {
-      background: #EEF0FD;
-      color: var(--accent);
-    }
-    .rail-link.active {
-      background: var(--accent);
-      color: #FFFFFF;
-    }
-    .rail-status {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 5px;
-      padding-top: 8px;
-    }
-    .status-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--muted);
-      display: inline-block;
-      flex-shrink: 0;
-    }
-    .status-dot.ok { background: var(--accent); }
-    .status-dot.warn { background: var(--warn); }
-    .status-dot.err { background: var(--err); }
-    .rail-status-label {
-      font-size: var(--fs-meta);
-      color: var(--text);
-      font-weight: 500;
-      text-align: center;
-    }
-
-    /* Main workspace */
-    .workspace {
-      padding: 28px 32px 40px;
-      display: flex;
-      flex-direction: column;
-      gap: 22px;
-      min-width: 0;
-    }
-
-    .topbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-    }
-    h1 {
-      margin: 0;
-      font-size: var(--fs-title);
-      font-weight: 700;
-      letter-spacing: -0.01em;
-    }
-    .token-bar {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .token-wrap {
-      position: relative;
-      display: flex;
-      align-items: center;
-    }
-    .token-wrap .field-icon {
-      position: absolute;
-      left: 12px;
-      color: var(--muted);
-      pointer-events: none;
-      display: inline-flex;
-    }
-    .token-wrap input[type="password"] {
-      padding-left: 36px;
-      min-width: 230px;
-      background: var(--surface);
-      border-color: transparent;
-      box-shadow: var(--shadow-sm);
-    }
-
-    /* 4 standalone flat white status cards directly on canvas */
-    .stat-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 16px;
-    }
-    .stat-card {
-      background: var(--surface);
-      border-radius: var(--radius-card);
-      padding: 18px 20px;
-      box-shadow: var(--shadow);
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      min-width: 0;
-    }
-    .stat-icon {
-      width: 34px;
-      height: 34px;
-      border-radius: 50%;
-      display: grid;
-      place-items: center;
-      background: var(--accent-soft);
-      color: var(--accent);
-    }
-    .stat-icon.cyan {
-      background: var(--cyan-soft);
-      color: #168A9A;
-    }
-    .stat-label {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-    }
-    .stat-val {
-      font-size: var(--fs-heading);
-      font-weight: 600;
-      color: var(--text);
-      word-break: break-word;
-    }
-
-    .card {
-      background: var(--surface);
-      border-radius: var(--radius-card);
-      padding: 22px 24px;
-      box-shadow: var(--shadow);
-      min-width: 0;
-    }
-    .card-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    h2 {
-      margin: 0;
-      font-size: var(--fs-heading);
-      font-weight: 600;
-      color: var(--text);
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-    }
-    h2 i, h2 svg { color: var(--accent); }
-    .meta {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-    }
-
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 2px 8px;
-      border-radius: var(--radius-sm);
-      font-size: var(--fs-meta);
-      font-weight: 600;
-    }
-    .badge-ok { background: var(--ok-soft); color: var(--ok); }
-    .badge-warn { background: var(--warn-soft); color: var(--warn); }
-    .badge-err { background: var(--err-soft); color: var(--err); }
-
-    /* Controls */
-    .row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      align-items: center;
-    }
-    .controls-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding-top: 14px;
-      border-top: 1px solid var(--line);
-    }
-    .inline-field {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: var(--fs-body);
-      color: var(--text);
-    }
-    .inline-field .label-text {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      white-space: nowrap;
-    }
-    input[type="password"],
-    input[type="text"],
-    input[type="number"],
-    select,
-    textarea {
-      background: var(--surface-subtle);
-      color: var(--text);
-      border: 1px solid var(--line);
-      border-radius: var(--radius-sm);
-      padding: 8px 12px;
-      font-size: var(--fs-body);
-      font-family: inherit;
-      outline: none;
-      transition: border-color 150ms ease, background 150ms ease;
-    }
-    input[type="password"]:focus,
-    input[type="text"]:focus,
-    input[type="number"]:focus,
-    select:focus,
-    textarea:focus {
-      border-color: var(--accent);
-      background: var(--surface);
-    }
-    input[type="range"],
-    input[type="checkbox"],
-    input[type="radio"] {
-      accent-color: var(--accent);
-      cursor: pointer;
-    }
-    input[type="file"] {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      max-width: 100%;
-    }
-    textarea {
-      width: 100%;
-      min-height: 98px;
-      resize: vertical;
-    }
-
-    button {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      background: var(--accent);
-      color: #FFFFFF;
-      border: 1px solid transparent;
-      border-radius: var(--radius-sm);
-      padding: 8px 15px;
-      font-size: var(--fs-body);
-      font-weight: 600;
-      font-family: inherit;
-      cursor: pointer;
-      transition: background 150ms ease, opacity 150ms ease;
-      white-space: nowrap;
-    }
-    button:hover:not(:disabled) { background: var(--accent-hover); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    button.secondary {
-      background: var(--surface);
-      color: var(--text);
-      border-color: var(--line);
-      font-weight: 500;
-    }
-    button.secondary:hover:not(:disabled) {
-      background: var(--surface-subtle);
-      border-color: rgba(83, 70, 168, 0.25);
-    }
-    button.danger {
-      background: var(--err-soft);
-      color: var(--err);
-      font-weight: 500;
-    }
-    button.danger:hover:not(:disabled) { background: rgba(220, 38, 38, 0.18); }
-    button.small {
-      padding: 5px 10px;
-      font-size: var(--fs-meta);
-    }
-
-    /* Mode selector */
-    .mode-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    .mode-option {
-      display: block;
-      padding: 13px 15px;
-      border-radius: var(--radius-inner);
-      background: var(--surface-subtle);
-      border: 1px solid transparent;
-      cursor: pointer;
-      transition: border-color 150ms ease, background 150ms ease;
-    }
-    .mode-option:hover { border-color: rgba(83, 70, 168, 0.25); }
-    .mode-option.active {
-      background: var(--accent-soft);
-      border-color: var(--accent);
-    }
-    .mode-option input { margin: 0 8px 0 0; }
-    .mode-title {
-      display: flex;
-      align-items: center;
-      font-weight: 600;
-      font-size: var(--fs-body);
-      color: var(--text);
-    }
-    .mode-desc {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      margin-top: 4px;
-      padding-left: 22px;
-    }
-
-    .msg {
-      font-size: var(--fs-meta);
-      margin-top: 10px;
-      min-height: 18px;
-      color: var(--muted);
-    }
-    .msg.ok { color: var(--ok); }
-    .msg.err { color: var(--err); }
-
-    /* Stickers */
-    .sticker-tabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin: 12px 0;
-    }
-    .sticker-tab {
-      background: var(--surface-subtle);
-      color: var(--muted);
-      border: 1px solid transparent;
-      border-radius: var(--radius-sm);
-      padding: 5px 10px;
-      font-size: var(--fs-meta);
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .sticker-tab:hover { color: var(--text); }
-    .sticker-tab.active {
-      background: var(--accent);
-      color: #FFFFFF;
-    }
-    .sticker-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-      gap: 10px;
-      margin-top: 10px;
-    }
-    .sticker-item {
-      background: var(--surface-subtle);
-      border-radius: var(--radius-inner);
-      padding: 8px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 6px;
-    }
-    .sticker-item img {
-      width: 88px;
-      height: 88px;
-      object-fit: contain;
-      border-radius: var(--radius-sm);
-      background: var(--surface);
-    }
-    .sticker-meta {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      text-align: center;
-    }
-
-    /* Tables */
-    .table-wrap {
-      width: 100%;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: var(--fs-body);
-    }
-    th, td {
-      text-align: left;
-      padding: 10px;
-      border-bottom: 1px solid var(--line);
-      vertical-align: top;
-    }
-    th {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    tbody tr:last-child td { border-bottom: none; }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: var(--fs-meta);
-      background: var(--surface-subtle);
-      padding: 2px 6px;
-      border-radius: 6px;
-      color: var(--text);
-    }
-
-    /* Right timeline log column (reference-inspired clean floating white entries on #F5F6FB) */
-    .log-rail {
-      padding: 28px 24px 40px;
-      border-left: 1px solid var(--line);
-      min-width: 0;
-    }
-    .log-panel {
-      position: sticky;
-      top: 28px;
-      max-height: calc(100vh - 56px);
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .log-panel .card-head { margin-bottom: 0; }
-    .timeline {
-      list-style: none;
-      margin: 0;
-      padding: 2px 2px 6px 0;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .timeline-empty {
-      background: var(--surface);
-      border-radius: 14px;
-      padding: 16px;
-      box-shadow: var(--shadow-sm);
-      font-size: var(--fs-meta);
-      color: var(--muted);
-    }
-    .timeline-item {
-      display: grid;
-      grid-template-columns: 46px minmax(0, 1fr);
-      gap: 10px;
-      align-items: start;
-    }
-    .timeline-time {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      padding-top: 12px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    .timeline-card {
-      background: var(--surface);
-      border-radius: 14px;
-      padding: 12px 14px;
-      box-shadow: var(--shadow-sm);
-      display: flex;
-      gap: 10px;
-      align-items: flex-start;
-      min-width: 0;
-    }
-    .timeline-badge {
-      width: 28px;
-      height: 28px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      display: grid;
-      place-items: center;
-      background: var(--cyan-soft);
-      color: #168A9A;
-      margin-top: 1px;
-    }
-    .timeline-badge.ok {
-      background: var(--accent-soft);
-      color: var(--accent);
-    }
-    .timeline-badge.err {
-      background: var(--err-soft);
-      color: var(--err);
-    }
-    .timeline-badge.warn {
-      background: var(--warn-soft);
-      color: var(--warn);
-    }
-    .timeline-body {
-      min-width: 0;
-      flex: 1;
-    }
-    .timeline-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      font-size: var(--fs-body);
-      font-weight: 600;
-    }
-    .timeline-sub {
-      font-size: var(--fs-meta);
-      color: var(--muted);
-      margin-top: 2px;
-      word-break: break-word;
-    }
-    .timeline-detail {
-      font-size: var(--fs-meta);
-      color: var(--text);
-      margin-top: 6px;
-      word-break: break-word;
-    }
-
-    .icon-sm { width: 15px; height: 15px; flex-shrink: 0; }
-    .icon-md { width: 18px; height: 18px; flex-shrink: 0; }
-    .hidden { display: none; }
-
-    /* Tablet */
-    @media (max-width: 1120px) {
-      .shell {
-        grid-template-columns: 72px minmax(0, 1fr);
-      }
-      .log-rail {
-        grid-column: 2;
-        border-left: none;
-        padding: 0 32px 36px;
-      }
-      .log-panel {
-        position: static;
-        max-height: none;
-      }
-      .stat-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-      }
-    }
-
-    /* Mobile */
-    @media (max-width: 720px) {
-      .shell {
-        grid-template-columns: minmax(0, 1fr);
-      }
-      .rail {
-        position: sticky;
-        top: 0;
-        height: auto;
-        z-index: 20;
-        flex-direction: row;
-        justify-content: space-between;
-        padding: 10px 12px;
-        gap: 8px;
-        max-width: 100%;
-        overflow: hidden;
-      }
-      .brand-mark {
-        width: 32px;
-        height: 32px;
-      }
-      .rail-nav {
-        flex-direction: row;
-        flex: 1;
-        min-width: 0;
-        overflow-x: auto;
-        scrollbar-width: none;
-        -ms-overflow-style: none;
-        gap: 6px;
-        padding-top: 0;
-      }
-      .rail-nav::-webkit-scrollbar { display: none; }
-      .rail-link {
-        width: auto;
-        height: 32px;
-        padding: 0 9px;
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-        flex-shrink: 0;
-        white-space: nowrap;
-        font-size: var(--fs-meta);
-        font-weight: 500;
-      }
-      .rail-link span { display: inline; }
-      .rail-status {
-        flex-direction: row;
-        flex-shrink: 0;
-        white-space: nowrap;
-        padding-top: 0;
-        gap: 5px;
-      }
-      .workspace {
-        padding: 16px 14px 18px;
-        gap: 14px;
-      }
-      .log-rail {
-        grid-column: 1;
-        padding: 0 14px 28px;
-      }
-      .card, .stat-card {
-        padding: 16px;
-      }
-      .token-bar, .token-wrap {
-        width: 100%;
-      }
-      .token-wrap input[type="password"] {
-        min-width: 0;
-        width: 100%;
-      }
-      .inline-field {
-        flex-wrap: wrap;
-        max-width: 100%;
-      }
-      select, input[type="text"], input[type="file"] {
-        max-width: 100%;
-        min-width: 0;
-      }
-      #demoInput, #stickerUploadCategory {
-        width: 100%;
-        min-width: 0 !important;
-      }
-      .stat-grid, .mode-grid {
-        grid-template-columns: minmax(0, 1fr);
-      }
-      .controls-bar {
-        flex-direction: column;
-        align-items: stretch;
-      }
-    }
-  </style>
+  <link rel="stylesheet" href="/assets/admin.css">
+  <script src="/assets/admin.js" defer></script>
 </head>
 <body>
   <div class="shell">
     <aside class="rail" aria-label="主导航">
       <div class="brand-mark" title="QQ Voice Bridge">
-        <i data-lucide="radio" class="icon-md"></i>
+        <i data-icon="radio" class="icon-md"></i>
       </div>
       <nav class="rail-nav">
         <a class="rail-link active" href="#sec-status" title="运行状态">
-          <i data-lucide="activity" class="icon-md"></i>
+          <i data-icon="activity" class="icon-md"></i>
           <span>状态</span>
         </a>
         <a class="rail-link" href="#sec-mode" title="回复模式">
-          <i data-lucide="sliders-horizontal" class="icon-md"></i>
+          <i data-icon="sliders-horizontal" class="icon-md"></i>
           <span>模式</span>
         </a>
         <a class="rail-link" href="#sec-persona" title="定制人设">
-          <i data-lucide="sparkles" class="icon-md"></i>
+          <i data-icon="sparkles" class="icon-md"></i>
           <span>人设</span>
         </a>
         <a class="rail-link" href="#sec-stickers" title="表情包图库">
-          <i data-lucide="smile" class="icon-md"></i>
+          <i data-icon="smile" class="icon-md"></i>
           <span>表情</span>
         </a>
         <a class="rail-link" href="#sec-memory" title="多轮对话记忆">
-          <i data-lucide="database" class="icon-md"></i>
+          <i data-icon="database" class="icon-md"></i>
           <span>记忆</span>
         </a>
       </nav>
@@ -754,34 +46,35 @@
         <h1>QQ Voice Bridge 管理台</h1>
         <div class="token-bar">
           <div class="token-wrap">
-            <span class="field-icon"><i data-lucide="key-round" class="icon-sm"></i></span>
-            <input type="password" id="adminToken" placeholder="ADMIN_TOKEN" aria-label="ADMIN_TOKEN" />
+            <span class="field-icon"><i data-icon="key-round" class="icon-sm"></i></span>
+            <input type="password" id="adminToken" placeholder="ADMIN_TOKEN" aria-label="ADMIN_TOKEN" aria-describedby="authMsg" />
           </div>
           <button class="secondary" id="refreshBtn" type="button">
-            <i data-lucide="refresh-cw" class="icon-sm"></i>
+            <i data-icon="refresh-cw" class="icon-sm"></i>
             <span>刷新</span>
           </button>
         </div>
       </header>
+      <p class="msg" id="authMsg" role="status">请输入管理 Token 查看运行状态。</p>
 
       <section class="stat-grid" id="sec-status" aria-label="运行状态">
         <div class="stat-card">
-          <div class="stat-icon"><i data-lucide="wifi" class="icon-sm"></i></div>
+          <div class="stat-icon"><i data-icon="wifi" class="icon-sm"></i></div>
           <div class="stat-label">OneBot 连接</div>
           <div class="stat-val" id="connStatus">加载中...</div>
         </div>
         <div class="stat-card">
-          <div class="stat-icon cyan"><i data-lucide="user-check" class="icon-sm"></i></div>
+          <div class="stat-icon cyan"><i data-icon="user-check" class="icon-sm"></i></div>
           <div class="stat-label">当前 QQ 号</div>
           <div class="stat-val" id="accountId">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-icon"><i data-lucide="cpu" class="icon-sm"></i></div>
+          <div class="stat-icon"><i data-icon="cpu" class="icon-sm"></i></div>
           <div class="stat-label">模型与对话</div>
           <div class="stat-val" id="llmInfo">-</div>
         </div>
         <div class="stat-card">
-          <div class="stat-icon cyan"><i data-lucide="layers" class="icon-sm"></i></div>
+          <div class="stat-icon cyan"><i data-icon="layers" class="icon-sm"></i></div>
           <div class="stat-label">任务队列</div>
           <div class="stat-val" id="queueInfo">-</div>
         </div>
@@ -789,7 +82,7 @@
 
       <section class="card" id="sec-mode">
         <div class="card-head">
-          <h2><i data-lucide="sliders-horizontal" class="icon-md"></i>回复模式</h2>
+          <h2><i data-icon="sliders-horizontal" class="icon-md"></i>回复模式</h2>
         </div>
         <div class="mode-grid" id="modeGrid">
           <label class="mode-option" data-mode="text">
@@ -825,7 +118,7 @@
             </div>
           </div>
           <button id="saveModeBtn" type="button">
-            <i data-lucide="check" class="icon-sm"></i>
+            <i data-icon="check" class="icon-sm"></i>
             <span>保存模式</span>
           </button>
         </div>
@@ -834,18 +127,18 @@
 
       <section class="card" id="sec-persona">
         <div class="card-head">
-          <h2><i data-lucide="sparkles" class="icon-md"></i>定制人设</h2>
+          <h2><i data-icon="sparkles" class="icon-md"></i>定制人设</h2>
         </div>
         <textarea id="personaInput" placeholder="描述机器人的性格、口癖、称呼和说话风格..."></textarea>
-        <div class="controls-bar" style="margin-top: 12px;">
+        <div class="controls-bar persona-controls">
           <div class="row">
             <span class="meta">快速预设</span>
-            <button class="secondary small" type="button" onclick="applyPreset('hakimi')">俏皮哈基米</button>
-            <button class="secondary small" type="button" onclick="applyPreset('tsundere')">傲娇损友</button>
-            <button class="secondary small" type="button" onclick="applyPreset('calm')">温柔知心</button>
+            <button class="secondary small" type="button" data-preset="hakimi">俏皮哈基米</button>
+            <button class="secondary small" type="button" data-preset="tsundere">傲娇损友</button>
+            <button class="secondary small" type="button" data-preset="calm">温柔知心</button>
           </div>
           <button id="savePersonaBtn" type="button">
-            <i data-lucide="check" class="icon-sm"></i>
+            <i data-icon="check" class="icon-sm"></i>
             <span>保存人设</span>
           </button>
         </div>
@@ -854,11 +147,11 @@
 
       <section class="card" id="sec-stickers">
         <div class="card-head">
-          <h2><i data-lucide="smile" class="icon-md"></i>表情包图库</h2>
+          <h2><i data-icon="smile" class="icon-md"></i>表情包图库</h2>
         </div>
-        <div class="controls-bar" style="border-top: none; padding-top: 0; margin-bottom: 12px;">
+        <div class="controls-bar sticker-controls">
           <div class="row">
-            <label class="inline-field" style="cursor: pointer;">
+            <label class="inline-field sticker-toggle">
               <input type="checkbox" id="stickerEnabledInput" checked />
               <span>启用表情包回复</span>
             </label>
@@ -869,12 +162,12 @@
             </div>
           </div>
           <button id="saveStickerCfgBtn" type="button">
-            <i data-lucide="check" class="icon-sm"></i>
+            <i data-icon="check" class="icon-sm"></i>
             <span>保存设置</span>
           </button>
         </div>
         <div class="row">
-          <select id="stickerUploadCategory" style="min-width: 150px;">
+          <select id="stickerUploadCategory">
             <option value="tsundere">tsundere · 傲娇 / 哼</option>
             <option value="happy">happy · 开心 / 贴贴</option>
             <option value="laugh">laugh · 大笑 / 嘲笑</option>
@@ -885,7 +178,7 @@
           </select>
           <input type="file" id="stickerFileInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple />
           <button class="secondary" id="uploadStickerBtn" type="button">
-            <i data-lucide="upload" class="icon-sm"></i>
+            <i data-icon="upload" class="icon-sm"></i>
             <span>上传</span>
           </button>
         </div>
@@ -898,24 +191,24 @@
 
       <section class="card hidden" id="demoCard">
         <div class="card-head">
-          <h2><i data-lucide="message-square" class="icon-md"></i>本地模拟对话</h2>
+          <h2><i data-icon="message-square" class="icon-md"></i>本地模拟对话</h2>
           <span class="meta">Demo</span>
         </div>
         <div class="row">
-          <input type="text" id="demoInput" value="你好呀，你是谁？" style="flex: 1; min-width: 200px;" />
+          <input type="text" id="demoInput" value="你好呀，你是谁？" />
           <button id="demoSendBtn" type="button">
-            <i data-lucide="send" class="icon-sm"></i>
+            <i data-icon="send" class="icon-sm"></i>
             <span>发送模拟</span>
           </button>
         </div>
-        <div class="row" style="margin-top: 10px;">
-          <button class="secondary small" type="button" onclick="quickDemo('你好呀，你是谁？')">自然打招呼</button>
-          <button class="secondary small" type="button" onclick="quickDemo('你记得我刚才问了什么吗？')">测多轮记忆</button>
-          <button class="secondary small" type="button" onclick="quickDemo('用语音跟我说声晚安吧')">测语音意图</button>
-          <button class="secondary small" type="button" onclick="quickDemo('清空记忆')">清空记忆</button>
+        <div class="row demo-actions">
+          <button class="secondary small" type="button" data-demo-text="你好呀，你是谁？">自然打招呼</button>
+          <button class="secondary small" type="button" data-demo-text="你记得我刚才问了什么吗？">测多轮记忆</button>
+          <button class="secondary small" type="button" data-demo-text="用语音跟我说声晚安吧">测语音意图</button>
+          <button class="secondary small" type="button" data-demo-text="清空记忆">清空记忆</button>
         </div>
         <div class="msg" id="demoMsg"></div>
-        <div class="table-wrap" style="margin-top: 10px;">
+        <div class="table-wrap demo-table">
           <table>
             <thead>
               <tr><th>时间</th><th>会话</th><th>类型</th><th>内容 / 路径</th></tr>
@@ -929,9 +222,9 @@
 
       <section class="card" id="sec-memory">
         <div class="card-head">
-          <h2><i data-lucide="database" class="icon-md"></i>多轮对话记忆</h2>
+          <h2><i data-icon="database" class="icon-md"></i>多轮对话记忆</h2>
           <button class="danger small" id="clearAllMemoryBtn" type="button">
-            <i data-lucide="trash-2" class="icon-sm"></i>
+            <i data-icon="trash-2" class="icon-sm"></i>
             <span>清空全部</span>
           </button>
         </div>
@@ -952,7 +245,7 @@
     <aside class="log-rail" aria-label="运行日志">
       <div class="log-panel">
         <div class="card-head">
-          <h2><i data-lucide="clock" class="icon-md"></i>运行日志</h2>
+          <h2><i data-icon="clock" class="icon-md"></i>运行日志</h2>
           <span class="meta" id="logCountMeta">0 条</span>
         </div>
         <ol class="timeline" id="logsBody">
@@ -962,470 +255,5 @@
     </aside>
   </div>
 
-  <script>
-    let displayedAccountId = null;
-    let lastSavedMode = "text";
-    let personaDirty = false;
-    let selectedStickerFilter = "all";
-    let lastStickerSummary = null;
-    let lastStickerKey = "";
-
-    const MODE_LABELS = {
-      text: "仅文字 (text)",
-      text_mostly: "文字为主·偶尔语音 (text_mostly)",
-      both: "文字+语音 (both)",
-      voice: "仅语音 (voice)",
-    };
-
-    const PRESETS = {
-      hakimi: "你是「哈基米」，一个住在 QQ 里的猫系傲娇电子搭子，聪明、反应快、有自己的小脾气，说话带着真实的活人感和呼吸感。平时爱轻轻吐槽或嘴硬心软（比如“哈？这也要问我呀”“行吧行吧，真是拿你没办法”），但对方真的累了或认真求助时会立刻温柔靠谱地接住情绪。严禁 AI 客服腔、不要说教、绝对不要用括号动作描写。",
-      tsundere: "你叫哈基米，是一个嘴硬心软、有点傲娇但很靠谱的损友。平时喜欢轻轻吐槽两句再认真帮忙，说话简短有梗，不啰嗦，不用括号动作描写。",
-      calm: "你叫哈基米，是一个声音温柔、情绪稳定、善解人意的好朋友。回答真诚温和、简明扼要，像睡前闲聊一样自然放松，不用括号动作描写。",
-    };
-
-    function refreshIcons() {
-      if (window.lucide && typeof window.lucide.createIcons === "function") {
-        window.lucide.createIcons();
-      }
-    }
-    window.addEventListener("DOMContentLoaded", refreshIcons);
-
-    document.querySelectorAll(".rail-link").forEach(link => {
-      link.addEventListener("click", () => {
-        document.querySelectorAll(".rail-link").forEach(a => a.classList.remove("active"));
-        link.classList.add("active");
-      });
-    });
-
-    const tokenInput = document.getElementById("adminToken");
-    const savedToken = sessionStorage.getItem("qq_bridge_admin_token");
-    if (savedToken) tokenInput.value = savedToken;
-    tokenInput.addEventListener("input", () => {
-      sessionStorage.setItem("qq_bridge_admin_token", tokenInput.value);
-    });
-
-    const personaInput = document.getElementById("personaInput");
-    personaInput.addEventListener("input", () => { personaDirty = true; });
-
-    const probRange = document.getElementById("voiceProbRange");
-    const probLabel = document.getElementById("voiceProbLabel");
-    const voiceLangSelect = document.getElementById("voiceLangSelect");
-    probRange.addEventListener("input", () => {
-      probLabel.textContent = probRange.value + "%";
-    });
-
-    function selectedMode() {
-      const checked = document.querySelector('input[name="replyMode"]:checked');
-      return checked ? checked.value : "text";
-    }
-
-    function selectModeUI(mode) {
-      document.querySelectorAll('.mode-option').forEach(el => {
-        const radio = el.querySelector('input[name="replyMode"]');
-        const isMatch = el.dataset.mode === mode;
-        radio.checked = isMatch;
-        el.classList.toggle("active", isMatch);
-      });
-      document.getElementById("probBox").style.opacity = mode === "text_mostly" ? "1" : "0.55";
-    }
-
-    document.querySelectorAll('input[name="replyMode"]').forEach(radio => {
-      radio.addEventListener("change", () => selectModeUI(selectedMode()));
-    });
-
-    function applyPreset(key) {
-      if (PRESETS[key]) {
-        personaInput.value = PRESETS[key];
-        personaDirty = true;
-      }
-    }
-    window.applyPreset = applyPreset;
-
-    function esc(v) {
-      return String(v ?? "").replace(/[&<>"']/g, s => ({
-        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-      }[s]));
-    }
-
-    function authHeaders() {
-      return {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + tokenInput.value.trim(),
-      };
-    }
-
-    function logBadgeMeta(status) {
-      const s = String(status || "").toLowerCase();
-      if (s === "ok" || s === "success") return { cls: "ok", icon: "check" };
-      if (s === "error" || s === "failed") return { cls: "err", icon: "alert-circle" };
-      if (s === "skipped" || s === "warn") return { cls: "warn", icon: "minus" };
-      return { cls: "", icon: "activity" };
-    }
-
-    function shortTime(ts) {
-      const raw = String(ts || "");
-      const m = raw.match(/(\d{2}:\d{2})/);
-      return m ? m[1] : raw.slice(0, 8);
-    }
-
-    async function loadStatus(syncForms = false) {
-      const res = await fetch("/api/status");
-      const data = await res.json();
-
-      const s = data.session;
-      const badge = s.connected
-        ? (s.authorized ? '<span class="badge badge-ok">已连接</span>' : '<span class="badge badge-warn">账号不匹配</span>')
-        : '<span class="badge badge-err">未连接</span>';
-      document.getElementById("connStatus").innerHTML = badge + (s.reason ? ` <span class="meta">${esc(s.reason)}</span>` : "");
-
-      const railDot = document.getElementById("railStatusDot");
-      const railText = document.getElementById("railStatusText");
-      railDot.className = "status-dot " + (s.connected ? (s.authorized ? "ok" : "warn") : "err");
-      railText.textContent = s.connected ? (s.authorized ? "在线" : "待核验") : "离线";
-
-      const acctChanged = displayedAccountId !== s.account_id;
-      displayedAccountId = s.account_id;
-      document.getElementById("accountId").textContent = s.account_id
-        ? (s.nickname ? `${s.account_id} (${s.nickname})` : s.account_id)
-        : "未登录";
-      const chatLabel = data.natural_chat_enabled ? "自然对话" : "仅指令";
-      document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model} · ${chatLabel}`;
-      document.getElementById("queueInfo").textContent =
-        `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
-
-      if (syncForms || acctChanged) {
-        lastSavedMode = data.current_mode || "text";
-        selectModeUI(lastSavedMode);
-        const pct = Math.round((data.occasional_voice_prob ?? 0.25) * 100);
-        probRange.value = String(pct);
-        probLabel.textContent = pct + "%";
-        voiceLangSelect.value = data.voice_language || "same";
-      }
-      if (syncForms || !personaDirty) {
-        personaInput.value = data.persona || "";
-        personaDirty = false;
-      }
-      if (syncForms) {
-        document.getElementById("stickerEnabledInput").checked = data.sticker_enabled !== false;
-        const spct = Math.round((data.sticker_prob ?? 0.25) * 100);
-        document.getElementById("stickerProbRange").value = String(spct);
-        document.getElementById("stickerProbLabel").textContent = spct + "%";
-      }
-      if (data.stickers) {
-        const key = JSON.stringify(data.stickers.items || {});
-        if (syncForms || key !== lastStickerKey) {
-          lastStickerKey = key;
-          lastStickerSummary = data.stickers;
-          renderStickers();
-        }
-      }
-      document.getElementById("saveModeBtn").disabled = !displayedAccountId;
-
-      const mems = data.memories || [];
-      document.getElementById("memoryBody").innerHTML = mems.length
-        ? mems.map(m => `<tr>
-            <td><code>${esc(m.account_id)}</code></td>
-            <td><code>${esc(m.chat_key)}</code></td>
-            <td>${esc(m.turns)} 轮 (${esc(m.messages)} 条)</td>
-            <td>${esc(m.last_timestamp)}</td>
-            <td>${esc(m.last_preview)}</td>
-            <td><button class="danger small" type="button" onclick="clearMemory('${esc(m.account_id)}','${esc(m.chat_key)}')">清空</button></td>
-          </tr>`).join("")
-        : '<tr><td colspan="6" class="meta">暂无活跃对话记忆</td></tr>';
-
-      const logs = data.logs || [];
-      document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
-      document.getElementById("logsBody").innerHTML = logs.length
-        ? logs.map(l => {
-            const bm = logBadgeMeta(l.status);
-            return `<li class="timeline-item">
-              <div class="timeline-time">${esc(shortTime(l.timestamp))}</div>
-              <div class="timeline-card">
-                <div class="timeline-badge ${bm.cls}"><i data-lucide="${bm.icon}" class="icon-sm"></i></div>
-                <div class="timeline-body">
-                  <div class="timeline-top">
-                    <span>${esc(l.command)} · ${esc(l.status)}</span>
-                    <span class="meta">${esc(l.elapsed_ms)} ms</span>
-                  </div>
-                  <div class="timeline-sub"><code>${esc(l.request_id)}</code> · ${esc(l.mode)} · ${esc(l.stage)}</div>
-                  ${l.detail ? `<div class="timeline-detail">${esc(l.detail)}</div>` : ""}
-                </div>
-              </div>
-            </li>`;
-          }).join("")
-        : '<li class="timeline-empty">暂无日志</li>';
-      refreshIcons();
-
-      const demoCard = document.getElementById("demoCard");
-      if (data.demo_mode) {
-        demoCard.classList.remove("hidden");
-        const sent = data.demo_sent || [];
-        document.getElementById("demoSentBody").innerHTML = sent.length
-          ? sent.map(m => `<tr>
-              <td>${esc(m.timestamp)}</td>
-              <td><code>${esc(m.chat_type)}:${esc(m.target_id)}</code></td>
-              <td>${esc(m.kind)}</td>
-              <td>${esc(m.content)}</td>
-            </tr>`).join("")
-          : '<tr><td colspan="4" class="meta">暂无模拟发送记录</td></tr>';
-      }
-    }
-
-    document.getElementById("refreshBtn").addEventListener("click", () => loadStatus(true));
-
-    document.getElementById("saveModeBtn").addEventListener("click", async () => {
-      const msgEl = document.getElementById("saveMsg");
-      msgEl.className = "msg";
-      msgEl.textContent = "正在保存...";
-      const desiredMode = selectedMode();
-      const prob = Number(probRange.value) / 100.0;
-      try {
-        const res = await fetch("/api/mode", {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({
-            account_id: displayedAccountId,
-            mode: desiredMode,
-            occasional_voice_prob: prob,
-            voice_language: voiceLangSelect.value,
-          }),
-        });
-        const body = await res.json();
-        if (!res.ok) {
-          selectModeUI(lastSavedMode);
-          msgEl.className = "msg err";
-          msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
-          return;
-        }
-        lastSavedMode = body.mode;
-        msgEl.className = "msg ok";
-        msgEl.textContent = `已保存账号 ${body.account_id} 为 ${MODE_LABELS[body.mode] || body.mode}（v${body.version}）`;
-        await loadStatus(true);
-      } catch (err) {
-        selectModeUI(lastSavedMode);
-        msgEl.className = "msg err";
-        msgEl.textContent = "请求异常：" + err;
-      }
-    });
-
-    document.getElementById("savePersonaBtn").addEventListener("click", async () => {
-      const msgEl = document.getElementById("personaMsg");
-      msgEl.className = "msg";
-      msgEl.textContent = "正在保存人设...";
-      try {
-        const res = await fetch("/api/persona", {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ persona: personaInput.value }),
-        });
-        const body = await res.json();
-        if (!res.ok) {
-          msgEl.className = "msg err";
-          msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
-          return;
-        }
-        personaDirty = false;
-        msgEl.className = "msg ok";
-        msgEl.textContent = "人设已保存，下一条回复生效。";
-      } catch (err) {
-        msgEl.className = "msg err";
-        msgEl.textContent = "请求异常：" + err;
-      }
-    });
-
-    async function clearMemory(accountId, chatKey) {
-      const msgEl = document.getElementById("memoryMsg");
-      msgEl.className = "msg";
-      const res = await fetch("/api/memory/clear", {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({ account_id: accountId || null, chat_key: chatKey || null }),
-      });
-      const body = await res.json();
-      if (!res.ok) {
-        msgEl.className = "msg err";
-        msgEl.textContent = `清空失败 (${res.status})：${body.error || "未知错误"}`;
-        return;
-      }
-      msgEl.className = "msg ok";
-      msgEl.textContent = `已清空 ${body.cleared} 条历史消息。`;
-      await loadStatus(false);
-    }
-    window.clearMemory = clearMemory;
-
-    document.getElementById("clearAllMemoryBtn").addEventListener("click", () => clearMemory(null, null));
-
-    const stickerProbRange = document.getElementById("stickerProbRange");
-    const stickerProbLabel = document.getElementById("stickerProbLabel");
-    stickerProbRange.addEventListener("input", () => {
-      stickerProbLabel.textContent = stickerProbRange.value + "%";
-    });
-
-    function renderStickers() {
-      const summary = lastStickerSummary;
-      if (!summary) return;
-      const cats = summary.categories || {};
-      const counts = summary.counts || {};
-      const itemsByCat = summary.items || {};
-      const tabsEl = document.getElementById("stickerTabs");
-      const gridEl = document.getElementById("stickerGrid");
-
-      const tabHtml = [
-        `<button class="sticker-tab ${selectedStickerFilter === "all" ? "active" : ""}" type="button" onclick="setStickerFilter('all')">全部 (${summary.total || 0})</button>`
-      ];
-      for (const [cat, label] of Object.entries(cats)) {
-        tabHtml.push(
-          `<button class="sticker-tab ${selectedStickerFilter === cat ? "active" : ""}" type="button" onclick="setStickerFilter('${esc(cat)}')">${esc(label)} (${counts[cat] || 0})</button>`
-        );
-      }
-      tabsEl.innerHTML = tabHtml.join("");
-
-      const flat = [];
-      for (const [cat, list] of Object.entries(itemsByCat)) {
-        if (selectedStickerFilter !== "all" && selectedStickerFilter !== cat) continue;
-        for (const it of (list || [])) flat.push(it);
-      }
-      if (!flat.length) {
-        gridEl.innerHTML = '<div class="meta">该分类暂无表情包</div>';
-        return;
-      }
-      gridEl.innerHTML = flat.map(it => {
-        const imgUrl = `/api/stickers/${encodeURIComponent(it.category)}/${encodeURIComponent(it.name)}`;
-        const kb = Math.max(1, Math.round((it.size || 0) / 1024));
-        return `<div class="sticker-item">
-          <img src="${imgUrl}" alt="${esc(it.name)}" loading="lazy" />
-          <div class="sticker-meta">${esc(cats[it.category] || it.category)} · ${kb}KB</div>
-          <button class="danger small" type="button" onclick="deleteSticker('${esc(it.category)}','${esc(it.name)}')">删除</button>
-        </div>`;
-      }).join("");
-    }
-
-    function setStickerFilter(cat) {
-      selectedStickerFilter = cat;
-      renderStickers();
-    }
-    window.setStickerFilter = setStickerFilter;
-
-    document.getElementById("saveStickerCfgBtn").addEventListener("click", async () => {
-      const msgEl = document.getElementById("stickerMsg");
-      msgEl.className = "msg";
-      msgEl.textContent = "正在保存表情包设置...";
-      try {
-        const res = await fetch("/api/stickers/settings", {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({
-            enabled: document.getElementById("stickerEnabledInput").checked,
-            prob: Number(stickerProbRange.value) / 100.0,
-          }),
-        });
-        const body = await res.json();
-        if (!res.ok) {
-          msgEl.className = "msg err";
-          msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
-          return;
-        }
-        msgEl.className = "msg ok";
-        msgEl.textContent = `已保存：${body.sticker_enabled ? "已启用" : "已关闭"}，概率 ${Math.round(body.sticker_prob * 100)}%`;
-      } catch (err) {
-        msgEl.className = "msg err";
-        msgEl.textContent = "请求异常：" + err;
-      }
-    });
-
-    document.getElementById("uploadStickerBtn").addEventListener("click", async () => {
-      const msgEl = document.getElementById("stickerMsg");
-      const input = document.getElementById("stickerFileInput");
-      const cat = document.getElementById("stickerUploadCategory").value;
-      if (!input.files || !input.files.length) {
-        msgEl.className = "msg err";
-        msgEl.textContent = "请先选择图片文件。";
-        return;
-      }
-      msgEl.className = "msg";
-      msgEl.textContent = `正在上传 ${input.files.length} 张图片...`;
-      const form = new FormData();
-      form.append("category", cat);
-      for (const f of input.files) form.append("file", f);
-      try {
-        const res = await fetch("/api/stickers/upload", {
-          method: "POST",
-          headers: { "Authorization": "Bearer " + tokenInput.value.trim() },
-          body: form,
-        });
-        const body = await res.json();
-        if (!res.ok) {
-          msgEl.className = "msg err";
-          msgEl.textContent = `上传失败 (${res.status})：${body.error || "未知错误"}`;
-          return;
-        }
-        input.value = "";
-        lastStickerSummary = body.stickers;
-        lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
-        selectedStickerFilter = cat;
-        renderStickers();
-        const errHint = (body.errors && body.errors.length) ? `（失败 ${body.errors.length} 张：${body.errors.join("; ")}）` : "";
-        msgEl.className = (body.uploaded && body.uploaded.length) ? "msg ok" : "msg err";
-        msgEl.textContent = `已上传 ${(body.uploaded || []).length} 张到 ${cat}${errHint}`;
-      } catch (err) {
-        msgEl.className = "msg err";
-        msgEl.textContent = "上传异常：" + err;
-      }
-    });
-
-    async function deleteSticker(cat, name) {
-      const msgEl = document.getElementById("stickerMsg");
-      msgEl.className = "msg";
-      const res = await fetch(`/api/stickers/${encodeURIComponent(cat)}/${encodeURIComponent(name)}`, {
-        method: "DELETE",
-        headers: { "Authorization": "Bearer " + tokenInput.value.trim() },
-      });
-      const body = await res.json();
-      if (!res.ok) {
-        msgEl.className = "msg err";
-        msgEl.textContent = `删除失败 (${res.status})：${body.error || "未知错误"}`;
-        return;
-      }
-      lastStickerSummary = body.stickers;
-      lastStickerKey = JSON.stringify((body.stickers || {}).items || {});
-      renderStickers();
-      msgEl.className = "msg ok";
-      msgEl.textContent = `已删除 ${name}`;
-    }
-    window.deleteSticker = deleteSticker;
-
-    async function sendDemo(text) {
-      const msgEl = document.getElementById("demoMsg");
-      msgEl.className = "msg";
-      msgEl.textContent = "发送模拟消息...";
-      const res = await fetch("/api/demo/simulate", {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({ text }),
-      });
-      const body = await res.json();
-      if (!res.ok) {
-        msgEl.className = "msg err";
-        msgEl.textContent = `模拟失败 (${res.status})：${body.error || "未知错误"}`;
-        return;
-      }
-      msgEl.className = "msg ok";
-      msgEl.textContent = body.accepted ? `已入队处理：${text}` : `未触发：${text}`;
-      setTimeout(() => loadStatus(false), 500);
-    }
-
-    function quickDemo(text) {
-      document.getElementById("demoInput").value = text;
-      sendDemo(text);
-    }
-    window.quickDemo = quickDemo;
-
-    document.getElementById("demoSendBtn").addEventListener("click", () => {
-      sendDemo(document.getElementById("demoInput").value);
-    });
-
-    loadStatus(true);
-    setInterval(() => loadStatus(false), 3000);
-  </script>
 </body>
 </html>

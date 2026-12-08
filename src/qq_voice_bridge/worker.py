@@ -4,15 +4,20 @@ import asyncio
 import logging
 import random
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Awaitable, Callable, Sequence
+from typing import Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
 from .config import BridgeConfig
-from .llm_client import LLMError, LLMProviderProtocol, download_images_for_vision
+from .llm_client import (
+    LLMError,
+    LLMProviderProtocol,
+    download_images_for_vision,
+    sanitize_error_detail,
+)
 from .memory import ConversationMemoryStore
-from .models import CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
+from .models import ChatType, CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
 from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
@@ -25,6 +30,14 @@ TEXT_LLM_ERROR_MESSAGE = "抱歉，刚才走神没连上大脑，稍后再试试
 MEMORY_CLEARED_MESSAGE = "好哒，刚才的聊天记忆已经清空啦，我们重新开始聊吧。"
 SUMMARY_EMPTY_MESSAGE = "最近这段时间群里还没有足够的有效文字消息可供总结。"
 SUMMARY_ERROR_MESSAGE = "暂时无法生成群聊总结（上游模型繁忙），请稍后再试。"
+BUSY_NOTICE_COOLDOWN_SEC = 10.0
+MAX_BUSY_NOTICES = 4
+
+
+class BotMessageSentCallback(Protocol):
+    def __call__(
+        self, message_id: str, text: str, *, account_id: str, chat_type: ChatType, target_id: str
+    ) -> None: ...
 
 
 def _mode_sends_text(mode: ReplyMode) -> bool:
@@ -46,9 +59,10 @@ class BridgeWorker:
         max_logs: int = 100,
         random_fn: Callable[[], float] | None = None,
         crowd_checker: Callable[[str, str, float], bool] | None = None,
-        on_bot_message_sent: Callable[..., None] | None = None,
+        on_bot_message_sent: BotMessageSentCallback | None = None,
         sticker_store: StickerStore | None = None,
         image_downloader: Callable[[Sequence[str]], Awaitable[list[ImageAttachment]]] | None = None,
+        vision_allowed_hosts: Collection[str] | None = None,
     ) -> None:
         self._config = config
         self._settings = settings
@@ -65,11 +79,16 @@ class BridgeWorker:
         self._on_bot_message_sent = on_bot_message_sent
         self._stickers = sticker_store
         self._image_downloader = image_downloader
+        self._vision_allowed_hosts = (
+            frozenset(vision_allowed_hosts) if vision_allowed_hosts is not None else None
+        )
         self._sticker_last_sent: dict[str, float] = {}
 
         self._queue: deque[CommandTask] = deque()
         self._queue_event = asyncio.Event()
         self._delivery_lock = asyncio.Lock()
+        self._busy_notices: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._busy_notice_last_sent: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._runner_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._in_flight: CommandTask | None = None
@@ -100,7 +119,7 @@ class BridgeWorker:
             stage=stage,
             status="skipped",
             elapsed_ms=0,
-            detail=detail,
+            detail=sanitize_error_detail(detail),
         )
         self._logs.append(entry)
 
@@ -115,6 +134,7 @@ class BridgeWorker:
         detail: str = "",
     ) -> None:
         elapsed_ms = int((time.monotonic() - start_ts) * 1000)
+        detail = sanitize_error_detail(detail)
         if task.is_chime_in:
             cmd_label = "主动插话"
         elif task.command == "poke":
@@ -139,7 +159,8 @@ class BridgeWorker:
             detail=detail,
         )
         self._logs.append(entry)
-        logger.info(
+        logger.log(
+            logging.ERROR if stage == "worker" else logging.INFO,
             "req=%s account=%s chat=%s cmd=%s mode=%s stage=%s status=%s elapsed_ms=%d detail=%s",
             task.request_id,
             task.account_id,
@@ -168,6 +189,11 @@ class BridgeWorker:
             except asyncio.CancelledError:
                 pass
             self._runner_task = None
+        notices = tuple(self._busy_notices.values())
+        for notice in notices:
+            notice.cancel()
+        if notices:
+            await asyncio.gather(*notices, return_exceptions=True)
 
     async def on_session_change(self, old_state: SessionState, new_state: SessionState) -> None:
         """Drop pending tasks from previous connections or accounts when switching/disconnecting."""
@@ -212,8 +238,8 @@ class BridgeWorker:
         is_vip = task.sender_id in self._config.effective_group_vip_qq()
         queue_cap = self._config.max_pending_queue + (2 if is_vip else 0)
 
-        # Capacity: 1 running + max_pending_queue waiting (VIP gets 2 reserved slots).
-        if self._in_flight is not None and len(self._queue) >= queue_cap:
+        # Reserve one queue slot for the next running task when the worker is idle.
+        if len(self._queue) >= queue_cap + (self._in_flight is None):
             self._record_log(
                 task,
                 mode=mode,
@@ -223,12 +249,28 @@ class BridgeWorker:
                 detail=f"pending={len(self._queue)}/{queue_cap}",
             )
             if _mode_sends_text(mode):
-                asyncio.create_task(self._send_busy_text_notice(task, now))
+                self._schedule_busy_text_notice(task, now)
             return False
 
         self._queue.append(task)
         self._queue_event.set()
         return True
+
+    def _schedule_busy_text_notice(self, task: CommandTask, now: float) -> None:
+        if self._stop_event.is_set() or len(self._busy_notices) >= MAX_BUSY_NOTICES:
+            return
+        cutoff = now - BUSY_NOTICE_COOLDOWN_SEC
+        while self._busy_notice_last_sent:
+            last_sent = next(iter(self._busy_notice_last_sent.values()))
+            if last_sent > cutoff:
+                break
+            self._busy_notice_last_sent.popitem(last=False)
+        key = (task.account_id, task.chat_key)
+        if key in self._busy_notices or key in self._busy_notice_last_sent:
+            return
+        notice = asyncio.create_task(self._send_busy_text_notice(task, now))
+        self._busy_notices[key] = notice
+        notice.add_done_callback(lambda _: self._busy_notices.pop(key, None))
 
     async def _send_busy_text_notice(self, task: CommandTask, start_ts: float) -> None:
         async with self._delivery_lock:
@@ -243,6 +285,7 @@ class BridgeWorker:
             if not _mode_sends_text(self._settings.get_mode(task.account_id)):
                 return
             try:
+                self._busy_notice_last_sent[(task.account_id, task.chat_key)] = time.monotonic()
                 await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
             except Exception as exc:
                 self._record_log(
@@ -268,7 +311,6 @@ class BridgeWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception("Unexpected error processing task %s", task.request_id)
                 self._record_log(
                     task,
                     mode=self._settings.get_mode(task.account_id),
@@ -358,6 +400,7 @@ class BridgeWorker:
             return
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.
+        memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
         send_text = _mode_sends_text(mode)
         send_voice, voice_reason = self._should_attach_voice(mode, task)
         # Keep the legacy bindings live across awaited provider calls.
@@ -458,7 +501,11 @@ class BridgeWorker:
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
         if delivered_any and reply.memory_user_text:
             self._memory.append_turn(
-                task.account_id, task.chat_key, reply.memory_user_text, reply.text
+                task.account_id,
+                task.chat_key,
+                reply.memory_user_text,
+                reply.text,
+                expected_generation=memory_generation,
             )
 
     async def _synthesize_and_deliver_voice(
@@ -508,17 +555,19 @@ class BridgeWorker:
         )
 
     def _notify_sent_receipt(
-        self, receipt: dict[str, object] | None, text: str = ""
+        self, task: CommandTask, receipt: dict[str, object] | None, text: str = ""
     ) -> None:
         if not self._on_bot_message_sent or not isinstance(receipt, dict):
             return
         data = receipt.get("data")
         if isinstance(data, dict) and data.get("message_id") is not None:
-            mid = str(data["message_id"])
-            try:
-                self._on_bot_message_sent(mid, text)
-            except TypeError:
-                self._on_bot_message_sent(mid)
+            self._on_bot_message_sent(
+                str(data["message_id"]),
+                text,
+                account_id=task.account_id,
+                chat_type=task.chat_type,
+                target_id=task.target_id,
+            )
 
     async def _deliver_text(
         self,
@@ -563,7 +612,7 @@ class BridgeWorker:
                     receipt = await self._transport.send_text(
                         task.chat_type, task.target_id, text
                     )
-                self._notify_sent_receipt(receipt, text)
+                self._notify_sent_receipt(task, receipt, text)
             except OneBotUncertainSendError as exc:
                 self._record_log(
                     task,
@@ -649,7 +698,7 @@ class BridgeWorker:
                 receipt = await self._transport.send_image(  # type: ignore[attr-defined]
                     task.chat_type, task.target_id, image_path, as_sticker=True
                 )
-                self._notify_sent_receipt(receipt)
+                self._notify_sent_receipt(task, receipt)
             except (OneBotSendError, OneBotUncertainSendError) as exc:
                 self._record_log(
                     task,
@@ -702,7 +751,7 @@ class BridgeWorker:
                     receipt = await self._transport.send_voice(
                         task.chat_type, task.target_id, wav_path
                     )
-                    self._notify_sent_receipt(receipt)
+                    self._notify_sent_receipt(task, receipt)
                 except OneBotUncertainSendError as exc:
                     should_cleanup = False
                     self._record_log(
@@ -711,7 +760,7 @@ class BridgeWorker:
                         stage="send_voice",
                         status="send_uncertain",
                         start_ts=start_ts,
-                        detail=f"{exc}; kept_file={wav_path}",
+                        detail=f"kept_file={wav_path}; {exc}",
                     )
                     return False
                 except OneBotSendError as exc:

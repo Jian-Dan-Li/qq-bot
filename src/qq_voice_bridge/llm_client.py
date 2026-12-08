@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import re
-from typing import Protocol, Sequence
+import socket
+from typing import Collection, Protocol, Sequence
+from urllib.parse import urljoin, urlsplit
 
+import aiohttp
 import httpx
+from yarl import URL
 
 from .config import BridgeConfig, DEFAULT_PERSONA
 from .models import BilingualReply, ChatMessage, ImageAttachment
@@ -15,9 +21,41 @@ from .tts_client import EMOTION_LABELS_ZH, normalize_voice_emotion
 
 logger = logging.getLogger(__name__)
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]"
+)
+_AUTH_VALUE_RE = re.compile(
+    r"""(?ix)
+    (\b(?:[\w-]{0,64}(?:authorization|api[-_]?key|token|password|secret)|key)["']?\s*[:=]\s*)
+    (\[redacted\]|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|(?:(?:bearer|basic)\s+)?[^\s,;&}\]"']+)
+    """
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"\b(bearer|basic)\s+(?:\[redacted\]|[^\s,;&}\]\"']+)", re.IGNORECASE
+)
+
+
+def sanitize_error_detail(detail: str, *, secrets: Sequence[str] = ()) -> str:
+    """Return a single printable, redacted error summary of at most 200 characters."""
+    text = _ANSI_ESCAPE_RE.sub("", detail)
+    text = "".join(
+        " " if char.isspace() else char for char in text if char.isprintable() or char.isspace()
+    )
+    text = _AUTH_VALUE_RE.sub(r"\1[redacted]", text)
+    text = _AUTH_SCHEME_RE.sub(r"\1 [redacted]", text)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    text = " ".join(text.split())
+    return text if len(text) <= 200 else text[:199] + "…"
+
 
 class LLMError(RuntimeError):
     """Raised when cloud LLM text generation fails."""
+
+    def __init__(self, message: str, *, secrets: Sequence[str] = ()) -> None:
+        super().__init__(sanitize_error_detail(message, secrets=secrets))
 
 
 class LLMRetryableError(LLMError):
@@ -26,6 +64,24 @@ class LLMRetryableError(LLMError):
 
 class LLMRateLimitError(LLMRetryableError):
     """Raised when the cloud LLM provider responds with HTTP 429."""
+
+
+def _check_http_response(
+    response: httpx.Response,
+    provider: str,
+    *,
+    secrets: Sequence[str],
+    retry_server_errors: bool = False,
+) -> None:
+    status = response.status_code
+    if status < 400:
+        return
+    error_type: type[LLMError] = LLMError
+    if status == 429:
+        error_type = LLMRateLimitError
+    elif status >= 500 and retry_server_errors:
+        error_type = LLMRetryableError
+    raise error_type(f"{provider} HTTP {status}: {response.text}", secrets=secrets)
 
 
 class LLMProviderProtocol(Protocol):
@@ -191,6 +247,139 @@ _EXT_TO_MIME: dict[str, str] = {
     ".gif": "image/gif",
     ".webp": "image/webp",
 }
+_IMAGE_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_MAX_IMAGE_REDIRECTS = 3
+
+
+class _VisionImageError(Exception):
+    pass
+
+
+def _require_public_image_ip(address: str) -> None:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        "%" in address
+        or not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+    ):
+        raise _VisionImageError("non-public image address")
+
+
+class _PinnedImageResolver(aiohttp.abc.AbstractResolver):
+    """Give the connector only the numeric addresses vetted for this URL."""
+
+    def __init__(self, hostname: str, port: int, addresses: list[tuple[int, str]]) -> None:
+        self._hostname = hostname
+        self._port = port
+        self._addresses = addresses
+
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_INET
+    ) -> list[aiohttp.abc.ResolveResult]:
+        if host != self._hostname or port != self._port:
+            raise OSError("unexpected image connection destination")
+        return [
+            {
+                "hostname": host,
+                "host": address,
+                "port": port,
+                "family": address_family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+            for address_family, address in self._addresses
+        ]
+
+    async def close(self) -> None:
+        pass
+
+
+async def _validate_image_target(
+    raw_url: str, allowed_hosts: Collection[str] | None
+) -> tuple[URL, _PinnedImageResolver]:
+    url = URL(raw_url)
+    hostname = url.raw_host
+    port = url.port
+    if (
+        url.scheme not in {"http", "https"}
+        or not hostname
+        or "@" in urlsplit(raw_url).netloc
+        or url.raw_user is not None
+        or url.raw_password is not None
+        or not port
+    ):
+        raise _VisionImageError("invalid image URL")
+    if allowed_hosts is not None and hostname.rstrip(".").lower() not in allowed_hosts:
+        raise _VisionImageError("image hostname is outside the allowlist")
+    # aiohttp bypasses its resolver for IP literals.
+    if aiohttp.helpers.is_ip_address(hostname):
+        _require_public_image_ip(hostname)
+        return url, _PinnedImageResolver(hostname, port, [])
+
+    records = await asyncio.get_running_loop().getaddrinfo(
+        hostname, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+    )
+    addresses: list[tuple[int, str]] = []
+    for family, _, _, _, sockaddr in records:
+        address = sockaddr[0]
+        _require_public_image_ip(address)
+        addresses.append((family, address))
+    if not addresses:
+        raise _VisionImageError("image hostname has no addresses")
+    return url, _PinnedImageResolver(hostname, port, addresses)
+
+
+async def _download_vision_image(
+    raw_url: str, *, max_bytes: int, allowed_hosts: Collection[str] | None
+) -> ImageAttachment:
+    redirects = 0
+    while True:
+        url, resolver = await _validate_image_target(raw_url, allowed_hosts)
+        connector = aiohttp.TCPConnector(resolver=resolver, use_dns_cache=False)
+        async with aiohttp.ClientSession(
+            connector=connector,
+            trust_env=False,
+            auto_decompress=False,
+            headers={"Accept-Encoding": "identity"},
+        ) as client:
+            async with client.get(url, allow_redirects=False) as resp:
+                if resp.status in _IMAGE_REDIRECT_STATUSES:
+                    location = resp.headers.get("Location")
+                    if redirects >= _MAX_IMAGE_REDIRECTS or not location:
+                        raise _VisionImageError("image redirect limit reached or Location missing")
+                    destination = urlsplit(location)
+                    if "@" in destination.netloc or (destination.scheme and not destination.netloc):
+                        raise _VisionImageError("invalid image redirect URL")
+                    raw_url = urljoin(str(url), location)
+                    redirects += 1
+                    continue
+                if not 200 <= resp.status < 300:
+                    raise _VisionImageError(f"image response HTTP {resp.status}")
+                media_type = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if not media_type.startswith("image/"):
+                    raise _VisionImageError("response Content-Type is not an image")
+                length = resp.headers.get("Content-Length")
+                if length and length.isdecimal() and int(length) > max_bytes:
+                    raise _VisionImageError("image exceeds byte limit")
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise _VisionImageError("image exceeds byte limit")
+                    buf.extend(chunk)
+                mime = _EXT_TO_MIME.get(detect_image_extension(bytes(buf)) or "")
+                if not mime:
+                    raise _VisionImageError("unsupported image header")
+                return ImageAttachment(
+                    mime_type=mime, data_b64=base64.b64encode(buf).decode("ascii")
+                )
 
 
 async def download_images_for_vision(
@@ -199,62 +388,33 @@ async def download_images_for_vision(
     max_images: int = 2,
     max_bytes: int = 3 * 1024 * 1024,
     timeout_sec: float = 10.0,
-    http_client: httpx.AsyncClient | None = None,
+    allowed_hosts: Collection[str] | None = None,
 ) -> list[ImageAttachment]:
-    """Download up to max_images QQ image URLs safely with strict byte & magic-byte limits."""
+    """Download images from validated public addresses, optionally restricted to exact hostnames."""
     results: list[ImageAttachment] = []
     if not urls or max_images <= 0:
         return results
 
-    own_client = http_client is None
-    client = http_client or httpx.AsyncClient(
-        timeout=timeout_sec, follow_redirects=True, trust_env=False
+    hosts = (
+        {host.strip().rstrip(".").lower().encode("idna").decode("ascii") for host in allowed_hosts}
+        if allowed_hosts is not None else None
     )
-    try:
-        for url in urls:
-            if len(results) >= max_images:
-                break
-            clean_url = str(url or "").strip()
-            if not clean_url.startswith(("http://", "https://")):
-                continue
-            try:
-                async with client.stream("GET", clean_url) as resp:
-                    if resp.status_code >= 400:
-                        logger.warning("Vision image HTTP %d for %s", resp.status_code, clean_url[:80])
-                        continue
-                    cl = resp.headers.get("content-length")
-                    if cl and cl.isdigit() and int(cl) > max_bytes:
-                        logger.info("Vision image skipped (content-length %s > %d)", cl, max_bytes)
-                        continue
-                    buf = bytearray()
-                    too_big = False
-                    async for chunk in resp.aiter_bytes(65536):
-                        buf.extend(chunk)
-                        if len(buf) > max_bytes:
-                            too_big = True
-                            break
-                    if too_big or not buf:
-                        logger.info("Vision image skipped (size exceeded %d or empty)", max_bytes)
-                        continue
-                    raw = bytes(buf)
-            except httpx.HTTPError as exc:
-                logger.warning("Vision image download failed: %s", exc)
-                continue
-
-            ext = detect_image_extension(raw)
-            mime = _EXT_TO_MIME.get(ext or "")
-            if not mime:
-                logger.info("Vision image skipped (unsupported image header)")
-                continue
-            results.append(
-                ImageAttachment(
-                    mime_type=mime,
-                    data_b64=base64.b64encode(raw).decode("ascii"),
+    for url in urls:
+        if len(results) >= max_images:
+            break
+        try:
+            async with asyncio.timeout(timeout_sec):
+                attachment = await _download_vision_image(
+                    str(url or "").strip(), max_bytes=max_bytes, allowed_hosts=hosts
                 )
-            )
-    finally:
-        if own_client:
-            await client.aclose()
+        except _VisionImageError as exc:
+            logger.warning("Vision image skipped: %s", exc)
+        except ValueError:
+            logger.warning("Vision image skipped: invalid URL or IP address")
+        except (aiohttp.ClientError, OSError):
+            logger.warning("Vision image download failed")
+        else:
+            results.append(attachment)
     return results
 
 
@@ -531,14 +691,14 @@ class CloudLLMClient:
                 json=payload,
             )
         except httpx.HTTPError as exc:
-            raise LLMRetryableError(f"Gemini request failed: {exc}") from exc
+            raise LLMRetryableError(f"Gemini request failed: {type(exc).__name__}") from None
 
-        if resp.status_code == 429:
-            raise LLMRateLimitError(f"Gemini HTTP 429: {resp.text[:300]}")
-        if resp.status_code >= 500:
-            raise LLMRetryableError(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
-        if resp.status_code >= 400:
-            raise LLMError(f"Gemini HTTP {resp.status_code}: {resp.text[:300]}")
+        _check_http_response(
+            resp,
+            "Gemini",
+            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
+            retry_server_errors=True,
+        )
 
         data = resp.json()
         candidates = data.get("candidates") or []
@@ -587,12 +747,13 @@ class CloudLLMClient:
                 json=payload,
             )
         except httpx.HTTPError as exc:
-            raise LLMError(f"OpenAI request failed: {exc}") from exc
+            raise LLMError(f"OpenAI request failed: {type(exc).__name__}") from None
 
-        if resp.status_code == 429:
-            raise LLMRateLimitError(f"OpenAI HTTP 429: {resp.text[:300]}")
-        if resp.status_code >= 400:
-            raise LLMError(f"OpenAI HTTP {resp.status_code}: {resp.text[:300]}")
+        _check_http_response(
+            resp,
+            "OpenAI",
+            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
+        )
 
         data = resp.json()
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
@@ -646,12 +807,13 @@ class CloudLLMClient:
                 json=payload,
             )
         except httpx.HTTPError as exc:
-            raise LLMError(f"DeepSeek request failed: {exc}") from exc
+            raise LLMError(f"DeepSeek request failed: {type(exc).__name__}") from None
 
-        if resp.status_code == 429:
-            raise LLMRateLimitError(f"DeepSeek HTTP 429: {resp.text[:300]}")
-        if resp.status_code >= 400:
-            raise LLMError(f"DeepSeek HTTP {resp.status_code}: {resp.text[:300]}")
+        _check_http_response(
+            resp,
+            "DeepSeek",
+            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
+        )
 
         data = resp.json()
         choices = data.get("choices") or []

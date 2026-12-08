@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import uuid
 from collections import deque
@@ -130,15 +131,20 @@ def _is_summary_noise(text: str) -> bool:
     return False
 
 
+def _is_valid_summary_epoch(ts: Any) -> bool:
+    # Check the range before math.isfinite, which converts integers to floats.
+    return (
+        isinstance(ts, (int, float))
+        and not isinstance(ts, bool)
+        and 0 <= ts < 253_402_214_400  # Start of 9999-12-31 UTC, with room for local offsets.
+        and math.isfinite(ts)
+    )
+
+
 def _extract_event_epoch(event: dict[str, Any], fallback_epoch: float) -> float:
     raw = event.get("time")
-    if raw is not None:
-        try:
-            val = float(raw)
-            if val > 1_000_000_000:
-                return val
-        except (TypeError, ValueError):
-            pass
+    if _is_valid_summary_epoch(raw) and raw > 1_000_000_000:
+        return float(raw)
     return fallback_epoch
 
 
@@ -520,9 +526,10 @@ async def _collect_group_summary_lines(
 ) -> list[str]:
     now_epoch = handler._wall_clock()
     cutoff = (now_epoch - window_sec) if window_sec is not None else 0.0
-    local_entries = list(handler._group_summary_log.get(group_id, ()))
-    if exclude_msg_id:
-        local_entries = [e for e in local_entries if e[1] != exclude_msg_id]
+    local_entries = [
+        entry for entry in handler._group_summary_log.get(group_id, ())
+        if _is_valid_summary_epoch(entry[0]) and (not exclude_msg_id or entry[1] != exclude_msg_id)
+    ]
 
     need_backfill = len(local_entries) < count
     if window_sec is not None and local_entries and local_entries[0][0] <= cutoff:
@@ -554,6 +561,8 @@ async def _collect_group_summary_lines(
             if not txt or _is_summary_noise(txt):
                 continue
             ts = _extract_event_epoch(item, now_epoch)
+            if not _is_valid_summary_epoch(ts):
+                continue
             spk = _sanitize_summary_speaker(item, sid)
             short_txt = txt[:160]
             fb_key = (int(ts), spk, short_txt)
@@ -572,7 +581,10 @@ async def _collect_group_summary_lines(
 
     lines: list[str] = []
     for ts, _, spk, txt in merged:
-        hhmm = datetime.fromtimestamp(ts).strftime("%H:%M")
+        try:
+            hhmm = datetime.fromtimestamp(ts).strftime("%H:%M")
+        except (OverflowError, OSError, ValueError):
+            continue
         lines.append(f"[{hhmm} {spk}]: {txt}")
     return lines
 

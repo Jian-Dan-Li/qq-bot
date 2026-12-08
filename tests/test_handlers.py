@@ -375,7 +375,9 @@ async def test_group_smart_at_crowd_quote_reply_and_vip_pool() -> None:
     assert handler.should_at_in_group("88888", "30003", queued[0].enqueued_monotonic) is True
 
     # 3. VIP (from GROUP_VIP_QQ) quotes bot's previous message without @ -> accepted immediately despite 25s other CD!
-    handler.record_bot_message_id("bot-msg-77")
+    handler.record_bot_message_id(
+        "bot-msg-77", account_id="10001", chat_type="group", target_id="88888"
+    )
     now[0] += 1.0
     assert await handler.handle_event(
         {
@@ -499,11 +501,15 @@ async def test_quote_reply_uses_get_msg_across_restarts_and_includes_quoted_text
         fetched_ids.append(mid)
         if mid == "old-bot-msg-1":
             return {
+                "message_type": "group",
+                "group_id": 88888,
                 "user_id": 10001,
                 "message": [{"type": "text", "data": {"text": "星光小猫偷鱼吃怎么样"}}],
             }
         if mid == "old-peer-msg-2":
             return {
+                "message_type": "group",
+                "group_id": 88888,
                 "user_id": 40004,
                 "sender": {"user_id": 40004, "card": "不应该泄露的昵称"},
                 "message": [{"type": "text", "data": {"text": "今晚去吃烤鱼吧"}}],

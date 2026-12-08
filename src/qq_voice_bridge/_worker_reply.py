@@ -121,6 +121,7 @@ async def prepare_reply(
                     task.image_urls,
                     max_images=worker._config.vision_max_images,
                     max_bytes=worker._config.vision_max_bytes,
+                    allowed_hosts=worker._vision_allowed_hosts,
                 )
             if not vision_images:
                 llm_prompt = (
