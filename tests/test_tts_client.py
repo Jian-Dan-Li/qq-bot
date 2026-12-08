@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import httpx
 import pytest
 
+from qq_voice_bridge import tts_client
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.tts_client import (
     GPTSoVITSClient,
+    TTSError,
+    VoiceRefProfile,
     fix_invalid_japanese_small_kana,
     infer_voice_emotion,
+    is_valid_wav_bytes,
     parse_say_emotion_prefix,
 )
 
@@ -102,3 +107,245 @@ async def test_gpt_sovits_client_switches_emotion_ref_and_falls_back(tmp_path: P
     assert captured_payloads[0]["sample_steps"] == 8
     assert captured_payloads[1]["ref_audio_path"] == "D:/qq-voice/voices/ref_normal.wav"
     assert captured_payloads[1]["sample_steps"] == 4
+
+
+
+@pytest.fixture
+def tts_config(tmp_path: Path) -> BridgeConfig:
+    return BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        tts_url="https://tts.example.invalid/tts",
+        tts_emotion_refs_file=tmp_path / "refs.json",
+        tts_ref_audio=str(tmp_path / "reference.wav"),
+        tts_ref_text="Fallback prompt",
+        tts_ref_lang="all_ja",
+        uncertain_file_retention_sec=60,
+    )
+
+
+def test_load_emotion_refs_normalizes_and_filters_profiles(tts_config: BridgeConfig) -> None:
+    tts_config.tts_emotion_refs_file.write_text(
+        json.dumps(
+            {
+                " ANGRY ": {
+                    "ref_audio": " intense.wav ",
+                    "ref_text": " Intense prompt ",
+                    "ref_lang": " all_ja ",
+                    "sample_steps": 8,
+                    "speed_factor": 1.25,
+                    "temperature": 0.8,
+                },
+                "温柔": {
+                    "ref_audio": "soft.wav",
+                    "ref_text": "Soft prompt",
+                    "sample_steps": 0,
+                    "speed_factor": 2.1,
+                    "temperature": 0.09,
+                },
+                "happy": {"ref_audio": "happy.wav", "ref_text": " "},
+                "stern": {"ref_text": "Missing audio"},
+                "normal": "not a profile",
+                " ": {"ref_audio": "blank.wav", "ref_text": "Blank key"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    client = GPTSoVITSClient(tts_config)
+
+    assert client._load_emotion_refs() == {
+        "intense": VoiceRefProfile("intense.wav", "Intense prompt", "all_ja", 8, 1.25, 0.8),
+        "soft": VoiceRefProfile("soft.wav", "Soft prompt"),
+    }
+    assert client.available_emotions() == ["normal", "intense", "soft"]
+
+
+def test_load_emotion_refs_reloads_and_preserves_cache_on_bad_json(
+    tts_config: BridgeConfig,
+) -> None:
+    path = tts_config.tts_emotion_refs_file
+    client = GPTSoVITSClient(tts_config)
+    assert client.available_emotions() == []
+
+    def write_refs(contents: str, mtime: int) -> None:
+        path.write_text(contents, encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+
+    write_refs('{"calm": {"ref_audio": "normal.wav", "ref_text": "Normal"}}', 1_700_000_000)
+    assert client.available_emotions() == ["normal"]
+    write_refs('{"happy": {"ref_audio": "happy.wav", "ref_text": "Happy"}}', 1_700_000_010)
+    assert client.available_emotions() == ["normal", "happy"]
+    write_refs("{broken", 1_700_000_020)
+    assert client.available_emotions() == ["normal", "happy"]
+    write_refs("[]", 1_700_000_030)
+    assert client.available_emotions() == []
+    path.unlink()
+    assert client._load_emotion_refs() == {}
+
+
+def test_resolve_ref_profile_uses_alias_then_file_default(tts_config: BridgeConfig) -> None:
+    tts_config.tts_emotion_refs_file.write_text(
+        json.dumps(
+            {
+                "normal": {"ref_audio": "normal.wav", "ref_text": "Normal"},
+                "intense": {"ref_audio": "intense.wav", "ref_text": "Intense"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = GPTSoVITSClient(tts_config)
+
+    assert client._resolve_ref_profile("  BATTLE  ") == (
+        "intense",
+        VoiceRefProfile("intense.wav", "Intense"),
+    )
+    assert client._resolve_ref_profile("unknown") == (
+        "normal",
+        VoiceRefProfile("normal.wav", "Normal"),
+    )
+
+
+def test_resolve_ref_profile_uses_config_default_when_file_has_no_normal(
+    tts_config: BridgeConfig,
+) -> None:
+    tts_config.tts_emotion_refs_file.write_text(
+        '{"soft": {"ref_audio": "soft.wav", "ref_text": "Soft"}}', encoding="utf-8"
+    )
+    client = GPTSoVITSClient(tts_config)
+
+    assert client._resolve_ref_profile(None) == (
+        "normal",
+        VoiceRefProfile(tts_config.tts_ref_audio, tts_config.tts_ref_text, "all_ja"),
+    )
+
+
+def test_resolve_ref_profile_requires_a_complete_fallback(tmp_path: Path) -> None:
+    refs_file = tmp_path / "refs.json"
+    refs_file.write_text(
+        '{"soft": {"ref_audio": "soft.wav", "ref_text": "Soft"}}', encoding="utf-8"
+    )
+    client = GPTSoVITSClient(
+        BridgeConfig(
+            tts_emotion_refs_file=refs_file,
+            tts_ref_audio=str(tmp_path / "reference.wav"),
+            tts_ref_text="",
+        )
+    )
+
+    assert client.available_emotions() == ["soft"]
+    with pytest.raises(TTSError, match="TTS_REF_AUDIO and TTS_REF_TEXT"):
+        client._resolve_ref_profile("unknown")
+
+
+# A mono, 8-bit PCM WAV containing two samples.
+WAV_BYTES = bytes.fromhex(
+    "52494646 26000000 57415645 666d7420 10000000 0100 0100"
+    " 401f0000 401f0000 0100 0800 64617461 02000000 807f"
+)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b"\xff" * 44, id="invalid-bytes"),
+        pytest.param(WAV_BYTES[:43], id="short"),
+        pytest.param(b"RIFX" + WAV_BYTES[4:], id="wrong-riff"),
+        pytest.param(WAV_BYTES[:8] + b"AVI " + WAV_BYTES[12:], id="wrong-wave"),
+    ],
+)
+def test_is_valid_wav_bytes_rejects_invalid_payloads(payload: bytes) -> None:
+    assert not is_valid_wav_bytes(payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("http", "GPT-SoVITS HTTP 503: service unavailable"),
+        ("timeout", "GPT-SoVITS request failed: read timed out"),
+        ("invalid-audio", "GPT-SoVITS returned invalid WAV payload"),
+    ],
+)
+async def test_synthesize_failure_leaves_no_output(
+    tts_config: BridgeConfig, failure: str, message: str
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "timeout":
+            raise httpx.ReadTimeout("read timed out", request=request)
+        if failure == "http":
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, json={"error": "no audio"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(TTSError, match=message) as exc_info:
+            await GPTSoVITSClient(tts_config, http_client=http).synthesize("Hello")
+
+    if failure == "timeout":
+        assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+    assert list(tts_config.outbox_dir.glob("*")) == []
+
+
+@pytest.mark.asyncio
+async def test_synthesize_persists_wav_bytes(tts_config: BridgeConfig) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert str(request.url) == tts_config.tts_url
+        assert request.headers["Content-Type"] == "application/json; charset=utf-8"
+        payload = json.loads(request.content)
+        assert payload["text"] == "Hello"
+        assert payload["ref_audio_path"] == tts_config.tts_ref_audio
+        assert payload["media_type"] == "wav"
+        return httpx.Response(200, content=WAV_BYTES)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        result = await GPTSoVITSClient(tts_config, http_client=http).synthesize("  Hello  ")
+
+    assert result.parent == tts_config.outbox_dir.resolve()
+    assert result.match("tts-*.wav")
+    assert result.read_bytes() == WAV_BYTES
+    assert is_valid_wav_bytes(result.read_bytes())
+    assert list(result.parent.iterdir()) == [result]
+
+
+def test_cleanup_file_removes_file_and_tolerates_missing_path(
+    tts_config: BridgeConfig, tmp_path: Path
+) -> None:
+    audio = tmp_path / "tts-message.wav"
+    audio.write_bytes(WAV_BYTES)
+    client = GPTSoVITSClient(tts_config)
+
+    client.cleanup_file(audio)
+    assert not audio.exists()
+    client.cleanup_file(audio)
+
+
+def test_cleanup_expired_files_only_removes_matching_wavs_at_or_past_ttl(
+    tts_config: BridgeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_700_000_000
+    monkeypatch.setattr(tts_client.time, "time", lambda: now)
+    client = GPTSoVITSClient(tts_config)
+    assert client.cleanup_expired_files() == 0
+    outbox = tts_config.outbox_dir
+    outbox.mkdir()
+    for name, age in {
+        "tts-expired.wav": 61,
+        "tts-at-boundary.wav": 60,
+        "tts-fresh.wav": 59,
+        "manual.wav": 90,
+        ".tts-expired.wav.tmp": 90,
+    }.items():
+        audio = outbox / name
+        audio.write_bytes(WAV_BYTES)
+        os.utime(audio, (now - age, now - age))
+
+    assert client.cleanup_expired_files() == 2
+    assert {item.name for item in outbox.iterdir()} == {
+        "tts-fresh.wav",
+        "manual.wav",
+        ".tts-expired.wav.tmp",
+    }
+    assert client.cleanup_expired_files() == 0
+    assert client.cleanup_expired_files(retention_sec=30) == 1
+    assert {item.name for item in outbox.iterdir()} == {"manual.wav", ".tts-expired.wav.tmp"}

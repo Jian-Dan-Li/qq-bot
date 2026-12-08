@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
 import pytest
 
+from qq_voice_bridge import settings
 from qq_voice_bridge.settings import AccountMismatchError, AccountSettingsStore
 
 
@@ -50,3 +53,221 @@ def test_atomic_write_failure_preserves_memory_state(
 
     assert store.get_mode("123456789") == "text"
     assert store.get_version("123456789") == 1
+
+
+
+def test_settings_persist_together_and_reload(tmp_path: Path) -> None:
+    path = tmp_path / "nested" / "account_modes.json"
+    store = AccountSettingsStore(path)
+    store.set_mode(" 123 ", "both", occasional_voice_prob=0.375, voice_language=" JA ")
+    store.set_persona("  用简短的中文回答。  ")
+    store.set_sticker_settings(enabled=False, prob=0.625)
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "account_modes": {"123": "both"},
+        "occasional_voice_prob": 0.375,
+        "voice_language": "ja",
+        "sticker_enabled": False,
+        "sticker_prob": 0.625,
+        "persona": "用简短的中文回答。",
+    }
+    reloaded = AccountSettingsStore(path)
+    assert reloaded.snapshot() == {"123": "both"}
+    assert reloaded.get_occasional_voice_prob() == 0.375
+    assert reloaded.get_voice_language() == "ja"
+    assert reloaded.get_sticker_enabled() is False
+    assert reloaded.get_sticker_prob() == 0.625
+    assert reloaded.get_persona() == "用简短的中文回答。"
+
+
+def test_load_keeps_defaults_for_invalid_optional_fields(tmp_path: Path) -> None:
+    path = tmp_path / "account_modes.json"
+    path.write_text(
+        json.dumps(
+            {
+                "account_modes": {"123": "voice"},
+                "persona": "  ",
+                "occasional_voice_prob": 1.1,
+                "voice_language": "invalid",
+                "sticker_enabled": "false",
+                "sticker_prob": -0.1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = AccountSettingsStore(
+        path,
+        default_persona="Fallback persona",
+        default_voice_prob=0.4,
+        default_voice_language="ja",
+        default_sticker_enabled=True,
+        default_sticker_prob=0.6,
+    )
+
+    assert store.snapshot() == {"123": "voice"}
+    assert store.get_persona() == "Fallback persona"
+    assert store.get_occasional_voice_prob() == 0.4
+    assert store.get_voice_language() == "ja"
+    assert store.get_sticker_enabled() is True
+    assert store.get_sticker_prob() == 0.6
+
+
+def test_malformed_settings_json_currently_raises_on_load(tmp_path: Path) -> None:
+    path = tmp_path / "account_modes.json"
+    malformed = b'{"account_modes": '
+    path.write_bytes(malformed)
+
+    with pytest.raises(json.JSONDecodeError):
+        AccountSettingsStore(path)
+
+    assert path.read_bytes() == malformed
+
+
+def test_set_mode_increments_per_account_and_rejects_stale_account(tmp_path: Path) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+
+    assert store.get_mode_and_version(" 123 ") == ("text", 0)
+    assert store.set_mode(" 123 ", "voice", active_account_id="123") == ("voice", 1)
+    assert store.set_mode("456", "both") == ("both", 1)
+    assert store.set_mode("123", "text_mostly", active_account_id=" 123 ") == ("text_mostly", 2)
+    saved = path.read_bytes()
+
+    with pytest.raises(AccountMismatchError, match="Active account changed"):
+        store.set_mode("123", "text", active_account_id="456", occasional_voice_prob=0.9)
+
+    assert store.get_mode_and_version("123") == ("text_mostly", 2)
+    assert store.get_mode_and_version("456") == ("both", 1)
+    assert store.get_occasional_voice_prob() == 0.25
+    assert path.read_bytes() == saved
+
+
+def test_set_persona_trims_and_accepts_max_length(tmp_path: Path) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+    persona = "猫" * 2000
+
+    assert store.set_persona(f"  {persona}\n") == persona
+    assert store.get_persona() == persona
+    assert AccountSettingsStore(path).get_persona() == persona
+
+
+@pytest.mark.parametrize("invalid", [" \n ", "猫" * 2001], ids=["blank", "too-long"])
+def test_set_persona_rejects_invalid_values(tmp_path: Path, invalid: str) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+    store.set_persona("Existing persona")
+    saved = path.read_bytes()
+
+    with pytest.raises(ValueError):
+        store.set_persona(invalid)
+
+    assert store.get_persona() == "Existing persona"
+    assert path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("prob", [0, 1])
+def test_sticker_probability_accepts_endpoints(tmp_path: Path, prob: int) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path, default_sticker_enabled=False)
+
+    enabled, normalized = store.set_sticker_settings(prob=prob)
+
+    assert enabled is False
+    assert type(normalized) is float
+    assert normalized == prob
+    reloaded = AccountSettingsStore(path)
+    assert reloaded.get_sticker_enabled() is False
+    assert reloaded.get_sticker_prob() == prob
+
+
+@pytest.mark.parametrize("prob", [-0.001, 1.001, float("nan")], ids=["below", "above", "nan"])
+def test_sticker_probability_rejects_invalid_values(tmp_path: Path, prob: float) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+    store.set_sticker_settings(enabled=False, prob=0.5)
+    saved = path.read_bytes()
+
+    with pytest.raises(ValueError, match="sticker_prob"):
+        store.set_sticker_settings(enabled=True, prob=prob)
+
+    assert store.get_sticker_enabled() is False
+    assert store.get_sticker_prob() == 0.5
+    assert path.read_bytes() == saved
+
+
+def test_sticker_settings_round_persisted_probability_and_preserve_omitted_fields(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path, default_sticker_enabled=False)
+
+    assert store.set_sticker_settings(prob=0.1236)[0] is False
+    assert store.set_sticker_settings(enabled=True)[0] is True
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["sticker_enabled"] is True
+    assert payload["sticker_prob"] == 0.124
+    assert AccountSettingsStore(path).get_sticker_prob() == 0.124
+
+
+def test_snapshot_is_a_detached_copy(tmp_path: Path) -> None:
+    store = AccountSettingsStore(tmp_path / "account_modes.json")
+    store.set_mode("123", "voice")
+    snapshot = store.snapshot()
+    store.set_mode("456", "both")
+
+    assert snapshot == {"123": "voice"}
+    snapshot.clear()
+    assert store.snapshot() == {"123": "voice", "456": "both"}
+
+
+def test_atomic_write_replaces_live_file_from_same_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+    store.set_mode("123", "text")
+    previous = path.read_bytes()
+    real_replace = settings.os.replace
+    replacements: list[Path] = []
+
+    def inspect_replace(source: Path, destination: Path) -> None:
+        assert destination == path
+        assert source != destination and source.parent == path.parent
+        assert path.read_bytes() == previous
+        assert json.loads(source.read_text(encoding="utf-8"))["account_modes"] == {"123": "voice"}
+        replacements.append(source)
+        real_replace(source, destination)
+
+    monkeypatch.setattr(settings.os, "replace", inspect_replace)
+    store.set_mode("123", "voice")
+
+    assert len(replacements) == 1
+    assert list(tmp_path.iterdir()) == [path]
+    assert AccountSettingsStore(path).get_mode("123") == "voice"
+
+
+def test_failed_atomic_replace_removes_temp_file_and_preserves_disk_and_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "account_modes.json"
+    store = AccountSettingsStore(path)
+    store.set_mode("123", "text")
+    previous = path.read_bytes()
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        assert source.is_file()
+        assert destination == path
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(settings.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        store.set_mode("123", "voice", occasional_voice_prob=0.9, voice_language="ja")
+
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == previous
+    assert store.get_mode_and_version("123") == ("text", 1)
+    assert store.get_occasional_voice_prob() == 0.25
+    assert store.get_voice_language() == "same"
