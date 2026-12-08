@@ -113,15 +113,64 @@ def test_load_keeps_defaults_for_invalid_optional_fields(tmp_path: Path) -> None
     assert store.get_sticker_prob() == 0.6
 
 
-def test_malformed_settings_json_currently_raises_on_load(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "raw_bytes",
+    [
+        b'{"account_modes": ',
+        b"\xff\xfe",
+        b"[]",
+    ],
+    ids=["truncated-json", "invalid-utf8", "non-object-root"],
+)
+def test_malformed_settings_json_falls_back_to_defaults(
+    tmp_path: Path, raw_bytes: bytes
+) -> None:
     path = tmp_path / "account_modes.json"
-    malformed = b'{"account_modes": '
-    path.write_bytes(malformed)
+    path.write_bytes(raw_bytes)
 
-    with pytest.raises(json.JSONDecodeError):
-        AccountSettingsStore(path)
+    store = AccountSettingsStore(
+        path,
+        default_persona="Fallback persona",
+        default_voice_prob=0.4,
+        default_voice_language="ja",
+        default_sticker_enabled=False,
+        default_sticker_prob=0.6,
+    )
 
-    assert path.read_bytes() == malformed
+    assert store.snapshot() == {}
+    assert store.get_mode("123") == "text"
+    assert store.get_persona() == "Fallback persona"
+    assert store.get_occasional_voice_prob() == 0.4
+    assert store.get_voice_language() == "ja"
+    assert store.get_sticker_enabled() is False
+    assert store.get_sticker_prob() == 0.6
+    # Corrupt file is preserved untouched on read until a valid write replaces it.
+    assert path.read_bytes() == raw_bytes
+
+
+def test_load_skips_invalid_account_modes_and_bool_probabilities(tmp_path: Path) -> None:
+    path = tmp_path / "account_modes.json"
+    path.write_text(
+        json.dumps(
+            {
+                "account_modes": {"123": "voice", "456": "invalid_mode", "": "both"},
+                "occasional_voice_prob": True,
+                "sticker_prob": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = AccountSettingsStore(
+        path,
+        default_voice_prob=0.3,
+        default_sticker_prob=0.5,
+    )
+
+    assert store.snapshot() == {"123": "voice"}
+    assert store.get_mode("456") == "text"
+    assert store.get_occasional_voice_prob() == 0.3
+    assert store.get_sticker_prob() == 0.5
 
 
 def test_set_mode_increments_per_account_and_rejects_stale_account(tmp_path: Path) -> None:
@@ -197,14 +246,15 @@ def test_sticker_probability_rejects_invalid_values(tmp_path: Path, prob: float)
     assert path.read_bytes() == saved
 
 
-def test_sticker_settings_round_persisted_probability_and_preserve_omitted_fields(
+def test_sticker_settings_round_probability_consistently_and_preserve_omitted_fields(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "account_modes.json"
     store = AccountSettingsStore(path, default_sticker_enabled=False)
 
-    assert store.set_sticker_settings(prob=0.1236)[0] is False
-    assert store.set_sticker_settings(enabled=True)[0] is True
+    assert store.set_sticker_settings(prob=0.1236) == (False, 0.124)
+    assert store.get_sticker_prob() == 0.124
+    assert store.set_sticker_settings(enabled=True) == (True, 0.124)
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["sticker_enabled"] is True

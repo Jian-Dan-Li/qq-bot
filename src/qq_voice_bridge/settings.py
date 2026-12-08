@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -9,6 +10,8 @@ from typing import Any, cast
 
 from .config import DEFAULT_PERSONA
 from .models import ReplyMode, VoiceLanguage
+
+logger = logging.getLogger(__name__)
 
 VALID_MODES: frozenset[str] = frozenset({"text", "voice", "both", "text_mostly"})
 VALID_VOICE_LANGUAGES: frozenset[str] = frozenset({"same", "ja"})
@@ -57,20 +60,44 @@ class AccountSettingsStore:
             if not self._path.exists():
                 self._account_modes = {}
                 return
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                logger.warning(
+                    "Failed to load settings file %s (%s); falling back to defaults.",
+                    self._path,
+                    exc,
+                )
+                self._account_modes = {}
+                return
             if not isinstance(raw, dict):
-                raise ValueError("Settings JSON root must be an object.")
+                logger.warning(
+                    "Settings JSON root in %s must be an object; falling back to defaults.",
+                    self._path,
+                )
+                self._account_modes = {}
+                return
             modes = raw.get("account_modes", {})
-            if not isinstance(modes, dict):
-                raise ValueError("Settings 'account_modes' must be an object.")
             parsed: dict[str, ReplyMode] = {}
-            for account_id, mode in modes.items():
-                key = str(account_id).strip()
-                if not key:
-                    continue
-                if mode not in VALID_MODES:
-                    raise ValueError(f"Invalid reply mode {mode!r} for account {key!r}")
-                parsed[key] = cast(ReplyMode, mode)
+            if isinstance(modes, dict):
+                for account_id, mode in modes.items():
+                    key = str(account_id).strip()
+                    if not key:
+                        continue
+                    if mode not in VALID_MODES:
+                        logger.warning(
+                            "Ignoring invalid reply mode %r for account %r in %s.",
+                            mode,
+                            key,
+                            self._path,
+                        )
+                        continue
+                    parsed[key] = cast(ReplyMode, mode)
+            else:
+                logger.warning(
+                    "Settings 'account_modes' in %s must be an object; ignoring.",
+                    self._path,
+                )
             self._account_modes = parsed
 
             saved_persona = raw.get("persona")
@@ -78,8 +105,12 @@ class AccountSettingsStore:
                 self._persona = saved_persona.strip()
 
             saved_prob = raw.get("occasional_voice_prob")
-            if isinstance(saved_prob, (int, float)) and 0.0 <= float(saved_prob) <= 1.0:
-                self._occasional_voice_prob = float(saved_prob)
+            if (
+                isinstance(saved_prob, (int, float))
+                and not isinstance(saved_prob, bool)
+                and 0.0 <= float(saved_prob) <= 1.0
+            ):
+                self._occasional_voice_prob = round(float(saved_prob), 3)
 
             saved_vlang = raw.get("voice_language")
             if isinstance(saved_vlang, str) and saved_vlang in VALID_VOICE_LANGUAGES:
@@ -90,8 +121,12 @@ class AccountSettingsStore:
                 self._sticker_enabled = saved_stk_enabled
 
             saved_stk_prob = raw.get("sticker_prob")
-            if isinstance(saved_stk_prob, (int, float)) and 0.0 <= float(saved_stk_prob) <= 1.0:
-                self._sticker_prob = float(saved_stk_prob)
+            if (
+                isinstance(saved_stk_prob, (int, float))
+                and not isinstance(saved_stk_prob, bool)
+                and 0.0 <= float(saved_stk_prob) <= 1.0
+            ):
+                self._sticker_prob = round(float(saved_stk_prob), 3)
 
     def get_mode(self, account_id: str) -> ReplyMode:
         key = str(account_id).strip()
@@ -172,7 +207,9 @@ class AccountSettingsStore:
 
             candidate_modes = dict(self._account_modes)
             candidate_modes[key] = cast(ReplyMode, mode)
-            candidate_prob = self._occasional_voice_prob if prob is None else prob
+            candidate_prob = (
+                self._occasional_voice_prob if prob is None else round(prob, 3)
+            )
             candidate_vlang = (
                 self._voice_language if vlang is None else cast(VoiceLanguage, vlang)
             )
@@ -228,7 +265,7 @@ class AccountSettingsStore:
 
         with self._lock:
             new_enabled = self._sticker_enabled if enabled is None else bool(enabled)
-            new_prob = self._sticker_prob if prob_val is None else prob_val
+            new_prob = self._sticker_prob if prob_val is None else round(prob_val, 3)
             self._write_atomic(
                 self._build_payload(
                     account_modes=self._account_modes,
