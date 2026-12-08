@@ -1,88 +1,103 @@
 # QQ Voice Bridge
 
-基于 **OneBot 11 (LLBot 9.x)** + **云端大模型（Gemini / DeepSeek / OpenAI）** + **GPT-SoVITS V5 Turbo** 的轻量 QQ 文字/语音 AI 搭子桥接程序，支持本机 Windows 运行及 Linux 服务器 24 小时托管（可选 SSH 反向隧道按需借用本机显卡合成语音）。
+QQ Voice Bridge 通过 OneBot 11 正向 WebSocket 接入 LLBot，调用 Gemini、OpenAI 或 DeepSeek 生成聊天回复，并可通过 GPT-SoVITS 合成 QQ 语音。支持 Windows 本机运行和 Linux 托管。
 
-## 核心特性
+## 功能
 
-- **OneBot 11 正向 WebSocket**：连接 LLBot（仅本地 loopback），自动 `get_login_info` 核对登录账号、按 `echo` 匹配回执、断线自动重连。
-- **4 种按账号独立持久化的回复模式**（仅监听本机 `http://127.0.0.1:8787` 管理台实时切换）：
-  - `text`（仅文字）：跳过 TTS，零显存占用。
-  - `text_mostly`（文字为主·偶尔语音）：每次必发文字，按可调概率或在对方自然要求「发语音/念给我听」时额外附带语音条。
-  - `both`（文字 + 语音）：每次同时发送文字和语音。
-  - `voice`（仅语音）：仅发语音条。
-- **中文字幕 + 日语口语双语语音 & 多情绪参考音动态切换**：
-  - 设置 `VOICE_LANGUAGE=ja` 后，单次 LLM JSON 请求同时生成 QQ 中文回复、地道日语语音台词与语气标签（`normal` / `intense` / `stern` / `surprised` 等）。
-  - 支持热加载多情绪参考音配置（参考 `voice_refs.example.json` 复制到 `data/voice_refs.json`），要求每条参考音频在 3～10 秒内。
-    `ref_audio` 和 `TTS_REF_AUDIO` 由实际运行 GPT-SoVITS 的主机解析。Windows 宿主使用 Windows 路径，例如 `D:/qq-voice/voices/ref_normal.wav`。Linux 宿主将其改为 Linux 路径，例如 `/home/user/gpt-sovits/refs/ref_normal.wav`。通过 SSH 反向隧道连接 Windows 上的 GPT-SoVITS 时，仍使用 Windows 路径。
-  - `/say` 指令（群内仅 VIP 可用）强制附带语音，支持 `#强烈` / `#威严` / `#惊讶` / `#平静` 手动指定语气与自动语义推断，并采用低温（`0.2`）严格保标点翻译（原句已是日语假名时直通合成）。
-- **多供应商 LLM + 429/503/超时自动降级 + Cloudflare AI Gateway**：
-  - 支持 `gemini`、`deepseek`（兼容任意 OpenAI `/chat/completions` 中转站）与 `openai`。
-  - 支持配置 `LLM_FALLBACK_MODEL`，主模型触发 HTTP `429`、`5xx`（含 `503`）或超时时自动切备用模型重试。
-  - 支持 `GEMINI_BASE_URL` 与 `CF_AIG_TOKEN` 接入 Cloudflare AI Gateway（Authenticated Gateway）。
-- **按需多模态识图（Gemini `inlineData`）**：
-  - 支持私聊发图、群聊 `@机器人` 带图，以及引用纯图片消息触发识图（流式下载校验单张 ≤ 3MB、最多 2 张，路过插话不下载图片）。
-- **分类表情包图库 & 拍一拍互动**：
-  - 支持 7 类情绪表情包（`tsundere` / `happy` / `laugh` / `angry` / `question` / `comfort` / `sleepy`），可在管理台网页端直接上传、预览、删除和调概率，与语音互斥，VIP 与普通群友独立冷却。
-  - 响应 `notice.notify.poke` 拍一拍事件，内置本地傲娇台词池与连拍防刷警告，按概率反手拍回（0 LLM / 0 TTS 消耗）。
-- **清爽纯客观群聊省流总结**：
-  - 群内支持 `/总结`（默认 100 条）、`/总结 200`、`/总结 2h` / `/总结 30分钟` 及 `@机器人 省流 / 总结一下`。
-  - 群内全员可用：普通群友群共享 12 小时冷却（`GROUP_SUMMARY_COOLDOWN_SEC=43200`），VIP 无冷却。
-  - 本地 300 条环形缓存 + LLBot `get_group_msg_history` 冷启动补拉，输出纯文本客观纪要（不走语音、不发表情包、不写入多轮聊天记忆）。
-- **面向百人群优化的群聊策略**：
-  - 支持 `@机器人`、二级引用回复读取（本地索引 + `get_msg` 兜底，含仅引用 + `@机器人`）、保留句中刻意 `@他人` 称呼、可选关键词唤醒及低频路过插话。
-  - **VIP 独立 CD 池（默认 3s）+ 队列预留**，与**普通群友共享 CD 池（默认 15s）**完全隔离。
-  - **人多自动 `@对方`、安静单聊不加 `@`**，避免多人连问时分不清在回谁。
-  - 群聊发言人标识脱敏为中性编号（`[群友#尾号]`），防止模型误读群昵称或遭遇群名片提示词注入。
-- **定制人设 + 分会话多轮记忆**：管理台可在线修改人设、概率、语音语种、表情包开关并一键清空记忆。
-- **安全边界**：管理台强制仅绑定 `127.0.0.1` 并要求 `ADMIN_TOKEN` 鉴权；`.env` 与运行时 `data/` 已在 `.gitignore` 中排除。
+- **私聊与群聊**。按私聊账号和群号设白名单。白名单私聊可直接对话，群聊支持 @机器人、回复机器人及关键词唤醒，也可开启低频主动插话。群聊 VIP（私聊白名单与 `GROUP_VIP_QQ` 的并集）与普通群成员分别使用默认 3 秒和 25 秒的回复冷却。群内多人交谈时，机器人可在回复中 @提问者。
+- **群聊总结与 +1 复读**。用 `/总结`、`/summary`、`/总结 200`、`/总结 2h` 或 @机器人说“总结一下”。默认取最近 100 条，每群缓存 300 条，缓存不足时可通过 OneBot 补拉历史。普通群成员默认共享每群 12 小时总结冷却，VIP 可跳过。总结走 LLM，输出纯文本，独立于多轮记忆。连续至少 3 位不同成员发送同样的纯文本时，可在该轮跟发一次，每群默认冷却 60 秒。复读直接发送文本，无需模型调用。
+- **语音与记忆**。按登录账号保存 `text`（默认，仅文字）、`text_mostly`（文字为主、偶尔附带语音）、`both`（文字和语音）或 `voice`（语音）模式。`/say` 可显式请求语音并指定情绪，群内仅 VIP 可用。设置 `VOICE_LANGUAGE=ja` 可生成中文文字回复和日语语音。多轮记忆按会话保存，可在管理台清理。
+- **表情包与拍一拍**。表情包按 `tsundere`、`happy`、`laugh`、`angry`、`question`、`comfort`、`sleepy` 分类。管理台支持上传、预览、删除和调整发送概率。启用后，有可用图片的纯文字聊天回复可附带表情包。拍一拍独立使用本地台词和反拍概率。
+- **云端模型与识图**。可设置同一供应商的备用模型，在主模型限流、上游服务错误或请求超时时重试。Gemini 支持在私聊发图、群聊 @机器人带图和相关引用消息中按需识图，默认最多 2 张、单张 3 MiB。下载校验公开网络地址及重定向目标，并限制下载体积。
 
-## 1. 本地快速开始
+## 目录与处理流程
 
-复制配置模板并填写自己的参数（`.env` 不会被提交到 Git）：
+`run.py` 加载配置，`app.py` 装配连接、管理台和任务队列。OneBot 事件经消息处理器检查会话与白名单后进入队列，由 worker 准备内容、核对会话状态，再发回文本、语音或表情包。
+
+```text
+.
+├── .github/workflows/ci.yml
+├── .env.example
+├── requirements.txt
+├── pytest.ini
+├── run.py
+├── voice_refs.example.json
+├── src/qq_voice_bridge/
+│   ├── app.py               # 应用装配、运行和模拟模式
+│   ├── config.py            # 环境变量、默认值和校验
+│   ├── onebot_client.py     # 登录核对、回执匹配和断线重连
+│   ├── handlers.py          # 消息入口、授权与命令分发
+│   ├── _message_content.py  # 消息段及引用内容解析
+│   ├── _group_message.py    # 群消息触发、冷却、总结和 +1 复读
+│   ├── _poke_notice.py       # 拍一拍事件
+│   ├── worker.py            # 队列、会话检查和回复投递
+│   ├── _worker_reply.py     # 对话、识图和语音回复内容准备
+│   ├── _worker_commands.py  # 清理记忆、拍一拍、总结和复读任务
+│   ├── llm_client.py        # 云端模型请求与备用模型切换
+│   ├── _llm_prompts.py      # 提示词构造、模型输出解析和错误脱敏
+│   ├── _vision_media.py     # 图片地址校验与限量下载
+│   ├── tts_client.py        # GPT-SoVITS 合成与参考音
+│   ├── stickers.py          # 分类图库、上传校验和选图
+│   ├── memory.py            # 分会话多轮记忆
+│   ├── settings.py          # 账号模式与管理台设置持久化
+│   ├── models.py            # 会话和队列任务模型
+│   ├── admin_server.py      # 本地管理 API、鉴权与响应头
+│   └── templates/
+│       ├── admin.html
+│       ├── admin.css
+│       └── admin.js
+└── tests/
+```
+
+## 本地运行
+
+使用 Python 3.12 可与 CI 保持一致。在仓库根目录执行以下 Windows PowerShell 命令。
 
 ```powershell
 Copy-Item .env.example .env
-```
-
-必填项参考：
-- `ONEBOT_WS_URL`、`ONEBOT_TOKEN`、`ALLOWED_PRIVATE_QQ`、`ALLOWED_GROUP_IDS`
-- `LLM_PROVIDER`（`gemini` / `deepseek` / `openai`）、`LLM_MODEL`、对应 API Key（如走 Cloudflare AI Gateway 可填 `GEMINI_BASE_URL` 与 `CF_AIG_TOKEN`）
-- `TTS_URL`、`TTS_REF_AUDIO`、`TTS_REF_TEXT`（语音模式需要；如需多情绪切换，可复制 `voice_refs.example.json` 为 `data/voice_refs.json`）
-- `ADMIN_TOKEN`（管理台本地鉴权凭据）
-
-安装依赖并启动：
-
-```powershell
 python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
-
-# 本地模拟模式（无需先连 LLBot）
-.\.venv\Scripts\python.exe run.py --demo
-
-# 正常模式（连接 LLBot）
-.\.venv\Scripts\python.exe run.py
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Windows 也可直接使用根目录启动脚本：
-- `start-text-only.bat`：纯文字轻量启动并打开管理页。
-- `start-all.bat`：启动本地 GPT-SoVITS V5 Turbo API（通过环境变量或 `.env` 中的 `GPT_SOVITS_DIR` 指定路径）与桥接程序。
+按 [配置模板](.env.example) 填写所需项目。真实凭据、地址和账号仅填入自己的运行配置。`.env` 和运行时 `data/` 已被 Git 忽略。已有同名环境变量优先，也可用 `run.py --env <配置路径>` 指定配置文件。
 
-## 2. Linux 服务器 24 小时部署（systemd + SSH 隧道）
-
-1. 在服务器部署 LLBot（`LuckyLillia-linux-x64 --direct`）和 `qq-bot`（均仅监听 `127.0.0.1`，不开放公网端口），持久化 `.env` 和 `data/` 至 `~/deployments/qq-bot/shared/`。
-2. 从 Windows 一键打包、校验 SHA-256、远端跑 `pytest` 并原子切换软链发布：
-   ```powershell
-   .\deploy-linux.ps1 -Target <your-ssh-alias>
-   ```
-   默认要求工作区干净，并从 `HEAD` 提交打包。用 `-Ref <commit-or-tag>` 指定其他 Git 提交，发布目录中的 `.commit_sha` 记录实际提交。传入 `-AllowDirty` 会改为打包当前工作区，并在 `.commit_sha` 中记录 `dirty`。两种包均包含 `voice_refs.example.json`。
-
-   部署成功后保留最近 5 个发布目录，并额外保护当前版本和上一版回滚目录。上传目录中超过 7 天的 `.tar` 与 `deploy-*.sh` 文件会被清理。
-3. 通过 SSH 隧道在本机安全访问远端管理台（`8787`）与 LLBot WebUI（`3080`）：
-   - 纯管理：`open-remote-console.bat <your-ssh-alias>`
-   - 管理 + 反向映射本机显卡 TTS（`-R 127.0.0.1:9880:127.0.0.1:9880`）：`open-remote-with-local-tts.bat <your-ssh-alias>`
-
-## 3. 运行自动化测试
+| 配置 | 用途 |
+| --- | --- |
+| `ONEBOT_WS_URL`、`ONEBOT_TOKEN`、`EXPECTED_SELF_QQ` | 对接 LLBot 的正向 WebSocket。令牌与 LLBot 保持一致，可选填预期登录账号，账号不匹配时暂停自动回复。 |
+| `ALLOWED_PRIVATE_QQ`、`ALLOWED_GROUP_IDS`、`GROUP_VIP_QQ` | 用英文逗号分隔。空的私聊或群白名单会关闭对应入口。 |
+| `LLM_PROVIDER`、`LLM_MODEL`、对应的 `*_API_KEY` | 选择供应商并填写凭据。模型留空时分别使用 `gemini-2.5-flash`、`gpt-4o-mini` 或 `deepseek-chat`。可通过 `GEMINI_BASE_URL` 与 `CF_AIG_TOKEN` 接入启用鉴权的 Cloudflare AI Gateway。 |
+| `TTS_URL`、`TTS_REF_AUDIO`、`TTS_REF_TEXT` | 使用语音时配置合成接口与参考音。参考音路径由实际运行 GPT-SoVITS 的主机解析。多情绪参考音可按 [voice_refs.example.json](voice_refs.example.json) 配置到 `TTS_EMOTION_REFS_FILE`，支持热加载。 |
+| `ADMIN_HOST`、`ADMIN_PORT`、`ADMIN_TOKEN` | 管理台的回环监听地址、端口和自定义随机凭据。 |
+| `GROUP_SUMMARY_*`、`GROUP_REPEAT_*`、`STICKER_*` | 群聊总结、+1 复读和表情包各有启用开关及独立限制，默认值见模板。 |
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -v
+# 正常模式，连接 LLBot
+.\.venv\Scripts\python.exe run.py
+
+# 本地模拟私聊，使用终端打印的临时管理凭据
+.\.venv\Scripts\python.exe run.py --demo
 ```
+
+模拟模式使用独立的临时本地状态，无需连接 LLBot。测试普通模型回复仍需配置对应供应商，也可以用 `/ping` 验证消息流程。Windows 可用 `start-text-only.bat` 启动桥接，或用 `start-all.bat` 同时启动 GPT-SoVITS。后者可通过环境变量或本地配置中的 `GPT_SOVITS_DIR` 定位安装目录。
+
+### 管理台
+
+默认在本机回环地址 `http://127.0.0.1:8787` 打开。服务限制在 `127.0.0.1`、`localhost` 或 `::1` 监听并校验请求的 `Host`。网页与静态资源可直接加载，`/healthz` 提供进程健康状态和发布标识。
+
+在页面中输入 `ADMIN_TOKEN` 才能查看运行状态、编辑设置、管理记忆或访问表情包。页面将凭据保存在当前标签页的 `sessionStorage`，通过 `Authorization: Bearer <管理凭据>` 发送。API 也接受 `X-Admin-Token` 请求头。凭据未配置时管理 API 返回 403，凭据缺失或不匹配时返回 401。API 响应设置 `Cache-Control: no-store`。管理页的 CSP 将脚本和样式限制为同源资源，并禁止页面被嵌入。
+
+## Linux 托管
+
+仓库的 `deploy-linux.ps1` 用于从 Windows 发布到已配置的 Linux 主机。远端由用户级 systemd 服务运行，配置与运行数据放在共享目录。发布脚本默认从干净工作区的 `HEAD` 打包，也支持用 `-Ref` 选择提交或标签。候选版本独立安装依赖并通过测试后才切换发布链接，再进行健康检查，失败时自动回滚。远程管理可使用 `open-remote-console.bat` 建立 SSH 隧道，或用 `open-remote-with-local-tts.bat` 同时反向转发本机 TTS。通过隧道使用本机 TTS 时，参考音仍采用 TTS 宿主机上的路径。
+
+## 开发与测试
+
+在仓库根目录使用已激活的 Python 3.12 虚拟环境执行以下命令。依赖清单已包含 pytest 和 pytest-asyncio。
+
+```sh
+python -m pip install -r requirements.txt
+python -m compileall -q src tests
+python -m pytest -q
+```
+
+GitHub Actions 在向 `main` 推送及提交拉取请求时运行 CI，使用 `ubuntu-latest` 和 Python 3.12，依次安装依赖、编译源码和测试文件，再运行 `pytest -q`。
