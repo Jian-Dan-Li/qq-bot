@@ -55,28 +55,35 @@ class AccountSettingsStore:
     def path(self) -> Path:
         return self._path
 
-    def _load(self) -> None:
+    def _load(self) -> bool:
+        """Return False when I/O prevents reading the settings baseline."""
         with self._lock:
-            if not self._path.exists():
-                self._account_modes = {}
-                return
+            self._retry_load = False
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except FileNotFoundError:
+                return True
+            except OSError as exc:
+                self._retry_load = True
+                logger.warning("Cannot read settings %s; blocking writes until recovery: %s", self._path, exc)
+                return False
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._retry_load = True
                 logger.warning(
                     "Failed to load settings file %s (%s); falling back to defaults.",
                     self._path,
                     exc,
                 )
                 self._account_modes = {}
-                return
+                return True
             if not isinstance(raw, dict):
+                self._retry_load = True
                 logger.warning(
                     "Settings JSON root in %s must be an object; falling back to defaults.",
                     self._path,
                 )
                 self._account_modes = {}
-                return
+                return True
             modes = raw.get("account_modes", {})
             parsed: dict[str, ReplyMode] = {}
             if isinstance(modes, dict):
@@ -127,6 +134,11 @@ class AccountSettingsStore:
                 and 0.0 <= float(saved_stk_prob) <= 1.0
             ):
                 self._sticker_prob = round(float(saved_stk_prob), 3)
+            return True
+
+    def _ensure_loaded_locked(self) -> None:
+        if self._retry_load and not self._load():
+            raise OSError(f"Cannot safely overwrite unreadable settings file {self._path}")
 
     def get_mode(self, account_id: str) -> ReplyMode:
         key = str(account_id).strip()
@@ -205,6 +217,7 @@ class AccountSettingsStore:
                     f"Active account changed to {active_account_id!r}; refresh before saving {key!r}."
                 )
 
+            self._ensure_loaded_locked()
             candidate_modes = dict(self._account_modes)
             candidate_modes[key] = cast(ReplyMode, mode)
             candidate_prob = (
@@ -239,6 +252,7 @@ class AccountSettingsStore:
             raise ValueError("人设提示词长度不能超过 2000 字。")
 
         with self._lock:
+            self._ensure_loaded_locked()
             self._write_atomic(
                 self._build_payload(
                     account_modes=self._account_modes,
@@ -264,6 +278,7 @@ class AccountSettingsStore:
             prob_val = None
 
         with self._lock:
+            self._ensure_loaded_locked()
             new_enabled = self._sticker_enabled if enabled is None else bool(enabled)
             new_prob = self._sticker_prob if prob_val is None else round(prob_val, 3)
             self._write_atomic(
@@ -316,6 +331,7 @@ class AccountSettingsStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, self._path)
+            self._retry_load = False
         except Exception:
             try:
                 if tmp_path.exists():

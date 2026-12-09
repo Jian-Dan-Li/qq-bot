@@ -40,7 +40,10 @@ class FakeWebSocket:
         return self
 
     async def __anext__(self):
-        return await self.frames.get()
+        frame = await self.frames.get()
+        if frame is None:
+            raise StopAsyncIteration
+        return frame
 
     async def send_json(self, frame):
         if self.send_error is not None:
@@ -200,6 +203,8 @@ async def test_disconnect_fails_pending_action_cancels_events_and_reconnects(sta
         with pytest.raises(OneBotUncertainSendError, match="disconnected before action receipt"):
             await asyncio.wait_for(pending, timeout=2)
 
+        previous, disconnected = await next_item(transitions)
+        assert previous == first and not disconnected.authorized
         _, second = await next_item(transitions)
         assert second.connected and second.authorized
         assert second.connection_id != first.connection_id
@@ -345,6 +350,8 @@ async def test_reader_filters_frames_and_recovers_from_event_callback_error(
 
     ws.feed_frame(terminal_frame)
     ws.feed_json({"post_type": "notice", "ignored": True})
+    _, disconnected = await next_item(transitions)
+    assert not disconnected.connected
     _, reconnected = await next_item(transitions)
     assert reconnected == client.session_state
     assert reconnected.connection_id != connected.connection_id
@@ -356,3 +363,29 @@ async def test_reader_filters_frames_and_recovers_from_event_callback_error(
 def test_event_task_limit_must_be_positive():
     with pytest.raises(ValueError, match="max_event_tasks must be positive"):
         OneBotWSClient(BridgeConfig(), AsyncMock(), max_event_tasks=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eof", [False, True], ids=["close", "eof"])
+async def test_reconnect_blocks_actions_during_login_and_after_mismatch(start_client, eof):
+    first = FakeWebSocket()
+    second = FakeWebSocket()
+    second.send_json = AsyncMock(side_effect=second.actions.put_nowait)
+    client, _, transitions = await start_client(first, second, expected_self_qq="10001")
+    _, authorized = await next_item(transitions)
+    if eof:
+        first.frames.put_nowait(None)
+    else:
+        await first.close()
+    handshake = await next_item(second.actions)
+    assert handshake["action"] == "get_login_info"
+    previous, disconnected = await next_item(transitions)
+    assert previous == authorized and not disconnected.authorized
+    with pytest.raises(OneBotSendError):
+        await asyncio.wait_for(client.call_action("send_private_msg", {}), 1)
+    second.reply(handshake, data={"user_id": "99999"})
+    _, mismatch = await next_item(transitions)
+    assert mismatch.connected and not mismatch.authorized
+    with pytest.raises(OneBotSendError):
+        await client.call_action("send_private_msg", {})
+    assert second.actions.empty()

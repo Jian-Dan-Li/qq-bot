@@ -75,7 +75,7 @@ def test_turn_round_trips_and_sessions_are_isolated(tmp_path, clock):
         pytest.param(b'{"sessions": []}', id="invalid-sessions"),
     ],
 )
-def test_corrupt_file_starts_empty_and_is_replaced_on_write(tmp_path, contents):
+def test_corrupt_file_blocks_write(tmp_path, contents):
     path = tmp_path / "memory.json"
     path.write_bytes(contents)
 
@@ -83,11 +83,9 @@ def test_corrupt_file_starts_empty_and_is_replaced_on_write(tmp_path, contents):
     assert store.summary() == []
     assert path.read_bytes() == contents
 
-    store.append_turn("10", "private:20", "question", "reply")
-    assert ConversationMemoryStore(path).get_history("10", "private:20") == store.get_history(
-        "10", "private:20"
-    )
-    assert len(store.get_history("10", "private:20")) == 2
+    with pytest.raises(OSError):
+        store.append_turn("10", "private:20", "question", "reply")
+    assert path.read_bytes() == contents
 
 
 def test_read_os_error_is_treated_as_empty(tmp_path, monkeypatch):
@@ -240,3 +238,50 @@ def test_atomic_write_replaces_complete_temp_file_and_cleans_up(
 
     assert len(replacements) == 1
     assert list(tmp_path.iterdir()) == [path]
+
+@pytest.mark.parametrize("operation", ["chat", "account", "all", "append"])
+def test_failed_mutation_can_retry(tmp_path, monkeypatch, operation):
+    path = tmp_path / "memory.json"
+    store = ConversationMemoryStore(path)
+    key = ("1", "private:2")
+    store.append_turn(*key, "old", "reply")
+    history = store.get_history(*key)
+    generation = store.get_clear_generation(*key)
+    mutate = {
+        "chat": lambda: store.clear_chat(*key),
+        "account": lambda: store.clear_all("1"),
+        "all": store.clear_all,
+        "append": lambda: store.append_turn(*key, "new", "reply", expected_generation=generation),
+    }[operation]
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory.os, "replace", fail)
+        with pytest.raises(OSError, match="disk full"):
+            mutate()
+    assert store.get_clear_generation(*key) == generation
+    assert store.get_history(*key) == ConversationMemoryStore(path).get_history(*key) == history
+    mutate()
+    expected = ["old", "reply", "new", "reply"] if operation == "append" else []
+    assert [msg.content for msg in store.get_history(*key)] == expected
+    assert ConversationMemoryStore(path).get_history(*key) == store.get_history(*key)
+
+
+def test_retries_unreadable_file_before_write(tmp_path, monkeypatch):
+    path = tmp_path / "memory.json"
+    ConversationMemoryStore(path).append_turn("1", "chat", "old", "reply")
+    original = path.read_bytes()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("read denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", denied)
+        store = ConversationMemoryStore(path)
+        with pytest.raises(OSError):
+            store.append_turn("2", "chat", "new", "reply")
+        assert path.read_bytes() == original
+    store.append_turn("2", "chat", "new", "reply")
+    assert ConversationMemoryStore(path).get_history("1", "chat")[0].content == "old"

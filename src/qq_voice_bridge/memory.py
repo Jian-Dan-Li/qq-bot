@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -9,6 +10,10 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from .models import ChatMessage, utc_now_iso
+
+
+logger = logging.getLogger(__name__)
+Sessions = dict[str, list[dict[str, Any]]]
 
 
 class ConversationMemoryStore:
@@ -36,63 +41,68 @@ class ConversationMemoryStore:
         return f"{account_id.strip()}:{chat_key.strip()}"
 
     def _load(self) -> None:
-        with self._lock:
-            if not self._path.exists():
-                self._sessions = {}
-                return
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except Exception:
-                self._sessions = {}
-                return
-            if not isinstance(raw, dict):
-                self._sessions = {}
-                return
-            sessions = raw.get("sessions", {})
-            if not isinstance(sessions, dict):
-                self._sessions = {}
-                return
-            parsed: dict[str, list[dict[str, Any]]] = {}
-            for key, items in sessions.items():
-                if not isinstance(items, list):
-                    continue
-                clean_items = [
-                    {
-                        "role": item["role"],
-                        "content": str(item["content"]),
-                        "ts": float(item.get("ts", time.time())),
-                        "timestamp": str(item.get("timestamp", utc_now_iso())),
-                    }
-                    for item in items
-                    if isinstance(item, dict)
-                    and item.get("role") in {"user", "assistant"}
-                    and isinstance(item.get("content"), str)
-                    and item["content"].strip()
-                ]
-                if clean_items:
-                    parsed[str(key)] = clean_items[-self._max_messages :]
-            self._sessions = parsed
-            self._prune_expired_locked(time.time())
+        try:
+            self._sessions = self._read_sessions()
+        except FileNotFoundError:
+            self._sessions = {}
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            self._load_failed = True
+            logger.warning("Cannot load memory %s; blocking writes until recovery: %s", self._path, exc)
+            return
+        self._load_failed = False
 
-    def _prune_expired_locked(self, now: float) -> bool:
+    def _ensure_loaded_locked(self) -> None:
+        if self._load_failed:
+            self._load()
+            if self._load_failed:
+                raise OSError(f"Cannot safely overwrite unreadable memory file {self._path}")
+
+    def _read_sessions(self) -> Sessions:
+        raw = json.loads(self._path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("sessions"), dict):
+            raise ValueError("Expected a memory object containing sessions")
+        sessions = raw["sessions"]
+        parsed: dict[str, list[dict[str, Any]]] = {}
+        for key, items in sessions.items():
+            if not isinstance(items, list):
+                continue
+            clean_items = [
+                {
+                    "role": item["role"],
+                    "content": str(item["content"]),
+                    "ts": float(item.get("ts", time.time())),
+                    "timestamp": str(item.get("timestamp", utc_now_iso())),
+                }
+                for item in items
+                if isinstance(item, dict)
+                and item.get("role") in {"user", "assistant"}
+                and isinstance(item.get("content"), str)
+                and item["content"].strip()
+            ]
+            if clean_items:
+                parsed[str(key)] = clean_items[-self._max_messages :]
+        self._prune_expired_locked(parsed, time.time())
+        return parsed
+
+    def _prune_expired_locked(self, sessions: Sessions, now: float) -> bool:
         changed = False
         cutoff = now - self._ttl_sec
-        for key in list(self._sessions.keys()):
-            items = self._sessions[key]
+        for key in list(sessions.keys()):
+            items = sessions[key]
             kept = [m for m in items if float(m.get("ts", 0.0)) >= cutoff]
             if len(kept) != len(items):
                 changed = True
             if kept:
-                self._sessions[key] = kept[-self._max_messages :]
+                sessions[key] = kept[-self._max_messages :]
             else:
-                del self._sessions[key]
+                del sessions[key]
                 changed = True
         return changed
 
     def get_history(self, account_id: str, chat_key: str) -> list[ChatMessage]:
         key = self._session_key(account_id, chat_key)
         with self._lock:
-            self._prune_expired_locked(time.time())
+            self._prune_expired_locked(self._sessions, time.time())
             items = self._sessions.get(key, [])
             return [
                 ChatMessage(
@@ -126,12 +136,14 @@ class ConversationMemoryStore:
                 and expected_generation != self.get_clear_generation(account_id, chat_key)
             ):
                 return
-            self._prune_expired_locked(now)
-            items = list(self._sessions.get(key, []))
+            self._ensure_loaded_locked()
+            candidate = self._sessions.copy()
+            self._prune_expired_locked(candidate, now)
+            items = list(candidate.get(key, []))
             items.append({"role": "user", "content": u, "ts": now, "timestamp": ts_str})
             items.append({"role": "assistant", "content": a, "ts": now, "timestamp": ts_str})
-            self._sessions[key] = items[-self._max_messages :]
-            self._write_atomic_locked()
+            candidate[key] = items[-self._max_messages :]
+            self._write_atomic_locked(candidate)
 
     def get_clear_generation(self, account_id: str, chat_key: str) -> tuple[int, int, int]:
         """Capture the clear generations for a turn before awaiting its reply."""
@@ -148,38 +160,38 @@ class ConversationMemoryStore:
         key = self._session_key(account_id, chat_key)
         chat = (account_id.strip(), chat_key.strip())
         with self._lock:
-            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
-            removed = len(self._sessions.pop(key, []))
+            self._ensure_loaded_locked()
+            candidate = self._sessions.copy()
+            removed = len(candidate.pop(key, []))
             if removed:
-                self._write_atomic_locked()
+                self._write_atomic_locked(candidate)
+            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
             return removed
 
     def clear_all(self, account_id: str | None = None) -> int:
         with self._lock:
-            removed = 0
-            if account_id is None:
+            self._ensure_loaded_locked()
+            account = account_id.strip() if account_id is not None else None
+            candidate = {
+                key: items for key, items in self._sessions.items()
+                if account is not None and not key.startswith(f"{account}:")
+            }
+            removed = sum(len(items) for key, items in self._sessions.items() if key not in candidate)
+            if removed:
+                self._write_atomic_locked(candidate)
+            if account is None:
                 self._clear_generation += 1
                 self._account_clear_generations.clear()
                 self._chat_clear_generations.clear()
-                for items in self._sessions.values():
-                    removed += len(items)
-                self._sessions.clear()
             else:
-                account = account_id.strip()
                 self._account_clear_generations[account] = (
                     self._account_clear_generations.get(account, 0) + 1
                 )
-                prefix = f"{account}:"
-                for key in list(self._sessions.keys()):
-                    if key.startswith(prefix):
-                        removed += len(self._sessions.pop(key))
-            if removed:
-                self._write_atomic_locked()
             return removed
 
     def summary(self, account_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            self._prune_expired_locked(time.time())
+            self._prune_expired_locked(self._sessions, time.time())
             rows: list[dict[str, Any]] = []
             prefix = f"{account_id.strip()}:" if account_id else None
             for key, items in self._sessions.items():
@@ -200,9 +212,9 @@ class ConversationMemoryStore:
             rows.sort(key=lambda r: str(r["last_timestamp"]), reverse=True)
             return rows
 
-    def _write_atomic_locked(self) -> None:
+    def _write_atomic_locked(self, candidate: Sessions) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"sessions": self._sessions}, ensure_ascii=False, indent=2) + "\n"
+        payload = json.dumps({"sessions": candidate}, ensure_ascii=False, indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{self._path.name}.",
             suffix=".tmp",
@@ -222,3 +234,4 @@ class ConversationMemoryStore:
             except OSError:
                 pass
             raise
+        self._sessions = candidate

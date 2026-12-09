@@ -321,3 +321,30 @@ def test_failed_atomic_replace_removes_temp_file_and_preserves_disk_and_memory(
     assert store.get_mode_and_version("123") == ("text", 1)
     assert store.get_occasional_voice_prob() == 0.25
     assert store.get_voice_language() == "same"
+
+
+def test_retries_unreadable_file_before_write(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    AccountSettingsStore(path).set_mode("1", "voice")
+    original = path.read_bytes()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("read denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", denied)
+        store = AccountSettingsStore(path)
+        with pytest.raises(OSError):
+            store.set_persona("new")
+        assert path.read_bytes() == original
+    store.set_persona("new")
+    assert AccountSettingsStore(path).get_mode("1") == "voice"
+
+
+def test_rechecks_malformed_settings_before_replacement(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_bytes(b"{")
+    store = AccountSettingsStore(path)
+    path.write_text('{"account_modes": {"123": "voice"}}', encoding="utf-8")
+    store.set_persona("updated")
+    assert AccountSettingsStore(path).get_mode("123") == "voice"

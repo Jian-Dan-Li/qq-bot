@@ -127,27 +127,30 @@ class OneBotWSClient:
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            reason = "disconnected"
             try:
                 await self._connect_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("OneBot WebSocket error: %s", exc)
-                await self._set_state(
-                    SessionState(
-                        connected=False,
-                        authorized=False,
-                        account_id=None,
-                        nickname="",
-                        connection_id=None,
-                        reason=f"connection_error: {exc}",
-                    )
-                )
+                reason = f"connection_error: {exc}"
             finally:
                 self._fail_all_pending(
                     OneBotUncertainSendError("WebSocket disconnected before action receipt.")
                 )
                 self._ws = None
+                try:
+                    await self._set_state(SessionState(
+                        connected=False,
+                        authorized=False,
+                        account_id=None,
+                        nickname="",
+                        connection_id=None,
+                        reason="stopped" if self._stop_event.is_set() else reason,
+                    ))
+                finally:
+                    await self._cancel_event_tasks()
 
             if not self._stop_event.is_set():
                 await asyncio.sleep(self._config.onebot_reconnect_delay_sec)
@@ -165,13 +168,12 @@ class OneBotWSClient:
             heartbeat=30.0,
             autoping=True,
         ) as ws:
-            self._ws = ws
             conn_id = uuid.uuid4().hex
             reader_task = asyncio.create_task(self._read_messages(ws), name="onebot-ws-reader")
             try:
-                info = await self.call_action("get_login_info", {})
+                info = await self._call_on_socket(ws, "get_login_info", {})
                 data = info.get("data") or {}
-                account_id = str(data.get("user_id", "")).strip()
+                account_id = str(data.get("user_id") or "").strip()
                 nickname = str(data.get("nickname", "")).strip()
                 if not account_id:
                     raise OneBotSendError(f"get_login_info returned empty user_id: {info}")
@@ -183,6 +185,8 @@ class OneBotWSClient:
                     if authorized
                     else f"logged_in_account_mismatch (got {account_id}, expected {expected})"
                 )
+                if authorized:
+                    self._ws = ws
                 await self._set_state(
                     SessionState(
                         connected=True,
@@ -200,13 +204,13 @@ class OneBotWSClient:
 
                 await reader_task
             finally:
+                self._ws = None
                 if not reader_task.done():
                     reader_task.cancel()
                     try:
                         await reader_task
                     except asyncio.CancelledError:
                         pass
-                await self._cancel_event_tasks()
 
     async def _read_messages(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for msg in ws:
@@ -266,6 +270,11 @@ class OneBotWSClient:
         if ws is None or ws.closed:
             raise OneBotSendError("OneBot WebSocket is not connected.")
 
+        return await self._call_on_socket(ws, action, params)
+
+    async def _call_on_socket(
+        self, ws: aiohttp.ClientWebSocketResponse, action: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
         echo = f"ob-{uuid.uuid4().hex}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
