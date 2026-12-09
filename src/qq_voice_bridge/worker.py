@@ -21,7 +21,9 @@ from .models import ChatType, CommandTask, ImageAttachment, ReplyMode, SessionSt
 from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
-from .tts_client import TTSClientProtocol, TTSError, infer_voice_emotion
+from .tts_client import (
+    TTSClientProtocol, TTSError, generation_deadline, infer_voice_emotion, remaining_generation_time,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +288,8 @@ class BridgeWorker:
                 return
             try:
                 self._busy_notice_last_sent[(task.account_id, task.chat_key)] = time.monotonic()
-                await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
+                async with asyncio.timeout(self._config.onebot_action_timeout_sec):
+                    await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
             except Exception as exc:
                 self._record_log(
                     task,
@@ -359,6 +362,19 @@ class BridgeWorker:
 
     async def process_one(self, task: CommandTask) -> None:
         start_ts = time.monotonic()
+        budget = max(self._config.llm_timeout_sec, self._config.tts_timeout_sec)
+        token = generation_deadline.set(start_ts + budget)
+        try:
+            await self._process_one(task, start_ts, budget)
+        except TimeoutError as exc:
+            self._record_log(
+                task, mode=self._settings.get_mode(task.account_id), stage="worker",
+                status="timeout", start_ts=start_ts, detail=str(exc) or "stage deadline expired",
+            )
+        finally:
+            generation_deadline.reset(token)
+
+    async def _process_one(self, task: CommandTask, start_ts: float, budget: float) -> None:
         mode, mode_version = self._settings.get_mode_and_version(task.account_id)
 
         valid, reason = self._is_task_still_valid(task, mode_version)
@@ -403,16 +419,16 @@ class BridgeWorker:
         memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
         send_text = _mode_sends_text(mode)
         send_voice, voice_reason = self._should_attach_voice(mode, task)
-        # Keep the legacy bindings live across awaited provider calls.
-        reply = await _worker_reply.prepare_reply(
-            self,
-            task,
-            send_text=send_text,
-            send_voice=send_voice,
-            download_images_for_vision=download_images_for_vision,
-            infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
-            get_logger=lambda: logger,
-        )
+        async with asyncio.timeout(remaining_generation_time(budget)):
+            reply = await _worker_reply.prepare_reply(
+                self,
+                task,
+                send_text=send_text,
+                send_voice=send_voice,
+                download_images_for_vision=download_images_for_vision,
+                infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
+                get_logger=lambda: logger,
+            )
         if isinstance(reply, LLMError):
             self._record_log(
                 task,
@@ -450,6 +466,7 @@ class BridgeWorker:
 
         # 2. Deliver text first when mode includes text (text / both / text_mostly)
         if send_text:
+            delivery_start = time.monotonic()
             text_ok = await self._deliver_text(
                 task,
                 reply.text,
@@ -459,6 +476,10 @@ class BridgeWorker:
                 stage="send_text",
                 extra_detail=f"voice={voice_reason}" if mode == "text_mostly" else "",
             )
+            deadline = generation_deadline.get()
+            if deadline is not None:
+                # Text precedes TTS in mixed mode. Charge that wait to delivery only.
+                generation_deadline.set(deadline + (time.monotonic() - delivery_start))
             if text_ok:
                 delivered_any = True
             elif mode == "text":
@@ -538,7 +559,8 @@ class BridgeWorker:
                 tts_kwargs["text_lang"] = text_lang
             if emotion:
                 tts_kwargs["emotion"] = emotion
-            wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
+            async with asyncio.timeout(remaining_generation_time(self._config.tts_timeout_sec)):
+                wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
         except TTSError as exc:
             self._record_log(
                 task,
@@ -591,7 +613,7 @@ class BridgeWorker:
         ):
             at_user_id = task.sender_id
 
-        async with self._delivery_lock:
+        async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
             valid, reason = self._is_task_still_valid(task, mode_version)
             if not valid:
                 self._record_log(
@@ -690,7 +712,7 @@ class BridgeWorker:
             return False
         chosen_cat, image_path = picked
 
-        async with self._delivery_lock:
+        async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
             valid, reason = self._is_task_still_valid(task, mode_version)
             if not valid:
                 return False
@@ -733,8 +755,9 @@ class BridgeWorker:
         extra_detail: str = "",
     ) -> bool:
         should_cleanup = True
+        sending = False
         try:
-            async with self._delivery_lock:
+            async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
                 valid, reason = self._is_task_still_valid(task, mode_version)
                 if not valid:
                     self._record_log(
@@ -748,6 +771,7 @@ class BridgeWorker:
                     return False
 
                 try:
+                    sending = True
                     receipt = await self._transport.send_voice(
                         task.chat_type, task.target_id, wav_path
                     )
@@ -784,6 +808,15 @@ class BridgeWorker:
                 detail=detail,
             )
             return True
+        except TimeoutError:
+            if not sending:
+                raise
+            should_cleanup = False
+            self._record_log(
+                task, mode=mode, stage="send_voice", status="send_uncertain",
+                start_ts=start_ts, detail=f"kept_file={wav_path}; delivery timed out",
+            )
+            return False
         finally:
             if should_cleanup:
                 self._tts.cleanup_file(wav_path)

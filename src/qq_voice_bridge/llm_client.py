@@ -46,7 +46,7 @@ from ._vision_media import (
 from .config import BridgeConfig, DEFAULT_PERSONA
 from .models import BilingualReply, ChatMessage, ImageAttachment
 from .stickers import detect_image_extension
-from .tts_client import EMOTION_LABELS_ZH, normalize_voice_emotion
+from .tts_client import EMOTION_LABELS_ZH, normalize_voice_emotion, remaining_generation_time
 
 logger = logging.getLogger(__name__)
 
@@ -156,32 +156,24 @@ class CloudLLMClient:
     ) -> str:
         primary = self._config.llm_model
         fallback = self._config.llm_fallback_model
+
+        async def attempt(model: str) -> str:
+            try:
+                async with asyncio.timeout(remaining_generation_time(self._config.llm_timeout_sec)):
+                    return await self._dispatch_with_model(
+                        model, system_prompt, history, prompt, images=images, temperature=temperature
+                    )
+            except TimeoutError as exc:
+                raise LLMRetryableError("model request timed out") from exc
+
         try:
-            return await self._dispatch_with_model(
-                primary,
-                system_prompt,
-                history,
-                prompt,
-                images=images,
-                temperature=temperature,
-            )
+            return await attempt(primary)
         except LLMRetryableError as exc:
-            if fallback and fallback != primary:
-                logger.warning(
-                    "Model %s hit transient error (%s); falling back to %s.",
-                    primary,
-                    exc,
-                    fallback,
-                )
-                return await self._dispatch_with_model(
-                    fallback,
-                    system_prompt,
-                    history,
-                    prompt,
-                    images=images,
-                    temperature=temperature,
-                )
-            raise
+            if not fallback or fallback == primary:
+                raise
+            remaining_generation_time(self._config.llm_timeout_sec)
+            logger.warning("Model %s failed (%s); falling back to %s.", primary, exc, fallback)
+            return await attempt(fallback)
 
     async def generate_reply(
         self,

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Collection, Sequence
 
+import httpx
 import pytest
 
 from qq_voice_bridge import worker as worker_module
-from qq_voice_bridge.llm_client import LLMError
+from qq_voice_bridge.llm_client import CloudLLMClient, LLMError
 from qq_voice_bridge.models import ChatMessage, ChatType, CommandTask, ImageAttachment
 from qq_voice_bridge.onebot_client import OneBotSendError
 from qq_voice_bridge.settings import AccountSettingsStore
@@ -560,3 +562,127 @@ async def test_callbacks_replaced_after_construction_are_used_when_sending(tmp_p
     assert transport.sent_texts == [("group", "20002", "欢迎！")]
     assert transport.sent_at_users == [task.sender_id]
     assert receipts == [("m-sent-1", "欢迎！", "10001", "group", "20002")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["slow_llm", "delivery_timeout", "uncertain"])
+async def test_deadline_releases_worker_for_next_chat(tmp_path: Path, fault: str) -> None:
+    cfg = replace(_cfg(tmp_path), llm_timeout_sec=0.08, tts_timeout_sec=0.08,
+                  onebot_action_timeout_sec=0.08)
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "voice")
+    finished = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class SlowLLM(FakeLLM):
+        async def generate_reply(self, *args, **kwargs):
+            try:
+                while True:
+                    await asyncio.sleep(0.005)
+            finally:
+                cancelled.set()
+
+    class Transport(FakeTransport):
+        async def send_voice(self, chat_type, target_id, audio_path):
+            if target_id == "20003":
+                result = await super().send_voice(chat_type, target_id, audio_path)
+                finished.set()
+                return result
+            if fault == "delivery_timeout":
+                await asyncio.Event().wait()
+            raise worker_module.OneBotUncertainSendError("missing receipt")
+
+    transport = Transport()
+    tts = FakeTTS(cfg.outbox_dir)
+    worker = BridgeWorker(cfg, settings, SlowLLM(), tts, transport)
+    await worker.enqueue(_task("chat" if fault == "slow_llm" else "ping", "hello"))
+    await worker.enqueue(replace(_task("ping"), target_id="20003"))
+    await worker.start()
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+    finally:
+        await worker.stop()
+    assert transport.sent_voices[-1][1] == "20003"
+    if fault == "slow_llm":
+        assert cancelled.is_set()
+        assert any(log["status"] == "timeout" for log in worker.recent_logs())
+    else:
+        assert tts.created_files[0].exists()
+        assert any(log["status"] == "send_uncertain" and "kept_file=" in log["detail"]
+                   for log in worker.recent_logs())
+
+
+@pytest.mark.asyncio
+async def test_fallback_and_tts_share_generation_budget(tmp_path: Path) -> None:
+    cfg = replace(
+        _cfg(tmp_path), llm_provider="openai", llm_model="primary", llm_fallback_model="backup",
+        openai_api_key="test", llm_timeout_sec=0.08, tts_timeout_sec=0.25,
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "voice")
+    models = []
+
+    stream_closed = asyncio.Event()
+
+    class DripStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.005)
+                yield b" "
+
+        async def aclose(self):
+            stream_closed.set()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        models.append(model)
+        if model == "primary":
+            return httpx.Response(200, stream=DripStream())
+        await asyncio.sleep(0.04)
+        return httpx.Response(200, json={"output_text": "reply"})
+
+    synthesis_started = asyncio.Event()
+
+    class SlowTTS(FakeTTS):
+        async def synthesize(self, *args, **kwargs):
+            synthesis_started.set()
+            # Fits the configured TTS timeout alone but exceeds the remaining task budget.
+            await asyncio.sleep(0.21)
+            return await super().synthesize(*args, **kwargs)
+
+    transport = FakeTransport()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        tts = SlowTTS(cfg.outbox_dir)
+        worker = BridgeWorker(cfg, settings, CloudLLMClient(cfg, http), tts, transport)
+        await worker.process_one(_task("chat", "hello"))
+    assert synthesis_started.is_set()
+    assert stream_closed.is_set()
+    assert models == ["primary", "backup"]
+    assert worker.recent_logs()[0]["status"] == "timeout"
+    assert transport.sent_voices == []
+    assert not tts.created_files
+
+
+@pytest.mark.asyncio
+async def test_voice_delivery_gets_fresh_budget_after_synthesis(tmp_path: Path) -> None:
+    cfg = replace(_cfg(tmp_path), llm_timeout_sec=0.15, tts_timeout_sec=0.15,
+                  onebot_action_timeout_sec=0.3)
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_mode("10001", "voice")
+
+    class SlowTTS(FakeTTS):
+        async def synthesize(self, *args, **kwargs):
+            await asyncio.sleep(0.08)
+            return await super().synthesize(*args, **kwargs)
+
+    class SlowReceipt(FakeTransport):
+        async def send_voice(self, *args):
+            await asyncio.sleep(0.1)
+            return await super().send_voice(*args)
+
+    transport = SlowReceipt()
+    tts = SlowTTS(cfg.outbox_dir)
+    worker = BridgeWorker(cfg, settings, FakeLLM(), tts, transport)
+    await worker.process_one(_task("ping"))
+    assert len(transport.sent_voices) == 1
+    assert tts.cleaned_files == tts.created_files

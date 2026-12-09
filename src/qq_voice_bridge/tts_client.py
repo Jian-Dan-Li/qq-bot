@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, Sequence
@@ -16,6 +18,20 @@ import httpx
 from .config import BridgeConfig
 
 logger = logging.getLogger(__name__)
+
+
+# Task-local so optional providers and the existing reply helpers keep their call signatures.
+generation_deadline: ContextVar[float | None] = ContextVar("generation_deadline", default=None)
+
+
+def remaining_generation_time(limit: float) -> float:
+    deadline = generation_deadline.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("generation deadline expired")
+    return min(limit, remaining)
 
 
 @dataclass(frozen=True)
@@ -387,11 +403,16 @@ class GPTSoVITSClient:
 
         client = await self._client()
         try:
-            resp = await client.post(
-                self._config.tts_url,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                json=payload,
-            )
+            timeout = remaining_generation_time(self._config.tts_timeout_sec)
+            async with asyncio.timeout(timeout):
+                resp = await client.post(
+                    self._config.tts_url,
+                    headers={"Content-Type": "application/json; charset=utf-8"},
+                    json=payload,
+                    timeout=timeout,
+                )
+        except TimeoutError as exc:
+            raise TTSError("GPT-SoVITS synthesis timed out") from exc
         except httpx.HTTPError as exc:
             raise TTSError(f"GPT-SoVITS request failed: {exc}") from exc
 
