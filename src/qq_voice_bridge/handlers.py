@@ -35,6 +35,19 @@ from ._poke_notice import POKE_REPLIES, POKE_SPAM_WARNINGS
 logger = logging.getLogger(__name__)
 
 
+def _event_chat_key(event: dict[str, Any]) -> str | None:
+    if event.get("post_type") == "notice":
+        group_id = str(event.get("group_id") or "").strip()
+        sender = str(event.get("user_id") or "").strip()
+        return f"group:{group_id}" if group_id else f"private:{sender}"
+    message_type = str(event.get("message_type", "")).strip().lower()
+    if message_type == "group":
+        return f"group:{str(event.get('group_id', '')).strip()}"
+    if message_type == "private":
+        return f"private:{_extract_sender_id(event)}"
+    return None
+
+
 class MessageDeduplicator:
     """In-memory bounded TTL deduplicator keyed by (account_id, chat_key, message_id)."""
 
@@ -171,9 +184,8 @@ class MessageHandler:
             return False
         post_type = event.get("post_type")
         if post_type == "notice":
-            group_id = str(event.get("group_id") or "").strip()
-            sender = str(event.get("user_id") or "").strip()
-            chat_key = f"group:{group_id}" if group_id else f"private:{sender}"
+            chat_key = _event_chat_key(event)
+            assert chat_key is not None
             async with self._chat_lock(session.account_id.strip(), session.connection_id, chat_key):
                 return await self._handle_notice_event(event, session)
         if post_type != "message":
@@ -337,7 +349,7 @@ class MessageHandler:
             now=now,
         )
 
-    def _check_and_mark_group_cooldown(
+    def _check_group_cooldown(
         self,
         account_id: str,
         group_id: str,
@@ -345,7 +357,7 @@ class MessageHandler:
         is_vip: bool,
         now: float,
     ) -> bool:
-        return _group_message._check_and_mark_group_cooldown(
+        return _group_message._check_group_cooldown(
             self, account_id, group_id, sender_id, is_vip, now
         )
 

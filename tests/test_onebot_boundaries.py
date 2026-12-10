@@ -9,7 +9,35 @@ import pytest
 
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.models import SessionState
-from qq_voice_bridge.onebot_client import OneBotWSClient
+from qq_voice_bridge.onebot_client import OneBotUncertainSendError, OneBotWSClient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backpressure", [False, True])
+async def test_action_cleans_pending_after_outer_cancel_or_send_deadline(backpressure):
+    entered = asyncio.Event()
+
+    async def send_json(frame):
+        entered.set()
+        if backpressure:
+            await asyncio.Event().wait()
+
+    config = BridgeConfig(onebot_action_timeout_sec=0.05 if backpressure else 5)
+    client = OneBotWSClient(config, None)
+    ws = SimpleNamespace(send_json=send_json, closed=False)
+    client._ws = ws
+    task = asyncio.create_task(client.call_action("send_group_msg", {}))
+    await entered.wait()
+    future, = client._pending.values()
+    if backpressure:
+        with pytest.raises(OneBotUncertainSendError):
+            await asyncio.wait_for(task, 1)
+    else:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not client._pending
+    assert future.cancelled()
 
 
 @pytest.mark.asyncio

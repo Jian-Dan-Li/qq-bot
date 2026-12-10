@@ -14,7 +14,7 @@ import pytest
 from qq_voice_bridge import worker as worker_module
 from qq_voice_bridge.llm_client import CloudLLMClient, LLMError
 from qq_voice_bridge.models import ChatMessage, ChatType, CommandTask, ImageAttachment
-from qq_voice_bridge.onebot_client import OneBotSendError
+from qq_voice_bridge.onebot_client import OneBotSendError, OneBotWSClient
 from qq_voice_bridge.settings import AccountSettingsStore
 from qq_voice_bridge.worker import BridgeWorker, SUMMARY_ERROR_MESSAGE, TEXT_LLM_ERROR_MESSAGE
 from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
@@ -562,6 +562,28 @@ async def test_callbacks_replaced_after_construction_are_used_when_sending(tmp_p
     assert transport.sent_texts == [("group", "20002", "欢迎！")]
     assert transport.sent_at_users == [task.sender_id]
     assert receipts == [("m-sent-1", "欢迎！", "10001", "group", "20002")]
+
+
+@pytest.mark.asyncio
+async def test_worker_text_deadline_clears_onebot_action_without_retry(tmp_path):
+    cfg = replace(_cfg(tmp_path), onebot_action_timeout_sec=0.05)
+    frames = []
+
+    async def send_json(frame):
+        frames.append(frame)
+        await asyncio.Event().wait()
+
+    transport = OneBotWSClient(cfg, None)
+    transport._ws = SimpleNamespace(closed=False, send_json=send_json)
+    transport._state = FakeTransport().session_state
+    settings = AccountSettingsStore(cfg.settings_file)
+    worker = BridgeWorker(cfg, settings, FakeLLM(), FakeTTS(cfg.outbox_dir), transport)
+    task = _task("ping")
+    mode, version = settings.get_mode_and_version(task.account_id)
+    assert not await worker._deliver_text(task, "pong", mode, version, 0, stage="send_text")
+    assert len(frames) == 1
+    assert not transport._pending
+    assert worker.recent_logs()[0]["status"] == "send_uncertain"
 
 
 @pytest.mark.asyncio

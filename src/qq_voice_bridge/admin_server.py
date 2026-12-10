@@ -42,6 +42,8 @@ _ADMIN_CSP = (
 )
 _HOST_PATTERN = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", re.ASCII)
 _MAX_REQUEST_BYTES = 20 * 1024 * 1024
+_MAX_DIAGNOSTICS_BYTES = 1024
+_DIAGNOSTICS_READ_TIMEOUT_SECONDS = 2
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _UPLOAD_READ_TIMEOUT_SECONDS = 60
 _MAX_UPLOAD_FILES = 10
@@ -67,9 +69,19 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-async def _read_json_object(request: web.Request) -> dict[str, Any]:
+async def _read_json_object(request: web.Request, *, max_bytes: int | None = None) -> dict[str, Any]:
     try:
-        body = await request.json()
+        if max_bytes is None:
+            body = await request.json()
+        else:
+            if request.content_length is not None and request.content_length > max_bytes:
+                raise web.HTTPRequestEntityTooLarge(max_size=max_bytes, actual_size=request.content_length)
+            raw = bytearray()
+            while chunk := await request.content.read(max_bytes + 1 - len(raw)):
+                raw.extend(chunk)
+                if len(raw) > max_bytes:
+                    raise web.HTTPRequestEntityTooLarge(max_size=max_bytes, actual_size=len(raw))
+            body = json.loads(raw.decode(request.charset or "utf-8")) if raw else {}
     except (ValueError, LookupError, RecursionError):
         error = "请求体必须是合法 JSON。"
     else:
@@ -219,6 +231,8 @@ class AdminServer:
     async def _validate_host(
         self, request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
+        if not request.raw_path.startswith("/") or request.raw_path.startswith("//"):
+            return web.json_response({"error": "请求目标必须使用 origin-form。"}, status=403)
         hosts = request.headers.getall("Host", [])
         host = None
         if len(hosts) == 1 and hosts[0].isascii():
@@ -319,7 +333,17 @@ class AdminServer:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
-        body = await _read_json_object(request) if request.can_read_body else {}
+        try:
+            async with asyncio.timeout(_DIAGNOSTICS_READ_TIMEOUT_SECONDS):
+                body = await _read_json_object(request, max_bytes=_MAX_DIAGNOSTICS_BYTES)
+        except (TimeoutError, web.HTTPRequestEntityTooLarge) as exc:
+            timed_out = isinstance(exc, TimeoutError)
+            response = web.json_response(
+                {"error": "读取诊断请求体超时。" if timed_out else "诊断请求体过大。"},
+                status=408 if timed_out else 413,
+            )
+            response.force_close()
+            return response
         include_llm = body.get("include_llm", True)
         include_tts = body.get("include_tts", True)
         if not isinstance(include_llm, bool) or not isinstance(include_tts, bool):

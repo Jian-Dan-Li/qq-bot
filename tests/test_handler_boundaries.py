@@ -17,6 +17,7 @@ from qq_voice_bridge.handlers import (
     extract_message_parts,
 )
 from qq_voice_bridge.models import CommandTask, SessionState
+from qq_voice_bridge.onebot_client import OneBotWSClient
 
 
 SESSION = SessionState(
@@ -474,6 +475,74 @@ async def test_quote_orders_only_its_own_chat():
         release.set()
         await asyncio.gather(first, second)
     assert order == ["other", "first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_slow_group_cannot_fill_onebot_event_quota():
+    started, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def fetch(_mid):
+        started.set()
+        await release.wait()
+
+    async def enqueue(task):
+        order.append(task.message_id)
+        return True
+
+    config = BridgeConfig(allowed_private_qq=frozenset({"2"}),
+                          allowed_group_ids=frozenset({"88888", "99999"}))
+    handler = MessageHandler(config, enqueue, fetch_message=fetch)
+    client = OneBotWSClient(config, handler.handle_event)
+    client._state = SESSION
+    mention = {"type": "at", "data": {"qq": SESSION.account_id}}
+    first = _message("2", "first", "/ping", segments=(
+        mention, {"type": "reply", "data": {"id": "old"}},
+    ))
+    client._dispatch_event(first)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        for i in range(64):
+            client._dispatch_event(_message("2", str(i), "/ping", segments=(mention,)))
+        client._dispatch_event(_message("2", "private", "/ping", private=True))
+        other = _message("2", "other", "/ping", segments=(mention,))
+        client._dispatch_event(dict(other, group_id="99999"))
+        await asyncio.sleep(0)
+        assert order == ["private", "other"]
+        release.set()
+        await asyncio.gather(*client._event_tasks)
+        assert order[2:] == ["first", *map(str, range(len(order) - 3))]
+        assert 3 < len(order) < 64
+    finally:
+        await client._cancel_event_tasks()
+    client._state = replace(SESSION, connection_id="conn-2")
+    client._dispatch_event(_message("2", "reconnected", "/ping", segments=(mention,)))
+    await asyncio.gather(*client._event_tasks)
+    assert order[-1] == "reconnected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_rejected_group_reply_preserves_cooldown_and_chime_count(direct):
+    accepted = False
+
+    async def enqueue(_task):
+        return accepted
+
+    config = BridgeConfig(allowed_group_ids=frozenset({"88888"}),
+                          group_other_cooldown_sec=30, natural_chat_enabled=True,
+                          bot_trigger_keywords=frozenset({"trigger"}))
+    handler = MessageHandler(config, enqueue, clock_fn=lambda: 123)
+    handler._group_msgs_since_reply["88888"] = 4
+    segments = ({"type": "at", "data": {"qq": SESSION.account_id}},) if direct else ()
+    assert not await handler.handle_event(_message("2", "first", "trigger", segments=segments), SESSION)
+    assert handler._group_msgs_since_reply["88888"] == 4
+    assert "88888" not in handler._group_last_chime
+    assert "88888" not in handler._group_other_last_trigger
+    accepted = True
+    assert await handler.handle_event(_message("2", "second", "trigger", segments=segments), SESSION)
+    assert handler._group_msgs_since_reply["88888"] == 0
+    assert handler._group_other_last_trigger["88888"] == handler._group_last_chime["88888"] == 123
 
 
 @pytest.mark.asyncio

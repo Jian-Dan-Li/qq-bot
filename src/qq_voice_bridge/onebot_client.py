@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Protocol
 import aiohttp
 
 from .config import BridgeConfig
+from .handlers import _event_chat_key
 from .models import ChatType, SessionState
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ class OneBotSendError(RuntimeError):
 
 
 class OneBotUncertainSendError(RuntimeError):
-    """Action frame was transmitted, but receipt timed out or WS closed before confirmation."""
+    """Action may have been transmitted without a confirmed receipt."""
 
 
 class OneBotTransport(Protocol):
@@ -69,7 +70,9 @@ class OneBotWSClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._max_event_tasks = max_event_tasks
+        self._max_chat_tasks = min(8, max(1, max_event_tasks // 2))
         self._event_tasks: set[asyncio.Task[None]] = set()
+        self._chat_task_counts: dict[tuple[str | None, str], int] = {}
         self._next_event_drop_warning = 0.0
         self._stop_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
@@ -242,9 +245,26 @@ class OneBotWSClient:
                 logger.warning("Dropping OneBot events: %d handlers in flight", self._max_event_tasks)
                 self._next_event_drop_warning = now + 5
             return
+        chat_key = _event_chat_key(payload)
+        key = (self._state.connection_id, chat_key) if chat_key is not None else None
+        if key is not None:
+            count = self._chat_task_counts.get(key, 0)
+            if count >= self._max_chat_tasks:
+                return
+            self._chat_task_counts[key] = count + 1
         task = asyncio.create_task(self._safe_dispatch_event(payload, self._state))
         self._event_tasks.add(task)
-        task.add_done_callback(self._event_tasks.discard)
+
+        def release(done: asyncio.Task[None]) -> None:
+            self._event_tasks.discard(done)
+            if key is not None:
+                remaining = self._chat_task_counts[key] - 1
+                if remaining:
+                    self._chat_task_counts[key] = remaining
+                else:
+                    del self._chat_task_counts[key]
+
+        task.add_done_callback(release)
 
     async def _cancel_event_tasks(self) -> None:
         tasks = tuple(self._event_tasks)
@@ -280,22 +300,29 @@ class OneBotWSClient:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[echo] = fut
         frame = {"action": action, "params": params, "echo": echo}
+        phase = "sending"
 
         try:
-            await ws.send_json(frame)
-        except Exception as exc:
-            self._pending.pop(echo, None)
-            raise OneBotSendError(f"Failed sending action {action}: {exc}") from exc
-
-        try:
-            response = await asyncio.wait_for(
-                fut, timeout=self._config.onebot_action_timeout_sec
-            )
-        except asyncio.TimeoutError as exc:
-            self._pending.pop(echo, None)
+            async with asyncio.timeout(self._config.onebot_action_timeout_sec):
+                try:
+                    await ws.send_json(frame)
+                except TimeoutError:
+                    raise
+                except Exception as exc:
+                    raise OneBotSendError(f"Failed sending action {action}: {exc}") from exc
+                phase = "waiting for receipt of"
+                response = await fut
+        except TimeoutError as exc:
             raise OneBotUncertainSendError(
-                f"Timed out waiting for receipt of action {action} (echo={echo})."
+                f"Timed out {phase} action {action} (echo={echo})."
             ) from exc
+        finally:
+            self._pending.pop(echo, None)
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                # A disconnect can fail the future while send_json is still blocked.
+                fut.exception()
 
         status = str(response.get("status", "")).lower()
         retcode = response.get("retcode")

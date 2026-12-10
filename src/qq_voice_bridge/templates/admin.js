@@ -9,6 +9,9 @@ let rejectedToken = null;
 let statusRequest = null;
 let memoryRequest = null;
 let tokenTimer;
+let pollTimer = null;
+let authGeneration = 0;
+let authController = new AbortController();
 let previewRequest = null;
 let previewObserver = null;
 const previewURLs = new Set();
@@ -113,34 +116,51 @@ function syncStoredToken() {
     writeToken("localStorage", "");
     writeToken("sessionStorage", token);
   }
+  rememberedToken = readToken("localStorage");
 }
 
-const rememberedToken = readToken("localStorage");
-const savedToken = rememberedToken || readToken("sessionStorage");
+let rememberedToken = readToken("localStorage");
 rememberDevice.checked = Boolean(rememberedToken);
-if (savedToken) tokenInput.value = savedToken;
+tokenInput.value = rememberedToken || readToken("sessionStorage");
 rememberDevice.addEventListener("change", syncStoredToken);
 tokenInput.addEventListener("input", () => {
   syncStoredToken();
-  statusRequest?.abort();
   rejectedToken = null;
   const token = tokenInput.value.trim();
   showUnauthenticated(token ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
-  clearTimeout(tokenTimer);
   if (token) tokenTimer = setTimeout(() => loadStatus(true), 350);
 });
 clearTokenBtn.addEventListener("click", () => {
-  clearTimeout(tokenTimer);
-  statusRequest?.abort();
-  statusRequest = null;
   rejectedToken = null;
   tokenInput.value = "";
   rememberDevice.checked = false;
   const clearedLocal = writeToken("localStorage", "");
+  rememberedToken = "";
   const clearedSession = writeToken("sessionStorage", "");
   showUnauthenticated(clearedLocal && clearedSession
     ? "已退出并清除本机保存的凭据。"
     : "已退出，但浏览器限制了存储访问，无法确认本机保存的凭据已清除。");
+});
+
+function syncSharedLogout(changedToken) {
+  if (!tokenInput.value) return false;
+  const shared = readToken("localStorage");
+  if (shared === rememberedToken && (changedToken === undefined || changedToken === rememberedToken)) {
+    return false;
+  }
+  rememberedToken = "";
+  rejectedToken = null;
+  tokenInput.value = "";
+  rememberDevice.checked = false;
+  writeToken("sessionStorage", "");
+  showUnauthenticated("其他标签页已更改保存的凭据，请重新输入管理 Token。");
+  return true;
+}
+
+window.addEventListener("storage", event => {
+  if (event.storageArea === window.localStorage && (event.key === tokenStorageKey || event.key === null)) {
+    syncSharedLogout(event.newValue?.trim() || "");
+  }
 });
 
 const personaInput = document.getElementById("personaInput");
@@ -228,6 +248,14 @@ function updateActionButtons() {
 }
 
 function showUnauthenticated(message) {
+  authGeneration += 1;
+  authController.abort();
+  authController = new AbortController();
+  clearTimeout(tokenTimer);
+  clearInterval(pollTimer);
+  pollTimer = null;
+  statusRequest?.abort();
+  statusRequest = null;
   diagnosticRequest?.abort();
   diagnosticRequest = null;
   diagnosticsBtn.textContent = "一键自检";
@@ -269,11 +297,13 @@ function showUnauthenticated(message) {
 }
 
 async function adminFetch(path, options = {}, token = tokenInput.value.trim()) {
+  const generation = authGeneration;
+  const signal = options.signal ?? authController.signal;
   const headers = new Headers(options.headers);
   headers.set("Authorization", "Bearer " + token);
   if (typeof options.body === "string") headers.set("Content-Type", "application/json");
-  const res = await fetch(path, { ...options, headers });
-  if (options.signal?.aborted || token !== tokenInput.value.trim()) {
+  const res = await fetch(path, { ...options, headers, signal, cache: "no-store" });
+  if (generation !== authGeneration || signal.aborted) {
     throw new DOMException("Request canceled", "AbortError");
   }
   if (res.status === 401 || res.status === 403) {
@@ -300,21 +330,24 @@ function shortTime(ts) {
 async function loadStatus(syncForms = false, force = false) {
   const token = tokenInput.value.trim();
   if (!token || token === rejectedToken || (statusRequest && !syncForms && !force)) return;
+  const generation = authGeneration;
+  if (pollTimer === null) pollTimer = setInterval(() => loadStatus(false), 3000);
   statusRequest?.abort();
   const controller = new AbortController();
   statusRequest = controller;
   try {
     const res = await adminFetch("/api/status", { signal: controller.signal }, token);
+    if (generation !== authGeneration || controller.signal.aborted) return;
     if (res.status === 401 || res.status === 403) return;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    if (controller.signal.aborted || token === rejectedToken) return;
+    if (generation !== authGeneration || controller.signal.aborted) return;
     const needsSync = syncForms || !authenticated;
     authenticated = true;
     showAuthMessage("");
     renderStatus(data, needsSync);
   } catch (error) {
-    if (!controller.signal.aborted && error.name !== "AbortError") {
+    if (generation === authGeneration && !controller.signal.aborted && error.name !== "AbortError") {
       showAuthMessage("暂时无法获取管理状态，稍后会自动重试。");
     }
   } finally {
@@ -334,6 +367,7 @@ function renderHealth(stats) {
 
 diagnosticsBtn.addEventListener("click", async () => {
   if (!authenticated || diagnosticRequest) return;
+  const generation = authGeneration;
   const controller = new AbortController();
   diagnosticRequest = controller;
   updateActionButtons();
@@ -341,24 +375,32 @@ diagnosticsBtn.addEventListener("click", async () => {
   diagnosticResults.textContent = "正在检查各项服务…";
   try {
     const res = await adminFetch("/api/diagnostics", { method: "POST", signal: controller.signal });
+    if (generation !== authGeneration || controller.signal.aborted) return;
     if (res.status === 429) {
       diagnosticResults.textContent = "自检过于频繁，请稍后再试。";
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const results = await res.json();
-    if (controller.signal.aborted) return;
+    if (generation !== authGeneration || controller.signal.aborted) return;
     const services = { onebot: "OneBot", primary: "主模型", fallback: "备用模型", tts: "TTS", storage: "存储" };
     const states = { ok: ["ok", "正常"], error: ["err", "异常"], skipped: ["warn", "跳过"], unconfigured: ["warn", "未配置"] };
     const badges = Object.entries(services).map(([key, label]) => {
       const result = results[key];
       const [style, status] = Object.hasOwn(states, result?.status) ? states[result.status] : ["warn", "未知"];
       const latency = Number.isFinite(result?.latency_ms) ? ` · ${result.latency_ms} ms` : "";
-      return element("span", "badge badge-" + style, `${label} · ${status}${latency}`);
+      const httpLabels = { 401: "未授权", 403: "禁止访问", 404: "端点不存在", 405: "服务可达" };
+      const code = result?.http_status;
+      const http = Number.isInteger(code)
+        ? ` · HTTP ${code}${code >= 500 ? " 服务端错误" : httpLabels[code] ? " " + httpLabels[code] : ""}`
+        : "";
+      return element("span", "badge badge-" + style, `${label} · ${status}${http}${latency}`);
     });
     diagnosticResults.replaceChildren(...badges);
   } catch {
-    if (!controller.signal.aborted) diagnosticResults.textContent = "诊断请求失败，请重试。";
+    if (generation === authGeneration && !controller.signal.aborted) {
+      diagnosticResults.textContent = "诊断请求失败，请重试。";
+    }
   } finally {
     if (diagnosticRequest === controller) {
       diagnosticRequest = null;
@@ -479,6 +521,7 @@ document.getElementById("refreshBtn").addEventListener("click", () => {
 });
 
 document.getElementById("saveModeBtn").addEventListener("click", async () => {
+  const generation = authGeneration;
   const msgEl = document.getElementById("saveMsg");
   msgEl.className = "msg";
   msgEl.textContent = "正在保存...";
@@ -494,7 +537,9 @@ document.getElementById("saveModeBtn").addEventListener("click", async () => {
         voice_language: voiceLangSelect.value,
       }),
     });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       selectModeUI(lastSavedMode);
       msgEl.className = "msg err";
@@ -506,6 +551,7 @@ document.getElementById("saveModeBtn").addEventListener("click", async () => {
     msgEl.textContent = `已保存账号 ${body.account_id} 为 ${MODE_LABELS[body.mode] || body.mode}（v${body.version}）`;
     await loadStatus(true);
   } catch (err) {
+    if (generation !== authGeneration) return;
     selectModeUI(lastSavedMode);
     msgEl.className = "msg err";
     msgEl.textContent = "请求异常：" + err;
@@ -513,6 +559,7 @@ document.getElementById("saveModeBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("savePersonaBtn").addEventListener("click", async () => {
+  const generation = authGeneration;
   const msgEl = document.getElementById("personaMsg");
   msgEl.className = "msg";
   msgEl.textContent = "正在保存人设...";
@@ -521,7 +568,9 @@ document.getElementById("savePersonaBtn").addEventListener("click", async () => 
       method: "POST",
       body: JSON.stringify({ persona: personaInput.value }),
     });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
@@ -531,6 +580,7 @@ document.getElementById("savePersonaBtn").addEventListener("click", async () => 
     msgEl.className = "msg ok";
     msgEl.textContent = "人设已保存，下一条回复生效。";
   } catch (err) {
+    if (generation !== authGeneration) return;
     msgEl.className = "msg err";
     msgEl.textContent = "请求异常：" + err;
   }
@@ -544,6 +594,7 @@ function updateMemoryButtons() {
 
 async function clearMemory(scope, target) {
   if (!authenticated || memoryRequest) return;
+  const generation = authGeneration;
   const request = new AbortController();
   memoryRequest = request;
   updateMemoryButtons();
@@ -556,8 +607,9 @@ async function clearMemory(scope, target) {
       signal: request.signal,
       body: JSON.stringify(scope),
     });
+    if (generation !== authGeneration || memoryRequest !== request) return;
     const body = await res.json();
-    if (memoryRequest !== request) return;
+    if (generation !== authGeneration || memoryRequest !== request) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `清空失败 (${res.status})：${body.error || "未知错误"}`;
@@ -567,7 +619,7 @@ async function clearMemory(scope, target) {
     msgEl.textContent = `已清空${target}的 ${body.cleared} 条历史消息。`;
     await loadStatus(false, true);
   } catch (error) {
-    if (memoryRequest !== request) return;
+    if (generation !== authGeneration || memoryRequest !== request) return;
     msgEl.className = "msg err";
     msgEl.textContent = "清空失败，请重试。";
   } finally {
@@ -602,11 +654,13 @@ function stickerPath(category, name) {
 }
 
 async function loadStickerPreview(el, item, signal) {
+  const generation = authGeneration;
   try {
     const res = await adminFetch(stickerPath(item.category, item.name), { signal });
+    if (generation !== authGeneration || signal.aborted) return;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
-    if (signal.aborted) return;
+    if (generation !== authGeneration || signal.aborted) return;
     const url = URL.createObjectURL(blob);
     previewURLs.add(url);
     const img = element("img");
@@ -621,7 +675,9 @@ async function loadStickerPreview(el, item, signal) {
     img.src = url;
     el.replaceWith(img);
   } catch (error) {
-    if (!signal.aborted && error.name !== "AbortError") el.textContent = "预览不可用";
+    if (generation === authGeneration && !signal.aborted && error.name !== "AbortError") {
+      el.textContent = "预览不可用";
+    }
   }
 }
 
@@ -680,6 +736,7 @@ function renderStickers() {
 }
 
 document.getElementById("saveStickerCfgBtn").addEventListener("click", async () => {
+  const generation = authGeneration;
   const msgEl = document.getElementById("stickerMsg");
   msgEl.className = "msg";
   msgEl.textContent = "正在保存表情包设置...";
@@ -691,7 +748,9 @@ document.getElementById("saveStickerCfgBtn").addEventListener("click", async () 
         prob: Number(stickerProbRange.value) / 100.0,
       }),
     });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
@@ -700,12 +759,14 @@ document.getElementById("saveStickerCfgBtn").addEventListener("click", async () 
     msgEl.className = "msg ok";
     msgEl.textContent = `已保存：${body.sticker_enabled ? "已启用" : "已关闭"}，概率 ${Math.round(body.sticker_prob * 100)}%`;
   } catch (err) {
+    if (generation !== authGeneration) return;
     msgEl.className = "msg err";
     msgEl.textContent = "请求异常：" + err;
   }
 });
 
 document.getElementById("uploadStickerBtn").addEventListener("click", async () => {
+  const generation = authGeneration;
   const msgEl = document.getElementById("stickerMsg");
   const input = document.getElementById("stickerFileInput");
   const cat = document.getElementById("stickerUploadCategory").value;
@@ -724,7 +785,9 @@ document.getElementById("uploadStickerBtn").addEventListener("click", async () =
       method: "POST",
       body: form,
     });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `上传失败 (${res.status})：${body.error || body.errors?.join("；") || "未知错误"}`;
@@ -739,17 +802,21 @@ document.getElementById("uploadStickerBtn").addEventListener("click", async () =
     msgEl.className = (body.uploaded && body.uploaded.length) ? "msg ok" : "msg err";
     msgEl.textContent = `已上传 ${(body.uploaded || []).length} 张到 ${cat}${errHint}`;
   } catch (err) {
+    if (generation !== authGeneration) return;
     msgEl.className = "msg err";
     msgEl.textContent = "上传异常：" + err;
   }
 });
 
 async function deleteSticker(cat, name) {
+  const generation = authGeneration;
   const msgEl = document.getElementById("stickerMsg");
   msgEl.className = "msg";
   try {
     const res = await adminFetch(stickerPath(cat, name), { method: "DELETE" });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `删除失败 (${res.status})：${body.error || "未知错误"}`;
@@ -761,18 +828,22 @@ async function deleteSticker(cat, name) {
     msgEl.className = "msg ok";
     msgEl.textContent = `已删除 ${name}`;
   } catch (error) {
+    if (generation !== authGeneration) return;
     msgEl.className = "msg err";
     msgEl.textContent = "删除失败，请重试。";
   }
 }
 
 async function sendDemo(text) {
+  const generation = authGeneration;
   const msgEl = document.getElementById("demoMsg");
   msgEl.className = "msg";
   msgEl.textContent = "发送模拟消息...";
   try {
     const res = await adminFetch("/api/demo/simulate", { method: "POST", body: JSON.stringify({ text }) });
+    if (generation !== authGeneration) return;
     const body = await res.json();
+    if (generation !== authGeneration) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `模拟失败 (${res.status})：${body.error || "未知错误"}`;
@@ -780,8 +851,11 @@ async function sendDemo(text) {
     }
     msgEl.className = "msg ok";
     msgEl.textContent = body.accepted ? `已入队处理：${text}` : `未触发：${text}`;
-    setTimeout(() => loadStatus(false), 500);
+    setTimeout(() => {
+      if (generation === authGeneration) loadStatus(false);
+    }, 500);
   } catch (error) {
+    if (generation !== authGeneration) return;
     msgEl.className = "msg err";
     msgEl.textContent = "发送失败，请重试。";
   }
@@ -804,9 +878,8 @@ window.addEventListener("pagehide", () => {
   clearStickerPreviews();
 });
 window.addEventListener("pageshow", event => {
-  if (event.persisted) loadStatus(true);
+  if (event.persisted && !syncSharedLogout()) loadStatus(true);
 });
 
-showUnauthenticated(savedToken ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
+showUnauthenticated(tokenInput.value ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
 loadStatus(true);
-setInterval(() => loadStatus(false), 3000);

@@ -10,6 +10,7 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import chain
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Protocol, Sequence
 from urllib.parse import urlparse
@@ -359,7 +360,11 @@ class GPTSoVITSClient:
             return self._external_client
         if self._owned_client is None:
             host = (urlparse(self._config.tts_url).hostname or "").lower()
-            is_local = host in {"127.0.0.1", "localhost", "::1"}
+            try:
+                address = ip_address(host)
+                is_local = (getattr(address, "ipv4_mapped", None) or address).is_loopback
+            except ValueError:
+                is_local = host.rstrip(".") == "localhost"
             self._owned_client = httpx.AsyncClient(
                 timeout=self._config.tts_timeout_sec,
                 trust_env=not is_local,

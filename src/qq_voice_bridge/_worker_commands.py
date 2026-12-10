@@ -72,7 +72,9 @@ async def handle_poke(
                     task.chat_type, task.target_id, task.sender_id
                 )
                 status, detail = "ok", f"target={task.sender_id}"
-            except (OneBotSendError, OneBotUncertainSendError) as exc:
+            except OneBotUncertainSendError as exc:
+                status, detail = "send_uncertain", str(exc)
+            except OneBotSendError as exc:
                 status, detail = "failed", str(exc)
             worker._record_log(
                 task,

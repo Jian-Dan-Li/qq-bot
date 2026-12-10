@@ -652,19 +652,21 @@ class BridgeWorker:
         ):
             at_user_id = task.sender_id
 
-        async with self._delivery_window():
-            valid, reason = self._is_task_still_valid(task, mode_version)
-            if not valid:
-                self._record_log(
-                    task,
-                    mode=mode,
-                    stage="pre_send_check",
-                    status="cancelled",
-                    start_ts=start_ts,
-                    detail=reason,
-                )
-                return False
-            try:
+        sending = False
+        try:
+            async with self._delivery_window():
+                valid, reason = self._is_task_still_valid(task, mode_version)
+                if not valid:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="pre_send_check",
+                        status="cancelled",
+                        start_ts=start_ts,
+                        detail=reason,
+                    )
+                    return False
+                sending = True
                 if at_user_id is not None:
                     receipt = await self._transport.send_text(
                         task.chat_type, task.target_id, text, at_user_id=at_user_id
@@ -674,26 +676,18 @@ class BridgeWorker:
                         task.chat_type, task.target_id, text
                     )
                 self._notify_sent_receipt(task, receipt, text)
-            except OneBotUncertainSendError as exc:
-                self._record_log(
-                    task,
-                    mode=mode,
-                    stage=stage,
-                    status="send_uncertain",
-                    start_ts=start_ts,
-                    detail=str(exc),
-                )
-                return False
-            except OneBotSendError as exc:
-                self._record_log(
-                    task,
-                    mode=mode,
-                    stage=stage,
-                    status="failed",
-                    start_ts=start_ts,
-                    detail=str(exc),
-                )
-                return False
+        except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
+            if isinstance(exc, DeliveryTimeout) and not sending:
+                raise
+            self._record_log(
+                task,
+                mode=mode,
+                stage=stage,
+                status="failed" if isinstance(exc, OneBotSendError) else "send_uncertain",
+                start_ts=start_ts,
+                detail=str(exc),
+            )
+            return False
 
         self._record_reply(task)
         at_note = ",@sender" if at_user_id else ""

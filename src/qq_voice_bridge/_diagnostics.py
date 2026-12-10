@@ -13,6 +13,26 @@ from .config import BridgeConfig
 from .llm_client import CloudLLMClient
 from .tts_client import GPTSoVITSClient
 
+_STORAGE_TIMEOUT_SECONDS = 10
+_local_checks: dict[tuple, asyncio.Task] = {}
+
+
+async def _local_check(check, *args):
+    key = (asyncio.get_running_loop(), check)
+    if key in _local_checks:
+        return {"status": "skipped", "reason": "check_in_progress"}
+    task = asyncio.create_task(asyncio.to_thread(check, *args))
+    _local_checks[key] = task
+
+    def release(done):
+        _local_checks.pop(key, None)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(release)
+    # The request deadline must not release the slot while the thread still runs.
+    return await asyncio.shield(task)
+
 
 async def _timed(check, timeout):
     start = monotonic()
@@ -54,20 +74,30 @@ async def _tts(config, enabled):
     if not config.tts_url:
         return {"status": "unconfigured"}
     timeout = min(config.tts_timeout_sec, 10)
+    tts = GPTSoVITSClient(config)
+
     async def check():
         url = urlsplit(config.tts_url)
         origin = url._replace(path="/", query="", fragment="").geturl()
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        client = await tts._client()
+        try:
             response = await client.head(origin)
-        return {"status_code": response.status_code}
+        finally:
+            await tts.close()
+        status = response.status_code
+        # The probe targets the service root. A method rejection still confirms reachability.
+        healthy = response.is_success or status == 405
+        return {"status": "ok" if healthy else "error", "http_status": status, "status_code": status}
 
-    async def emotion_count():
-        emotions = await asyncio.to_thread(GPTSoVITSClient(config).available_emotions)
-        return {"available_emotions": len(emotions)}
-
-    result, counts = await asyncio.gather(_timed(check, timeout), _timed(emotion_count, timeout))
+    result, counts = await asyncio.gather(
+        _timed(check, timeout), _timed(lambda: _local_check(_emotion_count, tts), timeout),
+    )
     result["available_emotions"] = counts.get("available_emotions")
     return result
+
+
+def _emotion_count(tts):
+    return {"available_emotions": len(tts.available_emotions())}
 
 
 def _storage(config):
@@ -95,7 +125,7 @@ async def run_diagnostics(
         _model(config, config.llm_model, include_llm and not demo_mode),
         _model(config, config.llm_fallback_model, include_llm and not demo_mode),
         _tts(config, include_tts and not demo_mode),
-        _timed(lambda: asyncio.to_thread(_storage, config), 10),
+        _timed(lambda: _local_check(_storage, config), _STORAGE_TIMEOUT_SECONDS),
     )
     if demo_mode:
         for probe in (primary, fallback, tts):

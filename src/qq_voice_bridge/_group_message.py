@@ -329,13 +329,13 @@ async def _handle_group_message(
             return False
         if command == "summary":
             return False
-        if command != "ping" and not handler._check_and_mark_group_cooldown(
+        if command != "ping" and not handler._check_group_cooldown(
             account_id, target_id, sender_id, is_vip, now
         ):
             return False
     elif is_keyword_hit:
         command, argument = ("chat", rich_text)
-        if not handler._check_and_mark_group_cooldown(
+        if not handler._check_group_cooldown(
             account_id, target_id, sender_id, is_vip, now
         ):
             return False
@@ -350,11 +350,6 @@ async def _handle_group_message(
         is_chime_in = True
         command, argument = ("chat", plain_text)
         ambient_snapshot = tuple(ambient_buf)
-        handler._group_other_last_trigger[target_id] = now
-
-    # Any group reply resets ambient chime-in counters so bot doesn't double-talk
-    handler._group_msgs_since_reply[target_id] = 0
-    handler._group_last_chime[target_id] = now
 
     voice_emotion = ""
     if command == "say":
@@ -392,7 +387,16 @@ async def _handle_group_message(
         ambient_context=ambient_snapshot,
         enqueued_monotonic=now,
     )
-    return await handler._enqueue(task)
+    if not await handler._enqueue(task):
+        return False
+    committed_at = handler._clock()
+    if is_chime_in or (not is_vip and command != "ping" and handler._config.group_other_cooldown_sec > 0):
+        handler._group_other_last_trigger[target_id] = committed_at
+    elif is_vip and command != "ping" and handler._config.group_cooldown_sec > 0:
+        handler._group_vip_last_trigger[target_id] = committed_at
+    handler._group_msgs_since_reply[target_id] = 0
+    handler._group_last_chime[target_id] = committed_at
+    return True
 
 
 def _record_group_speaker(handler: MessageHandler, group_id: str, sender_id: str, now: float) -> None:
@@ -433,7 +437,7 @@ def should_at_in_group(
     return False
 
 
-def _check_and_mark_group_cooldown(
+def _check_group_cooldown(
     handler: MessageHandler,
     account_id: str,
     group_id: str,
@@ -456,7 +460,6 @@ def _check_and_mark_group_cooldown(
             if handler._on_skip is not None:
                 handler._on_skip(account_id, f"group:{group_id}", "cooldown", detail)
             return False
-        tracker[group_id] = now
     return True
 
 

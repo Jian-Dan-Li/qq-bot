@@ -5,8 +5,12 @@ import asyncio
 import importlib.util
 import re
 import runpy
+import shutil
+import subprocess
+import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from aiohttp import FormData
@@ -844,3 +848,113 @@ async def test_tts_diagnostic_failure(config, monkeypatch, timeout):
     assert result["available_emotions"] == 0
     assert "private" not in result["error"]
     assert result["latency_ms"] >= 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 401, 403, 404, 502])
+async def test_tts_probe_uses_runtime_proxy_policy_and_classifies_http(config, monkeypatch, status):
+    import httpx
+    from qq_voice_bridge import _diagnostics as diagnostics
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:8080")
+
+    async def head(client, url):
+        assert not client.trust_env
+        assert url == "http://127.0.0.2:9880/"
+        return httpx.Response(status, text="private response")
+
+    monkeypatch.setattr(httpx.AsyncClient, "head", head)
+    result = await diagnostics._tts(replace(config, tts_url="http://127.0.0.2:9880/tts?token=secret"), True)
+    assert result["status"] == ("ok" if status == 200 else "error")
+    assert result["http_status"] == status
+    assert "secret" not in str(result) and "private" not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["http://localhost/healthz", "http://foreign.test/healthz", "//foreign.test/healthz"])
+async def test_admin_rejects_absolute_and_authority_targets(admin_parts, target):
+    admin, _, _ = admin_parts
+    async with TestServer(admin.app) as server:
+        reader, writer = await asyncio.open_connection(server.host, server.port)
+        try:
+            writer.write(f"GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+            await writer.drain()
+            assert (await asyncio.wait_for(reader.readline(), 2)).startswith(b"HTTP/1.1 403 ")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers, body, status", [
+    (b"Content-Length: 25\r\n", b"{", 408),
+    (b"Content-Length: 10000\r\n", b"", 413),
+    (b"Transfer-Encoding: chunked\r\n", b"2000\r\n" + b"x" * 8192 + b"\r\n", 413),
+], ids=["timeout", "content-length", "chunked"])
+async def test_diagnostics_bounds_unfinished_request_body(admin_parts, monkeypatch, headers, body, status):
+    admin, _, _ = admin_parts
+    monkeypatch.setattr(admin_server, "_DIAGNOSTICS_READ_TIMEOUT_SECONDS", 0.05, raising=False)
+    async with TestServer(admin.app) as server:
+        reader, writer = await asyncio.open_connection(server.host, server.port)
+        try:
+            writer.write(b"POST /api/diagnostics HTTP/1.1\r\nHost: localhost\r\n"
+                         b"Authorization: Bearer secret-token\r\n" + headers + b"\r\n" + body)
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.read(), 2)
+            assert reply.startswith(f"HTTP/1.1 {status} ".encode())
+            assert b"connection: close\r\n" in reply.lower()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_local_checks_do_not_stack_after_timeout(config, monkeypatch):
+    import httpx
+    from qq_voice_bridge import _diagnostics as diagnostics
+
+    release = threading.Event()
+    attempts = []
+
+    def slow_check(name, result):
+        attempts.append(name)
+        release.wait(5)
+        return result
+
+    async def head(url):
+        return httpx.Response(200)
+
+    async def fake_client(_self):
+        return SimpleNamespace(head=head)
+
+    monkeypatch.setattr(diagnostics.GPTSoVITSClient, "_client", fake_client)
+    monkeypatch.setattr(diagnostics, "_STORAGE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(diagnostics, "_storage", lambda _: slow_check("storage", {}))
+    monkeypatch.setattr(diagnostics.GPTSoVITSClient, "available_emotions",
+                        lambda _: slow_check("emotions", ["normal"]))
+    config = replace(config, tts_timeout_sec=0.1)
+
+    async def probe():
+        return await diagnostics.run_diagnostics(config, {}, include_llm=False, include_tts=True)
+
+    try:
+        first = await probe()
+        assert first["storage"]["status"] == "error"
+        assert first["tts"]["available_emotions"] is None
+        second = await probe()
+        assert second["storage"]["status"] == "skipped"
+        assert second["tts"]["available_emotions"] is None
+        assert sorted(attempts) == ["emotions", "storage"]
+    finally:
+        release.set()
+        await asyncio.gather(*diagnostics._local_checks.values())
+    third = await probe()
+    assert third["storage"]["status"] == "ok"
+    assert third["tts"]["available_emotions"] == 1
+
+
+def test_admin_script_authentication_lifecycle():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for the admin script behavior test")
+    subprocess.run([node, str(Path(__file__).with_name("test_admin_js.cjs"))], check=True, timeout=10)
