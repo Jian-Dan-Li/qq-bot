@@ -185,3 +185,22 @@ def test_invalid_config_raises_value_error(monkeypatch, name, value, message):
 def test_unsupported_provider_has_no_active_key():
     with pytest.raises(ValueError, match="Unsupported LLM_PROVIDER"):
         BridgeConfig(llm_provider="unsupported").active_llm_api_key()
+
+
+def test_admin_allowed_hosts_normalizes_entries(monkeypatch):
+    monkeypatch.setenv("ADMIN_ALLOWED_HOSTS", " Phone.Example ,phone.example, 192.0.2.1, [2001:DB8::1],::1")
+    assert BridgeConfig.from_env().admin_allowed_hosts == {
+        "phone.example", "192.0.2.1", "2001:db8::1", "::1",
+    }
+
+
+@pytest.mark.parametrize("entry", [
+    "*", "*.example", "admin.example:443", "https://admin.example", "admin.example/path",
+    "a\tb", "trailing,", "a,,b", "a" * 64, "end-.test",
+    "a b", "foo..test", "-admin.test", "user@admin.test", "999.0.2.1",
+    "[::1]:443", "[example]", "fe80::1%eth0",
+])
+def test_admin_allowed_hosts_rejects_invalid_entries(monkeypatch, entry):
+    monkeypatch.setenv("ADMIN_ALLOWED_HOSTS", f"valid.test,{entry}")
+    with pytest.raises(ValueError, match="ADMIN_ALLOWED_HOSTS"):
+        BridgeConfig.from_env()

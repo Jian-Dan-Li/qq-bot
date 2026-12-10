@@ -7,6 +7,7 @@ let lastStickerKey = "";
 let authenticated = false;
 let rejectedToken = null;
 let statusRequest = null;
+let memoryRequest = null;
 let tokenTimer;
 let previewRequest = null;
 let previewObserver = null;
@@ -173,6 +174,7 @@ function updateActionButtons() {
 }
 
 function showUnauthenticated(message) {
+  memoryRequest = null;
   authenticated = false;
   displayedAccountId = null;
   lastSavedMode = "text";
@@ -233,9 +235,9 @@ function shortTime(ts) {
   return m ? m[1] : raw.slice(0, 8);
 }
 
-async function loadStatus(syncForms = false) {
+async function loadStatus(syncForms = false, force = false) {
   const token = tokenInput.value.trim();
-  if (!token || token === rejectedToken || (statusRequest && !syncForms)) return;
+  if (!token || token === rejectedToken || (statusRequest && !syncForms && !force)) return;
   statusRequest?.abort();
   const controller = new AbortController();
   statusRequest = controller;
@@ -309,13 +311,21 @@ function renderStatus(data, syncForms) {
   updateActionButtons();
 
   const mems = data.memories || [];
-  const memoryRows = mems.map(m => tableRow([
-    element("code", "", m.account_id), element("code", "", m.chat_key),
-    `${m.turns} 轮 (${m.messages} 条)`, m.last_timestamp, m.last_preview,
-    actionButton("danger small", "清空", () => clearMemory({ account_id: m.account_id, chat_key: m.chat_key })),
-  ]));
+  const memoryRows = mems.map(m => {
+    const session = element("div", "memory-session");
+    session.append(element("code", "", m.chat_key), element("span", "meta", `账号 ${m.account_id}`));
+    const actions = element("div", "memory-actions");
+    const target = `账号 ${m.account_id} 的会话 ${m.chat_key}`;
+    actions.append(element("span", "", `${m.messages} 条 / ${m.turns} 轮`), actionButton("danger small", "清空会话", () => {
+      if (!memoryRequest && window.confirm(`确认清空${target}的 ${m.messages} 条历史消息（${m.turns} 轮）？`)) {
+        clearMemory({ account_id: m.account_id, chat_key: m.chat_key }, target);
+      }
+    }));
+    return tableRow([session, actions, m.last_timestamp, m.last_preview]);
+  });
   document.getElementById("memoryBody").replaceChildren(...(memoryRows.length
-    ? memoryRows : [emptyRow(6, "暂无活跃对话记忆")]));
+    ? memoryRows : [emptyRow(4, "暂无活跃对话记忆")]));
+  updateMemoryButtons();
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
@@ -415,31 +425,49 @@ document.getElementById("savePersonaBtn").addEventListener("click", async () => 
   }
 });
 
-async function clearMemory(scope) {
+function updateMemoryButtons() {
+  for (const button of document.querySelectorAll("#sec-memory button")) {
+    button.disabled = !authenticated || Boolean(memoryRequest);
+  }
+}
+
+async function clearMemory(scope, target) {
+  if (!authenticated || memoryRequest) return;
+  const request = {};
+  memoryRequest = request;
+  updateMemoryButtons();
   const msgEl = document.getElementById("memoryMsg");
   msgEl.className = "msg";
+  msgEl.textContent = `正在清空${target}的历史消息…`;
   try {
     const res = await adminFetch("/api/memory/clear", {
       method: "POST",
       body: JSON.stringify(scope),
     });
     const body = await res.json();
+    if (memoryRequest !== request) return;
     if (!res.ok) {
       msgEl.className = "msg err";
       msgEl.textContent = `清空失败 (${res.status})：${body.error || "未知错误"}`;
       return;
     }
     msgEl.className = "msg ok";
-    msgEl.textContent = `已清空 ${body.cleared} 条历史消息。`;
-    await loadStatus(false);
+    msgEl.textContent = `已清空${target}的 ${body.cleared} 条历史消息。`;
+    await loadStatus(false, true);
   } catch (error) {
+    if (memoryRequest !== request) return;
     msgEl.className = "msg err";
     msgEl.textContent = "清空失败，请重试。";
+  } finally {
+    if (memoryRequest === request) {
+      memoryRequest = null;
+      updateMemoryButtons();
+    }
   }
 }
 
 document.getElementById("clearAllMemoryBtn").addEventListener("click", () => {
-  if (window.confirm("确认清空所有账号的对话记忆？")) clearMemory({ scope: "all", confirm: true });
+  if (window.confirm("确认清空所有账号的对话记忆？")) clearMemory({ scope: "all", confirm: true }, "所有账号");
 });
 
 const stickerProbRange = document.getElementById("stickerProbRange");

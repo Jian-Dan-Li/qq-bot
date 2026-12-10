@@ -68,6 +68,7 @@ python -m venv .venv
 | `LLM_PROVIDER`、`LLM_MODEL`、对应的 `*_API_KEY` | 选择供应商并填写凭据。模型留空时分别使用 `gemini-2.5-flash`、`gpt-4o-mini` 或 `deepseek-chat`。可通过 `GEMINI_BASE_URL` 与 `CF_AIG_TOKEN` 接入启用鉴权的 Cloudflare AI Gateway。 |
 | `TTS_URL`、`TTS_REF_AUDIO`、`TTS_REF_TEXT` | 使用语音时配置合成接口与参考音。参考音路径由实际运行 GPT-SoVITS 的主机解析。多情绪参考音可按 [voice_refs.example.json](voice_refs.example.json) 配置到 `TTS_EMOTION_REFS_FILE`，支持热加载。 |
 | `ADMIN_HOST`、`ADMIN_PORT`、`ADMIN_TOKEN` | 管理台的回环监听地址、端口和自定义随机凭据。 |
+| `ADMIN_ALLOWED_HOSTS` | 额外允许的 HTTP Host，默认留空。多个精确主机名或 IP 地址用逗号分隔，省略协议、端口和路径。 |
 | `GROUP_SUMMARY_*`、`GROUP_REPEAT_*`、`STICKER_*` | 群聊总结、+1 复读和表情包各有启用开关及独立限制，默认值见模板。 |
 
 ```powershell
@@ -85,6 +86,15 @@ python -m venv .venv
 默认在本机回环地址 `http://127.0.0.1:8787` 打开。服务限制在 `127.0.0.1`、`localhost` 或 `::1` 监听并校验请求的 `Host`。网页与静态资源可直接加载，`/healthz` 提供进程健康状态和发布标识。
 
 在页面中输入 `ADMIN_TOKEN` 才能查看运行状态、编辑设置、管理记忆或访问表情包。页面将凭据保存在当前标签页的 `sessionStorage`，通过 `Authorization: Bearer <管理凭据>` 发送。API 也接受 `X-Admin-Token` 请求头。凭据未配置时管理 API 返回 403，凭据缺失或不匹配时返回 401。API 响应设置 `Cache-Control: no-store`。管理页的 CSP 将脚本和样式限制为同源资源，并禁止页面被嵌入。
+
+#### 手机通过 Tailscale Serve 接入
+
+1. 将桥接主机和手机接入同一 tailnet，启用 MagicDNS 与 HTTPS，并确认手机有访问主机 HTTPS 端口的权限。
+2. 管理台使用 `ADMIN_HOST=127.0.0.1` 并配置随机 `ADMIN_TOKEN`。在主机执行 `tailscale serve --bg http://127.0.0.1:8787`。如已调整 `ADMIN_PORT`，将命令中的端口改为实际值。
+3. 从 `tailscale serve status` 显示的 HTTPS 地址复制完整主机名，例如 `bot.example-tailnet.ts.net`。设置 `ADMIN_ALLOWED_HOSTS=bot.example-tailnet.ts.net` 后重启桥接。
+4. 在手机浏览器打开该 HTTPS 地址，在管理页输入凭据。iOS Safari 可从分享菜单选择“添加到主屏幕”，Android 可从浏览器菜单选择“添加到主屏幕”或“安装应用”。
+
+Serve 通过 tailnet 转发请求。管理页、图标及静态应用清单 `/manifest.json` 允许匿名读取，管理 API 继续校验凭据。更多命令见 [Tailscale Serve 官方文档](https://tailscale.com/docs/reference/tailscale-cli/serve)。
 
 ## Linux 托管
 

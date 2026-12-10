@@ -3,6 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#D5DBFA" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml">
   <title>QQ Voice Bridge 管理台</title>
   <link rel="stylesheet" href="/assets/admin.css">
   <script src="/assets/admin.js" defer></script>
@@ -231,14 +236,14 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>账号</th><th>会话</th><th>轮数</th><th>最后活跃</th><th>最近预览</th><th>操作</th></tr>
+              <tr><th>会话 / 账号</th><th>对话记忆</th><th>最后活跃</th><th>最近预览</th></tr>
             </thead>
             <tbody id="memoryBody">
-              <tr><td colspan="6" class="meta">暂无活跃对话记忆</td></tr>
+              <tr><td colspan="4" class="meta">暂无活跃对话记忆</td></tr>
             </tbody>
           </table>
         </div>
-        <div class="msg" id="memoryMsg"></div>
+        <div class="msg" id="memoryMsg" role="status"></div>
       </section>
     </main>
 

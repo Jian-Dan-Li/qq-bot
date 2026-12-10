@@ -1,10 +1,41 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+
+def normalize_admin_hostname(host: str) -> str:
+    """Return the canonical spelling of a DNS hostname or IP literal."""
+    if not host.isascii() or "%" in host:
+        raise ValueError("Invalid hostname")
+    if host.startswith("[") and host.endswith("]"):
+        return str(IPv6Address(host[1:-1]))
+    if ":" in host:
+        return str(IPv6Address(host))
+    if re.fullmatch(r"[0-9.]+", host):
+        return str(IPv4Address(host))
+    host = host.lower()
+    labels = host.removesuffix(".")
+    if len(labels) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in labels.split(".")
+    ):
+        raise ValueError("Invalid hostname")
+    return host
+
+
+def _parse_admin_allowed_hosts(raw: str | None) -> frozenset[str]:
+    if not raw or not raw.strip():
+        return frozenset()
+    try:
+        return frozenset(normalize_admin_hostname(item.strip()) for item in raw.split(","))
+    except ValueError as exc:
+        raise ValueError("ADMIN_ALLOWED_HOSTS requires exact hostnames or IP addresses") from exc
 
 
 def _parse_id_set(raw: str | None) -> frozenset[str]:
@@ -149,6 +180,7 @@ class BridgeConfig:
     admin_host: str = "127.0.0.1"
     admin_port: int = 8787
     admin_token: str = ""
+    admin_allowed_hosts: frozenset[str] = field(default_factory=frozenset)
 
     def effective_group_vip_qq(self) -> frozenset[str]:
         return self.allowed_private_qq | self.group_vip_qq
@@ -330,6 +362,7 @@ class BridgeConfig:
             admin_host=os.getenv("ADMIN_HOST", "127.0.0.1").strip() or "127.0.0.1",
             admin_port=_parse_int(os.getenv("ADMIN_PORT"), 8787, minimum=1),
             admin_token=os.getenv("ADMIN_TOKEN", "").strip(),
+            admin_allowed_hosts=_parse_admin_allowed_hosts(os.getenv("ADMIN_ALLOWED_HOSTS")),
         )
         cfg.validate()
         return cfg

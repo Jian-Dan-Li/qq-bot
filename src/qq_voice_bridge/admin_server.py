@@ -13,7 +13,7 @@ from uuid import uuid4
 from aiohttp import BodyPartReader, MultipartReader, StreamReader, web
 from aiohttp.http_exceptions import BadHttpMessage
 
-from .config import BridgeConfig
+from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
 from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore
@@ -40,8 +40,14 @@ _ADMIN_CSP = (
 _HOST_PATTERN = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", re.ASCII)
 _MAX_REQUEST_BYTES = 20 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
+_UPLOAD_READ_TIMEOUT_SECONDS = 60
 _MAX_UPLOAD_FILES = 10
 _MAX_CATEGORY_BYTES = 128
+
+_APP_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
+<rect width="64" height="64" rx="14" fill="#5346A8"/>
+<path d="M14 28v8m9-17v26m9-33v40m9-33v26m9-17v8"
+ stroke="#FFF" stroke-width="5" stroke-linecap="round"/></svg>"""
 
 
 def _read_admin_asset(filename: str) -> str:
@@ -150,10 +156,7 @@ class AdminServer:
         self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
         self._demo_messages = demo_messages
-        admin_host = config.admin_host.lower()
-        if ":" in admin_host and not admin_host.startswith("["):
-            admin_host = f"[{admin_host}]"
-        self._allowed_hosts = {"127.0.0.1", "localhost", "[::1]", admin_host}
+        self._allowed_hosts = {"127.0.0.1", "localhost", "::1", *config.admin_allowed_hosts}
         self._upload_slots = asyncio.Semaphore(2)
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -171,6 +174,8 @@ class AdminServer:
         )
         app.on_response_prepare.append(self._set_response_headers)
         app.router.add_get("/", self._handle_index)
+        app.router.add_get("/manifest.json", self._handle_manifest)
+        app.router.add_get("/assets/app-icon.svg", self._handle_app_icon)
         app.router.add_get("/healthz", self._handle_healthz)
         for path in self._admin_assets:
             app.router.add_get(path, self._handle_asset)
@@ -207,10 +212,16 @@ class AdminServer:
         self, request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
         hosts = request.headers.getall("Host", [])
-        host = _HOST_PATTERN.fullmatch(hosts[0].lower()) if len(hosts) == 1 else None
+        host = None
+        if len(hosts) == 1 and hosts[0].isascii():
+            host = _HOST_PATTERN.fullmatch(hosts[0].lower())
+        try:
+            hostname = normalize_admin_hostname(host[1]) if host else None
+        except ValueError:
+            hostname = None
         if (
             host is None
-            or host[1] not in self._allowed_hosts
+            or hostname not in self._allowed_hosts
             or (host[2] is not None and not 1 <= int(host[2]) <= 65535)
         ):
             return web.json_response({"error": "Host 不在允许范围内。"}, status=403)
@@ -219,7 +230,7 @@ class AdminServer:
     async def _set_response_headers(self, request: web.Request, response: web.StreamResponse) -> None:
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
-        if request.path == "/" or request.path in self._admin_assets:
+        if request.path in {"/", "/manifest.json", "/assets/app-icon.svg"} or request.path in self._admin_assets:
             response.headers["X-Content-Type-Options"] = "nosniff"
         if request.path == "/":
             response.headers["Content-Security-Policy"] = _ADMIN_CSP
@@ -272,6 +283,22 @@ class AdminServer:
 
     async def _handle_index(self, request: web.Request) -> web.Response:
         return web.Response(text=self._admin_html, content_type="text/html", charset="utf-8")
+
+    async def _handle_manifest(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            "name": "QQ Voice Bridge 管理台",
+            "short_name": "QQ 管理台",
+            "lang": "zh-CN",
+            "start_url": "/",
+            "scope": "/",
+            "display": "standalone",
+            "theme_color": "#D5DBFA",
+            "background_color": "#F5F6FB",
+            "icons": [{"src": "/assets/app-icon.svg", "sizes": "any", "type": "image/svg+xml"}],
+        }, content_type="application/manifest+json")
+
+    async def _handle_app_icon(self, request: web.Request) -> web.Response:
+        return web.Response(text=_APP_ICON, content_type="image/svg+xml")
 
     async def _handle_asset(self, request: web.Request) -> web.Response:
         content_type, content = self._admin_assets[request.path]
@@ -470,20 +497,35 @@ class AdminServer:
 
         async with self._upload_slots:
             try:
-                category, pending_files = await self._read_sticker_upload(request)
+                category, pending_files = await asyncio.wait_for(
+                    self._read_sticker_upload(request), timeout=_UPLOAD_READ_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                pass  # Release the slot before writing the timeout response.
             except web.HTTPRequestEntityTooLarge as exc:
                 return self._reject_upload(exc.text, 413)
             except (AssertionError, BadHttpMessage, KeyError, RuntimeError, ValueError):
                 return self._reject_upload("无效的 multipart 上传请求。", 400)
 
-            if category not in STICKER_CATEGORIES:
-                return web.json_response(
-                    {"error": f"无效的表情包分类：{category!r}"}, status=400
-                )
-            if not pending_files:
-                return web.json_response({"error": "未收到任何图片文件。"}, status=400)
+            else:
+                if category not in STICKER_CATEGORIES:
+                    return web.json_response(
+                        {"error": f"无效的表情包分类：{category!r}"}, status=400
+                    )
+                if not pending_files:
+                    return web.json_response({"error": "未收到任何图片文件。"}, status=400)
+                return await asyncio.to_thread(self._save_sticker_upload, category, pending_files)
 
-            return await asyncio.to_thread(self._save_sticker_upload, category, pending_files)
+        # Send the 408 before closing, without lingering to drain the unfinished body.
+        response = self._reject_upload("上传超时，请重试。", 408)
+        transport = request.transport
+        try:
+            await response.prepare(request)
+            await response.write_eof()
+        finally:
+            if transport is not None:
+                transport.close()
+        return response
 
     @staticmethod
     def _reject_upload(message: str, status: int) -> web.Response:

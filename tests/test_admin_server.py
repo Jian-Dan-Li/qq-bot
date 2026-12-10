@@ -73,7 +73,7 @@ def config(tmp_path: Path) -> BridgeConfig:
         stickers_dir=tmp_path / "stickers",
         tts_emotion_refs_file=tmp_path / "voice_refs.json",
         admin_token="secret-token",
-        admin_host="admin.example.test",
+        admin_allowed_hosts=frozenset({"admin.example.test", "2001:db8::7", "100.64.0.7"}),
     )
 
 
@@ -231,7 +231,7 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert resp.charset == "utf-8"
         csp = resp.headers["Content-Security-Policy"]
         for directive in (
-            "default-src 'self'", "script-src 'self'", "img-src 'self' blob: data:",
+            "default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self' blob: data:",
             "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
         ):
             assert directive in csp.split("; ")
@@ -240,6 +240,9 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert resp.headers["Referrer-Policy"] == "no-referrer"
         body = await resp.text()
         assert body == ADMIN_HTML
+        assert '<link rel="manifest" href="/manifest.json">' in body
+        assert 'name="theme-color"' in body and 'name="apple-mobile-web-app-capable"' in body
+        assert not re.search(r"<style\b|\sstyle\s*=", body, re.I)
         for element_id in (
             'id="adminToken"',
             'id="saveModeBtn"',
@@ -260,6 +263,9 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert script.content_type in {"text/javascript", "application/javascript"}
         assert script.headers["X-Content-Type-Options"] == "nosniff"
         js = await script.text()
+        assert 'id="memoryMsg" role="status"' in body
+        assert "window.confirm(" in js
+        assert "clearMemory({ account_id: m.account_id, chat_key: m.chat_key }" in js
         assert not re.search(r"\b(?:onclick|innerHTML|insertAdjacentHTML)\b|unpkg\.com", js, re.I)
         assert "createObjectURL" in js and "revokeObjectURL" in js
         assert '<link rel="stylesheet" href="/assets/admin.css">' in body
@@ -267,11 +273,15 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert stylesheet.status == 200
         assert stylesheet.content_type == "text/css"
         assert stylesheet.headers["X-Content-Type-Options"] == "nosniff"
+        css = await stylesheet.text()
+        assert "min-height: 44px" in css
+        assert "gradient(" not in css
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("host", [
-    "unknown.test", "localhost.evil.test", "localhost@127.0.0.1", "127.0.0.1:65536",
+    "unknown.test", "admin.example.test.evil", "admin.example.test:0", "[2001:db8::8]",
+    "localhost.evil.test", "localhost@127.0.0.1", "127.0.0.1:65536",
     "localhost:", "localhost:abc", "::1", "[::1]:-1", "localhost, 127.0.0.1",
 ])
 async def test_admin_rejects_invalid_host(admin_parts, host: str) -> None:
@@ -281,6 +291,30 @@ async def test_admin_rejects_invalid_host(admin_parts, host: str) -> None:
         assert response.status == 403
         response = await client.get("/", headers=[("Host", "localhost"), ("Host", host)])
         assert response.status == 403
+
+
+@pytest.mark.asyncio
+async def test_manifest_and_api_through_allowed_hosts(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    async with TestClient(TestServer(admin.app)) as client:
+        for host in ("ADMIN.EXAMPLE.TEST:443", "[2001:0db8::7]:443", "100.64.0.7"):
+            headers = {"Host": host}
+            response = await client.get("/manifest.json", headers=headers)
+            assert response.status == 200
+            assert response.content_type == "application/manifest+json"
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+            manifest = await response.json()
+            assert set(manifest) == {
+                "name", "short_name", "lang", "start_url", "scope", "display",
+                "theme_color", "background_color", "icons",
+            }
+            assert manifest["start_url"] == manifest["scope"] == "/"
+            assert manifest["display"] == "standalone"
+            icon = await client.get(manifest["icons"][0]["src"], headers=headers)
+            assert icon.status == 200 and icon.content_type == "image/svg+xml"
+            assert (await client.get("/api/status", headers=headers)).status == 401
+            assert (await client.get("/api/status", headers={**headers, **AUTH})).status == 200
+        assert (await client.get("/manifest.json", headers={"Host": "unknown.test"})).status == 403
 
 
 @pytest.mark.asyncio
@@ -364,6 +398,11 @@ async def test_clear_memory_explicit_scopes_and_size_limit(admin_parts) -> None:
             response = await client.post("/api/memory/clear", json=payload, headers=AUTH)
             assert response.status == 200
             assert await response.json() == {"cleared": 2}
+            if "chat_key" in payload:
+                status = await (await client.get("/api/status", headers=AUTH)).json()
+                assert {(r["account_id"], r["chat_key"], r["messages"]) for r in status["memories"]} == {
+                    ("123", "private:43", 2), ("456", "private:42", 2),
+                }
     assert worker.memory.summary() == []
 
 
@@ -403,6 +442,54 @@ async def test_upload_rejects_file_request_and_count_limits(admin_parts, file_si
         assert response.headers["Cache-Control"] == "no-store"
         await response.read()
     assert store.summary()["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_timeout_closes_socket_while_client_body_is_unfinished(admin_parts, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    monkeypatch.setattr(admin_server, "_UPLOAD_READ_TIMEOUT_SECONDS", 0.1)
+    async with TestServer(admin.app) as server:
+        reader, writer = await asyncio.open_connection(server.host, server.port)
+        try:
+            writer.write(
+                b"POST /api/stickers/upload HTTP/1.1\r\nHost: localhost\r\n"
+                b"Authorization: Bearer secret-token\r\nContent-Length: 1024\r\n"
+                b"Content-Type: multipart/form-data; boundary=demo\r\n\r\n--demo\r\n"
+            )
+            await writer.drain()
+            # read() waits for EOF, even after receiving the full response body.
+            reply = await asyncio.wait_for(reader.read(), timeout=2)
+            assert reply.startswith(b"HTTP/1.1 408 ")
+            assert b"connection: close\r\n" in reply.lower()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_upload_deadline_releases_slots(admin_parts, monkeypatch) -> None:
+    admin, _, store = admin_parts
+    monkeypatch.setattr(admin_server, "_UPLOAD_READ_TIMEOUT_SECONDS", 0.15)
+
+    async def trickle_body():
+        yield b'--demo\r\nContent-Disposition: form-data; name="category"\r\n\r\n'
+        while True:
+            await asyncio.sleep(0.02)
+            yield b"x"
+
+    async with TestClient(TestServer(admin.app)) as client:
+        headers = {**AUTH, "Content-Type": "multipart/form-data; boundary=demo"}
+        responses = await asyncio.wait_for(asyncio.gather(*(
+            client.post("/api/stickers/upload", data=trickle_body(), headers=headers)
+            for _ in range(2)
+        )), timeout=5)
+        for response in responses:
+            assert response.status == 408
+            assert response.headers["Connection"].lower() == "close"
+            await response.read()
+        assert store.summary()["total"] == 0
+        response = await client.post("/api/stickers/upload", data=upload_form([PNG]), headers=AUTH)
+        assert response.status == 200
 
 
 @pytest.mark.asyncio
