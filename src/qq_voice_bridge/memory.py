@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -65,20 +66,26 @@ class ConversationMemoryStore:
         parsed: dict[str, list[dict[str, Any]]] = {}
         for key, items in sessions.items():
             if not isinstance(items, list):
+                logger.warning("Ignoring invalid memory session %r", key)
                 continue
-            clean_items = [
-                {
-                    "role": item["role"],
-                    "content": str(item["content"]),
-                    "ts": float(item.get("ts", time.time())),
-                    "timestamp": str(item.get("timestamp", utc_now_iso())),
-                }
-                for item in items
-                if isinstance(item, dict)
-                and item.get("role") in {"user", "assistant"}
-                and isinstance(item.get("content"), str)
-                and item["content"].strip()
-            ]
+            clean_items = []
+            for index, item in enumerate(items):
+                if isinstance(item, dict):
+                    ts = item.get("ts", time.time())
+                    if (
+                        item.get("role") in ("user", "assistant")
+                        and isinstance(item.get("content"), str)
+                        and item["content"].strip()
+                        and isinstance(ts, (int, float))
+                        and not isinstance(ts, bool)
+                        and -sys.float_info.max <= ts <= sys.float_info.max
+                    ):
+                        clean_items.append({
+                            "role": item["role"], "content": item["content"], "ts": float(ts),
+                            "timestamp": str(item.get("timestamp", utc_now_iso())),
+                        })
+                        continue
+                logger.warning("Ignoring invalid memory item %s in session %r", index, key)
             if clean_items:
                 parsed[str(key)] = clean_items[-self._max_messages :]
         self._prune_expired_locked(parsed, time.time())

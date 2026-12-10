@@ -115,7 +115,7 @@ def test_load_filters_invalid_entries_and_prunes_expired_sessions(tmp_path, cloc
                         {"role": "user", "content": 42},
                         {"role": "assistant", "content": " "},
                         {"role": "user", "content": "old", "ts": 939.5},
-                        {"role": "user", "content": "cutoff", "ts": "940"},
+                        {"role": "user", "content": "cutoff", "ts": 940},
                         {"role": "assistant", "content": "current"},
                     ],
                     "10:private:21": [{"role": "user", "content": "old", "ts": 939}],
@@ -285,3 +285,12 @@ def test_retries_unreadable_file_before_write(tmp_path, monkeypatch):
         assert path.read_bytes() == original
     store.append_turn("2", "chat", "new", "reply")
     assert ConversationMemoryStore(path).get_history("1", "chat")[0].content == "old"
+
+
+def test_invalid_timestamps_skip_individual_messages(tmp_path, clock, caplog):
+    path = tmp_path / "memory.json"
+    timestamps = [True, "1000", float("nan"), float("inf"), 10**400, 1000]
+    items = [{"role": "user", "content": str(i), "ts": ts} for i, ts in enumerate(timestamps)]
+    path.write_text(json.dumps({"sessions": {"1:g": items}}))
+    assert [m.content for m in ConversationMemoryStore(path).get_history("1", "g")] == ["5"]
+    assert len(caplog.records) == 5

@@ -91,7 +91,7 @@ class AccountSettingsStore:
                     key = str(account_id).strip()
                     if not key:
                         continue
-                    if mode not in VALID_MODES:
+                    if not isinstance(mode, str) or mode not in VALID_MODES:
                         logger.warning(
                             "Ignoring invalid reply mode %r for account %r in %s.",
                             mode,
@@ -115,7 +115,7 @@ class AccountSettingsStore:
             if (
                 isinstance(saved_prob, (int, float))
                 and not isinstance(saved_prob, bool)
-                and 0.0 <= float(saved_prob) <= 1.0
+                and 0.0 <= saved_prob <= 1.0
             ):
                 self._occasional_voice_prob = round(float(saved_prob), 3)
 
@@ -131,7 +131,7 @@ class AccountSettingsStore:
             if (
                 isinstance(saved_stk_prob, (int, float))
                 and not isinstance(saved_stk_prob, bool)
-                and 0.0 <= float(saved_stk_prob) <= 1.0
+                and 0.0 <= saved_stk_prob <= 1.0
             ):
                 self._sticker_prob = round(float(saved_stk_prob), 3)
             return True

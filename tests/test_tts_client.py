@@ -335,17 +335,18 @@ def test_cleanup_expired_files_only_removes_matching_wavs_at_or_past_ttl(
         "tts-fresh.wav": 59,
         "manual.wav": 90,
         ".tts-expired.wav.tmp": 90,
+        ".tts-fresh.wav.tmp": 10,
     }.items():
         audio = outbox / name
         audio.write_bytes(WAV_BYTES)
         os.utime(audio, (now - age, now - age))
 
-    assert client.cleanup_expired_files() == 2
+    assert client.cleanup_expired_files() == 3
     assert {item.name for item in outbox.iterdir()} == {
         "tts-fresh.wav",
         "manual.wav",
-        ".tts-expired.wav.tmp",
+        ".tts-fresh.wav.tmp",
     }
     assert client.cleanup_expired_files() == 0
     assert client.cleanup_expired_files(retention_sec=30) == 1
-    assert {item.name for item in outbox.iterdir()} == {"manual.wav", ".tts-expired.wav.tmp"}
+    assert {item.name for item in outbox.iterdir()} == {"manual.wav", ".tts-fresh.wav.tmp"}

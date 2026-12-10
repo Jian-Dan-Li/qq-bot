@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import time
 import uuid
 from collections import OrderedDict, deque
 from enum import Enum
+from weakref import WeakValueDictionary
 from typing import Any, Awaitable, Callable
 
 from . import _group_message, _message_content, _poke_notice
@@ -94,6 +96,9 @@ class MessageHandler:
         self._fetch_message = fetch_message
         self._fetch_group_history = fetch_group_history
 
+        self._chat_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
+        self._summary_pending: set[str] = set()
+        self._repeat_pending: set[str] = set()
         self._group_vip_last_trigger: dict[str, float] = {}
         self._group_other_last_trigger: dict[str, float] = {}
         self._group_last_chime: dict[str, float] = {}
@@ -150,6 +155,15 @@ class MessageHandler:
         """Return True when multiple people are active/asking so the reply should @sender."""
         return _group_message.should_at_in_group(self, group_id, sender_id, since_ts)
 
+    def _chat_lock(self, account_id: str, connection_id: str, chat_key: str) -> asyncio.Lock:
+        # Hold a strong reference through acquisition and dispatch. Idle locks expire
+        # automatically once the last owner or cancelled waiter drops its reference.
+        key = (account_id, connection_id, chat_key)
+        lock = self._chat_locks.get(key)
+        if lock is None:
+            lock = self._chat_locks[key] = asyncio.Lock()
+        return lock
+
     async def handle_event(self, event: dict[str, Any], session: SessionState) -> bool:
         if not session.connected or not session.authorized or not session.account_id:
             return False
@@ -157,7 +171,11 @@ class MessageHandler:
             return False
         post_type = event.get("post_type")
         if post_type == "notice":
-            return await self._handle_notice_event(event, session)
+            group_id = str(event.get("group_id") or "").strip()
+            sender = str(event.get("user_id") or "").strip()
+            chat_key = f"group:{group_id}" if group_id else f"private:{sender}"
+            async with self._chat_lock(session.account_id.strip(), session.connection_id, chat_key):
+                return await self._handle_notice_event(event, session)
         if post_type != "message":
             return False
 
@@ -197,6 +215,15 @@ class MessageHandler:
             )
             return False
 
+        async with self._chat_lock(account_id, session.connection_id, chat_key):
+            return await self._handle_message(event, session, account_id, chat_type, target_id,
+                                              sender_id, message_id)
+
+    async def _handle_message(
+        self, event: dict[str, Any], session: SessionState, account_id: str,
+        chat_type: ChatType, target_id: str, sender_id: str, message_id: str,
+    ) -> bool:
+        assert session.connection_id
         raw_msg_segments = event.get("message")
         plain_text, mentions, reply_ids, own_image_urls = _message_content._extract_message_content(
             raw_msg_segments,
@@ -322,7 +349,7 @@ class MessageHandler:
             self, account_id, group_id, sender_id, is_vip, now
         )
 
-    def _check_and_mark_summary_cooldown(
+    def _check_summary_cooldown(
         self,
         account_id: str,
         group_id: str,
@@ -330,7 +357,7 @@ class MessageHandler:
         is_vip: bool,
         now: float,
     ) -> bool:
-        return _group_message._check_and_mark_summary_cooldown(
+        return _group_message._check_summary_cooldown(
             self, account_id, group_id, sender_id, is_vip, now
         )
 
