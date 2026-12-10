@@ -263,6 +263,25 @@ h2 i, h2 svg { color: var(--accent); }
   font-size: var(--fs-meta);
   font-weight: 600;
 }
+.health-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(74px, 1fr));
+  gap: 10px;
+  margin: 0 0 12px;
+}
+.health-counts dt, .health-errors, .diagnostic-badges { font-size: var(--fs-meta); }
+.health-counts dd {
+  margin: 2px 0 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.health-errors summary { cursor: pointer; padding: 6px 0; }
+.health-errors ol { margin: 4px 0; padding-inline-start: 1.5rem; }
+.health-errors li { padding-block: 3px; overflow-wrap: anywhere; }
+.diagnostic-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.diagnostic-badges:not(:empty) { margin-top: 12px; }
 .badge-ok { background: var(--ok-soft); color: var(--ok); }
 .badge-warn { background: var(--warn-soft); color: var(--warn); }
 .badge-err { background: var(--err-soft); color: var(--err); }

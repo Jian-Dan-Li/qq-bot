@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
@@ -8,6 +9,7 @@ import pytest
 
 from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
 
+from qq_voice_bridge._health_stats import HealthStats
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.memory import ConversationMemoryStore
 from qq_voice_bridge.models import BilingualReply, ChatMessage, CommandTask
@@ -63,7 +65,8 @@ async def test_both_mode_sends_text_and_voice_and_keeps_text_if_tts_fails(tmp_pa
     llm = FakeLLM(reply="我叫哈基米呀！")
     tts = FakeTTS(cfg.outbox_dir)
     transport = FakeTransport()
-    worker = BridgeWorker(cfg, settings, llm, tts, transport)
+    stats = HealthStats()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport, health_stats=stats)
 
     await worker.process_one(_task("chat", "你叫什么名字？"))
     assert len(transport.sent_texts) == 1
@@ -73,6 +76,9 @@ async def test_both_mode_sends_text_and_voice_and_keeps_text_if_tts_fails(tmp_pa
     # Even if TTS fails, text reply is still delivered
     tts.fail = True
     await worker.process_one(_task("chat", "今天开心吗？"))
+    snapshot = stats.snapshot()
+    assert snapshot["replies"] == snapshot["sources"]["private"] == 2
+    assert snapshot["tts_success"] == snapshot["tts_failure"] == 1
     assert len(transport.sent_texts) == 2
     assert len(transport.sent_voices) == 1
 
@@ -487,3 +493,21 @@ async def test_say_and_bilingual_chat_route_voice_emotions(tmp_path: Path) -> No
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_health_counts_delivered_replies_by_source(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    stats = HealthStats()
+    worker = BridgeWorker(
+        cfg, AccountSettingsStore(cfg.settings_file), FakeLLM(), FakeTTS(cfg.outbox_dir),
+        FakeTransport(), health_stats=stats,
+    )
+    await worker.process_one(_task("chat", "hello"))
+    for command in ("chat", "summary", "repeat", "poke"):
+        await worker.process_one(replace(_task(command, "hello"), chat_type="group"))
+    await worker.process_one(_task("chat", "ignored", conn_id="stale"))
+    assert stats.snapshot()["sources"] == {
+        "private": 1, "group": 1, "summary": 1, "repeat": 1, "poke": 1,
+    }
+    assert stats.snapshot()["replies"] == 5

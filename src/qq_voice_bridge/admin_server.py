@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+from time import monotonic
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
@@ -13,6 +14,8 @@ from uuid import uuid4
 from aiohttp import BodyPartReader, MultipartReader, StreamReader, web
 from aiohttp.http_exceptions import BadHttpMessage
 
+from ._diagnostics import run_diagnostics
+from ._health_stats import HealthStats
 from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
@@ -140,6 +143,7 @@ class AdminServer:
         transport: OneBotTransport,
         worker: BridgeWorker,
         *,
+        health_stats: HealthStats | None = None,
         sticker_store: StickerStore | None = None,
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
@@ -150,6 +154,9 @@ class AdminServer:
             for route, (content_type, filename) in _ADMIN_ASSET_FILES.items()
         }
         self._config = config
+        self._health_stats = health_stats if health_stats is not None else HealthStats()
+        self._diagnostic_lock = asyncio.Lock()
+        self._diagnostic_next = 0.0
         self._settings = settings
         self._transport = transport
         self._worker = worker
@@ -180,6 +187,7 @@ class AdminServer:
         for path in self._admin_assets:
             app.router.add_get(path, self._handle_asset)
         app.router.add_get("/api/status", self._handle_status)
+        app.router.add_post("/api/diagnostics", self._handle_diagnostics)
         app.router.add_post("/api/mode", self._handle_set_mode)
         app.router.add_post("/api/persona", self._handle_set_persona)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
@@ -307,6 +315,32 @@ class AdminServer:
     async def _handle_healthz(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "release_id": await asyncio.to_thread(_release_id)})
 
+    async def _handle_diagnostics(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_json_object(request) if request.can_read_body else {}
+        include_llm = body.get("include_llm", True)
+        include_tts = body.get("include_tts", True)
+        if not isinstance(include_llm, bool) or not isinstance(include_tts, bool):
+            return web.json_response({"error": "诊断选项必须是布尔值。"}, status=400)
+        if self._diagnostic_lock.locked() or monotonic() < self._diagnostic_next:
+            return web.json_response({"error": "请稍后再试。"}, status=429)
+        async with self._diagnostic_lock:
+            self._diagnostic_next = monotonic() + 5
+            state = self._transport.session_state
+            onebot = {
+                "status": "ok" if state.connected and state.authorized else "error",
+                "connected": state.connected, "authorized": state.authorized,
+                "account_id": state.account_id, "pending_count": self._worker.pending_count,
+                "busy": self._worker.is_busy,
+            }
+            results = await run_diagnostics(
+                self._config, onebot, include_llm=include_llm, include_tts=include_tts,
+                demo_mode=self._demo_simulate is not None,
+            )
+            return web.json_response(results)
+
     async def _handle_status(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
@@ -316,6 +350,7 @@ class AdminServer:
         session: SessionState = self._transport.session_state
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
         payload: dict[str, Any] = {
+            "health_stats": self._health_stats.snapshot(),
             "session": {
                 "connected": session.connected,
                 "authorized": session.authorized,

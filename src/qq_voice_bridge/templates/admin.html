@@ -92,6 +92,25 @@
         </div>
       </section>
 
+      <section class="card" id="sec-health" aria-labelledby="healthTitle">
+        <div class="card-head">
+          <h2 id="healthTitle"><i data-icon="activity" class="icon-md"></i>运行健康 &amp; 一键自检</h2>
+          <button class="secondary small" type="button" id="diagnosticsBtn" disabled>一键自检</button>
+        </div>
+        <dl class="health-counts">
+          <div><dt>回复数</dt><dd data-count="replies">—</dd></div>
+          <div><dt>错误数</dt><dd data-count="errors">—</dd></div>
+          <div><dt>模型回退</dt><dd data-count="fallback">—</dd></div>
+          <div><dt>TTS 成功</dt><dd data-count="tts_success">—</dd></div>
+          <div><dt>TTS 失败</dt><dd data-count="tts_failure">—</dd></div>
+        </dl>
+        <details class="health-errors">
+          <summary>最近错误（最多 10 条）</summary>
+          <ol id="healthErrors"><li>等待数据</li></ol>
+        </details>
+        <div class="diagnostic-badges" id="diagnosticResults" role="status"></div>
+      </section>
+
       <section class="card" id="sec-mode">
         <div class="card-head">
           <h2><i data-icon="sliders-horizontal" class="icon-md"></i>回复模式</h2>

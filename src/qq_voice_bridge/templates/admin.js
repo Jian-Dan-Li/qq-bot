@@ -81,6 +81,9 @@ const tokenInput = document.getElementById("adminToken");
 const rememberDevice = document.getElementById("rememberDevice");
 const clearTokenBtn = document.getElementById("clearTokenBtn");
 const tokenStorageKey = "qq_bridge_admin_token";
+const diagnosticsBtn = document.getElementById("diagnosticsBtn");
+const diagnosticResults = document.getElementById("diagnosticResults");
+let diagnosticRequest = null;
 
 function readToken(storageName) {
   try {
@@ -217,6 +220,7 @@ function showAuthMessage(message) {
 }
 
 function updateActionButtons() {
+  diagnosticsBtn.disabled = !authenticated || Boolean(diagnosticRequest);
   for (const id of ["savePersonaBtn", "clearAllMemoryBtn", "saveStickerCfgBtn", "uploadStickerBtn", "demoSendBtn"]) {
     document.getElementById(id).disabled = !authenticated;
   }
@@ -224,6 +228,11 @@ function updateActionButtons() {
 }
 
 function showUnauthenticated(message) {
+  diagnosticRequest?.abort();
+  diagnosticRequest = null;
+  diagnosticsBtn.textContent = "一键自检";
+  diagnosticResults.replaceChildren();
+  renderHealth(null);
   memoryRequest?.abort();
   memoryRequest = null;
   authenticated = false;
@@ -313,7 +322,54 @@ async function loadStatus(syncForms = false, force = false) {
   }
 }
 
+function renderHealth(stats) {
+  document.querySelectorAll("[data-count]").forEach(node => {
+    node.textContent = stats?.[node.dataset.count] ?? "—";
+  });
+  const entries = (stats?.recent_errors || []).slice(0, 10);
+  const items = entries.map(entry => element("li", "", [entry.timestamp, entry.stage, entry.message].filter(Boolean).join(" · ")));
+  if (!items.length) items.push(element("li", "meta", stats ? "暂无错误" : "等待数据"));
+  document.getElementById("healthErrors").replaceChildren(...items);
+}
+
+diagnosticsBtn.addEventListener("click", async () => {
+  if (!authenticated || diagnosticRequest) return;
+  const controller = new AbortController();
+  diagnosticRequest = controller;
+  updateActionButtons();
+  diagnosticsBtn.textContent = "诊断中…";
+  diagnosticResults.textContent = "正在检查各项服务…";
+  try {
+    const res = await adminFetch("/api/diagnostics", { method: "POST", signal: controller.signal });
+    if (res.status === 429) {
+      diagnosticResults.textContent = "自检过于频繁，请稍后再试。";
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const results = await res.json();
+    if (controller.signal.aborted) return;
+    const services = { onebot: "OneBot", primary: "主模型", fallback: "备用模型", tts: "TTS", storage: "存储" };
+    const states = { ok: ["ok", "正常"], error: ["err", "异常"], skipped: ["warn", "跳过"], unconfigured: ["warn", "未配置"] };
+    const badges = Object.entries(services).map(([key, label]) => {
+      const result = results[key];
+      const [style, status] = Object.hasOwn(states, result?.status) ? states[result.status] : ["warn", "未知"];
+      const latency = Number.isFinite(result?.latency_ms) ? ` · ${result.latency_ms} ms` : "";
+      return element("span", "badge badge-" + style, `${label} · ${status}${latency}`);
+    });
+    diagnosticResults.replaceChildren(...badges);
+  } catch {
+    if (!controller.signal.aborted) diagnosticResults.textContent = "诊断请求失败，请重试。";
+  } finally {
+    if (diagnosticRequest === controller) {
+      diagnosticRequest = null;
+      diagnosticsBtn.textContent = "一键自检";
+      updateActionButtons();
+    }
+  }
+});
+
 function renderStatus(data, syncForms) {
+  renderHealth(data.health_stats);
   const s = data.session;
   const badge = s.connected
     ? (s.authorized ? element("span", "badge badge-ok", "已连接") : element("span", "badge badge-warn", "账号不匹配"))

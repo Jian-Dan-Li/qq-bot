@@ -15,6 +15,7 @@ import httpx
 from yarl import URL
 
 # Keep the existing llm_client import surface for callers.
+from ._health_stats import HealthStats
 from ._llm_prompts import (
     _ANSI_ESCAPE_RE,
     _AUTH_SCHEME_RE,
@@ -97,7 +98,11 @@ class LLMProviderProtocol(Protocol):
 class CloudLLMClient:
     """Async REST client for Gemini, OpenAI Responses API, and DeepSeek Chat Completions."""
 
-    def __init__(self, config: BridgeConfig, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self, config: BridgeConfig, http_client: httpx.AsyncClient | None = None,
+        *, health_stats: HealthStats | None = None,
+    ) -> None:
+        self._health_stats = health_stats
         self._config = config
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
@@ -160,11 +165,20 @@ class CloudLLMClient:
         async def attempt(model: str) -> str:
             try:
                 async with asyncio.timeout(remaining_generation_time(self._config.llm_timeout_sec)):
-                    return await self._dispatch_with_model(
+                    result = await self._dispatch_with_model(
                         model, system_prompt, history, prompt, images=images, temperature=temperature
                     )
             except TimeoutError as exc:
+                if self._health_stats:
+                    self._health_stats.record("llm_failure", "model request timed out")
                 raise LLMRetryableError("model request timed out") from exc
+            except Exception as exc:
+                if self._health_stats:
+                    self._health_stats.record("llm_failure", str(exc))
+                raise
+            if self._health_stats:
+                self._health_stats.record("llm_success")
+            return result
 
         try:
             return await attempt(primary)
@@ -173,6 +187,8 @@ class CloudLLMClient:
                 raise
             remaining_generation_time(self._config.llm_timeout_sec)
             logger.warning("Model %s failed (%s); falling back to %s.", primary, exc, fallback)
+            if self._health_stats:
+                self._health_stats.record("fallback")
             return await attempt(fallback)
 
     async def generate_reply(

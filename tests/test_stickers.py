@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 import httpx
 import pytest
 
+from qq_voice_bridge._health_stats import HealthStats
 from qq_voice_bridge import stickers
 from qq_voice_bridge.admin_server import AdminServer
 from qq_voice_bridge.config import BridgeConfig
@@ -263,12 +264,14 @@ async def test_worker_skips_when_empty_and_sends_sticker_with_cooldown(tmp_path:
     settings.set_mode("10001", "text")
     llm = _StickerFakeLLM()
     transport = _StickerFakeTransport()
+    stats = HealthStats()
     worker = BridgeWorker(
         cfg,
         settings,
         llm,
         _StickerFakeTTS(),
         transport,
+        health_stats=stats,
         random_fn=lambda: 0.0,
         sticker_store=store,
     )
@@ -302,6 +305,8 @@ async def test_worker_skips_when_empty_and_sends_sticker_with_cooldown(tmp_path:
     # 3. Immediate next message within 45s cooldown -> skips sticker cleanly
     await worker.process_one(task)
     assert len(transport.sent_images) == 1
+    assert stats.snapshot()["sticker"] == 1
+    assert stats.snapshot()["sources"]["group"] == 3
 
 
 @pytest.mark.asyncio

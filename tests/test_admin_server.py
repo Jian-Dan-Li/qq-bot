@@ -765,3 +765,82 @@ def test_missing_admin_asset_fails_at_initialization(config, monkeypatch, asset)
         assert module.ADMIN_HTML == ADMIN_HTML
     with pytest.raises(RuntimeError, match=rf"(?i)admin.*{re.escape(asset)}"):
         module.AdminServer(config, AccountSettingsStore(config.settings_file), DummyTransport(), None)
+
+@pytest.mark.asyncio
+async def test_diagnostic_auth_validation_and_cooldown(admin_parts):
+    server, _, _ = admin_parts
+    async with TestClient(TestServer(server.app)) as client:
+        path = "/api/diagnostics"
+        assert (await client.post(path)).status == 401
+        assert (await client.post(path, headers={**AUTH, "Host": "foreign.test"})).status == 403
+        assert (await client.post(path, headers=AUTH, json={"include_llm": "no"})).status == 400
+        response = await client.post(path, headers=AUTH, json={"include_tts": False})
+        assert response.status == 200
+        result = await response.json()
+        assert result["onebot"]["authorized"]
+        dirs = result["storage"]["directories"]
+        assert dirs["settings"] == {"status": "ok", "readable": True, "writable": True}
+        assert dirs["outbox"] == {"status": "error", "readable": False, "writable": False}
+        assert result["storage"]["status"] == "error"
+        assert result["tts"]["status"] == "skipped"
+        assert result["primary"]["status"] == result["fallback"]["status"] == "unconfigured"
+        assert (await client.post(path, headers=AUTH)).status == 429
+        status = await (await client.get("/api/status", headers=AUTH)).json()
+        assert status["health_stats"]["replies"] == 0
+
+
+@pytest.mark.asyncio
+async def test_independent_model_and_tts_diagnostics(config, monkeypatch):
+    from qq_voice_bridge import _diagnostics as diagnostics
+    import httpx
+
+    config = replace(config, deepseek_api_key="private-token", llm_provider="deepseek",
+                     llm_model="main", llm_fallback_model="backup", tts_url="http://localhost:9880/tts?q=abc")
+    models = []
+    async def generate(client, *args, **kwargs):
+        models.append(client._config.llm_model)
+        assert client._config.llm_fallback_model == ""
+        if client._config.llm_model == "main":
+            raise RuntimeError("private-token secret session conversation")
+        return "private reply"
+
+    async def head(client, url):
+        assert url == "http://localhost:9880/"
+        return httpx.Response(405)
+
+    monkeypatch.setattr(diagnostics.CloudLLMClient, "_dispatch_with_model", generate)
+    monkeypatch.setattr(httpx.AsyncClient, "head", head)
+    monkeypatch.setattr(diagnostics.GPTSoVITSClient, "available_emotions", lambda self: ["normal"])
+    result = await diagnostics.run_diagnostics(config, {}, include_llm=True, include_tts=True)
+    assert set(models) == {"main", "backup"}
+    assert result["primary"]["status"] == "error"
+    assert result["fallback"]["status"] == result["tts"]["status"] == "ok"
+    assert result["tts"]["available_emotions"] == 1
+    assert result["tts"]["status_code"] == 405
+    assert "private" not in str(result)
+    models.clear()
+    result = await diagnostics.run_diagnostics(config, {}, include_llm=False, include_tts=False)
+    assert not models
+    assert all(result[key]["status"] == "skipped" for key in ("primary", "fallback", "tts"))
+    result = await diagnostics.run_diagnostics(config, {}, include_llm=True, include_tts=True, demo_mode=True)
+    assert not models
+    assert all(result[key] == {"status": "skipped", "reason": "demo_mode"} for key in ("primary", "fallback", "tts"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_tts_diagnostic_failure(config, monkeypatch, timeout):
+    import httpx
+    from qq_voice_bridge import _diagnostics as diagnostics
+
+    async def head(client, url):
+        if timeout:
+            await asyncio.sleep(1)
+        raise httpx.ConnectError("private endpoint secret")
+
+    monkeypatch.setattr(httpx.AsyncClient, "head", head)
+    result = await diagnostics._tts(replace(config, tts_timeout_sec=0.05 if timeout else 10), True)
+    assert result["status"] == "error"
+    assert result["available_emotions"] == 0
+    assert "private" not in result["error"]
+    assert result["latency_ms"] >= 0

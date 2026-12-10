@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+from qq_voice_bridge._health_stats import HealthStats
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.llm_client import CloudLLMClient, LLMError
 from qq_voice_bridge.models import ChatMessage
@@ -159,10 +160,13 @@ async def test_gemini_429_automatically_falls_back_to_fallback_model() -> None:
         gemini_api_key="AIza-test",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = CloudLLMClient(cfg, http_client=http_client)
+        stats = HealthStats()
+        client = CloudLLMClient(cfg, http_client=http_client, health_stats=stats)
         reply = await client.generate_reply("哈基米在吗")
 
     assert reply == "切到备用模型啦，继续聊吧！"
+    snapshot = stats.snapshot()
+    assert snapshot["llm_success"] == snapshot["llm_failure"] == snapshot["fallback"] == 1
     assert len(seen_urls) == 2
     assert "gemini-3.5-flash-lite" in seen_urls[0]
     assert "gemini-3.1-flash-lite" in seen_urls[1]

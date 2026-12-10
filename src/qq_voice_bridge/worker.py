@@ -5,10 +5,12 @@ import logging
 import random
 import time
 from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Awaitable, Callable, Collection, Protocol, Sequence
+from typing import AsyncIterator, Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
+from ._health_stats import HealthStats
 from .config import BridgeConfig
 from .llm_client import (
     LLMError,
@@ -36,6 +38,10 @@ BUSY_NOTICE_COOLDOWN_SEC = 10.0
 MAX_BUSY_NOTICES = 4
 
 
+class DeliveryTimeout(TimeoutError):
+    """A OneBot delivery exceeded its action timeout."""
+
+
 class BotMessageSentCallback(Protocol):
     def __call__(
         self, message_id: str, text: str, *, account_id: str, chat_type: ChatType, target_id: str
@@ -58,6 +64,7 @@ class BridgeWorker:
         transport: OneBotTransport,
         memory: ConversationMemoryStore | None = None,
         *,
+        health_stats: HealthStats | None = None,
         max_logs: int = 100,
         random_fn: Callable[[], float] | None = None,
         crowd_checker: Callable[[str, str, float], bool] | None = None,
@@ -66,6 +73,7 @@ class BridgeWorker:
         image_downloader: Callable[[Sequence[str]], Awaitable[list[ImageAttachment]]] | None = None,
         vision_allowed_hosts: Collection[str] | None = None,
     ) -> None:
+        self._health_stats = health_stats
         self._config = config
         self._settings = settings
         self._llm = llm_client
@@ -125,6 +133,11 @@ class BridgeWorker:
         )
         self._logs.append(entry)
 
+    def _record_reply(self, task: CommandTask) -> None:
+        if self._health_stats:
+            source = task.command if task.command in {"summary", "repeat", "poke"} else task.chat_type
+            self._health_stats.record(source)
+
     def _record_log(
         self,
         task: CommandTask,
@@ -135,6 +148,18 @@ class BridgeWorker:
         start_ts: float,
         detail: str = "",
     ) -> None:
+        if self._health_stats:
+            if stage == "worker" and status in {"failed", "timeout"}:
+                self._health_stats.record("worker_failure", detail)
+            elif stage == "delivery" and status == "timeout":
+                self._health_stats.record("send_failure", detail)
+            elif stage == "send_sticker" and status == "ok":
+                self._health_stats.record("sticker")
+            elif stage in {
+                "send_text", "send_voice", "send_sticker", "clear_memory", "poke_back",
+                "summary_empty", "summary_fallback", "llm_fallback", "busy_notice",
+            } and status in {"failed", "send_uncertain"}:
+                self._health_stats.record("send_failure", detail)
         elapsed_ms = int((time.monotonic() - start_ts) * 1000)
         detail = sanitize_error_detail(detail)
         if task.is_chime_in:
@@ -368,7 +393,8 @@ class BridgeWorker:
             await self._process_one(task, start_ts, budget)
         except TimeoutError as exc:
             self._record_log(
-                task, mode=self._settings.get_mode(task.account_id), stage="worker",
+                task, mode=self._settings.get_mode(task.account_id),
+                stage="delivery" if isinstance(exc, DeliveryTimeout) else "worker",
                 status="timeout", start_ts=start_ts, detail=str(exc) or "stage deadline expired",
             )
         finally:
@@ -503,7 +529,8 @@ class BridgeWorker:
                 text_lang=reply.tts_lang,
                 emotion=reply.voice_emotion,
             )
-            if voice_ok:
+            if voice_ok and not delivered_any:
+                self._record_reply(task)
                 delivered_any = True
         elif delivered_any and reply.sticker_categories:
             target_cats = (
@@ -561,17 +588,21 @@ class BridgeWorker:
                 tts_kwargs["emotion"] = emotion
             async with asyncio.timeout(remaining_generation_time(self._config.tts_timeout_sec)):
                 wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
-        except TTSError as exc:
+        except (TTSError, TimeoutError) as exc:
+            if self._health_stats:
+                self._health_stats.record("tts_failure", str(exc) or "synthesis timed out")
             self._record_log(
                 task,
                 mode=mode,
                 stage="tts",
-                status="failed",
+                status="timeout" if isinstance(exc, TimeoutError) else "failed",
                 start_ts=start_ts,
                 detail=str(exc),
             )
             return False
 
+        if self._health_stats:
+            self._health_stats.record("tts_success")
         return await self._deliver_voice(
             task, wav_path, mode, mode_version, start_ts, extra_detail=extra_detail
         )
@@ -590,6 +621,14 @@ class BridgeWorker:
                 chat_type=task.chat_type,
                 target_id=task.target_id,
             )
+
+    @asynccontextmanager
+    async def _delivery_window(self) -> AsyncIterator[None]:
+        try:
+            async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
+                yield
+        except TimeoutError as exc:
+            raise DeliveryTimeout("delivery timed out") from exc
 
     async def _deliver_text(
         self,
@@ -613,7 +652,7 @@ class BridgeWorker:
         ):
             at_user_id = task.sender_id
 
-        async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
+        async with self._delivery_window():
             valid, reason = self._is_task_still_valid(task, mode_version)
             if not valid:
                 self._record_log(
@@ -656,6 +695,7 @@ class BridgeWorker:
                 )
                 return False
 
+        self._record_reply(task)
         at_note = ",@sender" if at_user_id else ""
         detail = f"chars={len(text)}{at_note}" + (f" ({extra_detail})" if extra_detail else "")
         self._record_log(
@@ -712,7 +752,7 @@ class BridgeWorker:
             return False
         chosen_cat, image_path = picked
 
-        async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
+        async with self._delivery_window():
             valid, reason = self._is_task_still_valid(task, mode_version)
             if not valid:
                 return False
@@ -757,7 +797,7 @@ class BridgeWorker:
         should_cleanup = True
         sending = False
         try:
-            async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
+            async with self._delivery_window():
                 valid, reason = self._is_task_still_valid(task, mode_version)
                 if not valid:
                     self._record_log(

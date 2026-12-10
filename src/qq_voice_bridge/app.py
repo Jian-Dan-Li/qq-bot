@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ._health_stats import HealthStats
 from .admin_server import AdminServer
 from .config import BridgeConfig
 from .handlers import MessageHandler
@@ -158,7 +159,8 @@ class BridgeApplication:
             default_sticker_prob=config.sticker_prob,
         )
         self._stickers: StickerStore = StickerStore(config.stickers_dir)
-        self._llm: CloudLLMClient = CloudLLMClient(config)
+        self._health_stats = HealthStats()
+        self._llm = CloudLLMClient(config, health_stats=self._health_stats)
         self._tts: GPTSoVITSClient = GPTSoVITSClient(config)
         self._demo_transport: DemoOneBotTransport | None = None
         self._ws_client: OneBotWSClient | None = None
@@ -186,6 +188,7 @@ class BridgeApplication:
             llm_client=self._llm,
             tts_client=self._tts,
             transport=transport,
+            health_stats=self._health_stats,
             sticker_store=self._stickers,
         )
         self._handler_account_id = transport.session_state.account_id
@@ -195,6 +198,7 @@ class BridgeApplication:
             settings=self._settings,
             transport=transport,
             worker=self._worker,
+            health_stats=self._health_stats,
             sticker_store=self._stickers,
             demo_simulate=self._simulate_demo_message if demo_mode else None,
             demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,

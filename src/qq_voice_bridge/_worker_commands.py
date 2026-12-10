@@ -21,9 +21,10 @@ async def handle_clear(
 ) -> None:
     cleared = worker._memory.clear_chat(task.account_id, task.chat_key)
     if mode == "voice":
-        await worker._synthesize_and_deliver_voice(
+        if await worker._synthesize_and_deliver_voice(
             task, message, mode, mode_version, start_ts
-        )
+        ):
+            worker._record_reply(task)
     else:
         await worker._deliver_text(
             task,

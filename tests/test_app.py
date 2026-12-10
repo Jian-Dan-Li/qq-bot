@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from qq_voice_bridge import app as app_module
 from qq_voice_bridge.app import BridgeApplication, DemoOneBotTransport
@@ -143,6 +144,26 @@ async def test_demo_mode_initializes_transport_callbacks_and_isolated_paths(
     finally:
         await app.stop()
     assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_demo_health_tracks_delivered_reply_and_skips_external_probes(demo_config):
+    app = BridgeApplication(demo_config, demo_mode=True, demo_token="demo-secret")
+    await app._worker.start()
+    try:
+        async with TestClient(TestServer(app._admin.app)) as client:
+            headers = {"Authorization": "Bearer demo-secret"}
+            await app._simulate_demo_message("/ping", "200002")
+            async with asyncio.timeout(2):
+                while app._worker.pending_count or app._worker.is_busy:
+                    await asyncio.sleep(0.01)
+            status = await (await client.get("/api/status", headers=headers)).json()
+            assert status["demo_mode"] and status["demo_sent"][0]["content"] == "pong"
+            assert status["health_stats"]["sources"]["private"] == 1
+            result = await (await client.post("/api/diagnostics", headers=headers)).json()
+            assert all(result[item]["status"] == "skipped" for item in ("primary", "fallback", "tts"))
+    finally:
+        await app.stop()
 
 
 @pytest.mark.asyncio
