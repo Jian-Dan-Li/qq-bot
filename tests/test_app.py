@@ -264,3 +264,21 @@ async def test_demo_lifecycle_cancels_cleanup_after_recovering_from_error(
     llm_close.assert_awaited_once_with()
     tts_close.assert_awaited_once_with()
     assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_session_change_replaces_handler_only_on_account_switch(demo_config):
+    from dataclasses import replace
+
+    app = BridgeApplication(demo_config, demo_mode=True)
+    session = app._demo_transport.session_state
+    app._worker.on_session_change = AsyncMock()
+    handler = app._handler
+    disconnected = replace(session, account_id=None, connected=False, authorized=False)
+    await app._dispatch_session_change(session, disconnected)
+    await app._dispatch_session_change(disconnected, replace(session, connection_id="reconnect"))
+    assert app._handler is handler
+    await app._dispatch_session_change(disconnected, replace(session, account_id="other"))
+    assert app._handler is not handler
+    assert app._worker._crowd_checker.__self__ is app._handler
+    assert app._worker._on_bot_message_sent.__self__ is app._handler

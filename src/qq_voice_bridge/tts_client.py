@@ -9,6 +9,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Protocol, Sequence
 from urllib.parse import urlparse
@@ -456,7 +457,7 @@ class GPTSoVITSClient:
             return 0
         now = time.time()
         removed = 0
-        for item in outbox.glob("tts-*.wav"):
+        for item in chain(outbox.glob("tts-*.wav"), outbox.glob(".tts-*.wav.tmp")):
             try:
                 if now - item.stat().st_mtime >= ttl:
                     item.unlink()

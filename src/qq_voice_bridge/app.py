@@ -188,17 +188,8 @@ class BridgeApplication:
             transport=transport,
             sticker_store=self._stickers,
         )
-        self._handler = MessageHandler(
-            config=config,
-            enqueue=self._worker.enqueue,
-            on_skip=self._worker.record_skip,
-            fetch_message=self._ws_client.get_msg if self._ws_client is not None else None,
-            fetch_group_history=(
-                self._ws_client.get_group_msg_history if self._ws_client is not None else None
-            ),
-        )
-        self._worker._crowd_checker = self._handler.should_at_in_group
-        self._worker._on_bot_message_sent = self._handler.record_bot_message_id
+        self._handler_account_id = transport.session_state.account_id
+        self._install_handler()
         self._admin = AdminServer(
             config=config,
             settings=self._settings,
@@ -210,6 +201,19 @@ class BridgeApplication:
         )
         self._cleanup_task: asyncio.Task[None] | None = None
 
+    def _install_handler(self) -> None:
+        self._handler = MessageHandler(
+            config=self._config,
+            enqueue=self._worker.enqueue,
+            on_skip=self._worker.record_skip,
+            fetch_message=self._ws_client.get_msg if self._ws_client is not None else None,
+            fetch_group_history=(
+                self._ws_client.get_group_msg_history if self._ws_client is not None else None
+            ),
+        )
+        self._worker._crowd_checker = self._handler.should_at_in_group
+        self._worker._on_bot_message_sent = self._handler.record_bot_message_id
+
     @property
     def config(self) -> BridgeConfig:
         return self._config
@@ -218,6 +222,10 @@ class BridgeApplication:
         await self._handler.handle_event(event, session)
 
     async def _dispatch_session_change(self, old_state: SessionState, new_state: SessionState) -> None:
+        if new_state.authorized and new_state.account_id:
+            if self._handler_account_id and self._handler_account_id != new_state.account_id:
+                self._install_handler()
+            self._handler_account_id = new_state.account_id
         await self._worker.on_session_change(old_state, new_state)
 
     async def _simulate_demo_message(self, text: str, sender_id: str) -> dict[str, Any]:

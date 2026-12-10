@@ -444,3 +444,93 @@ async def test_group_poke_resets_chime_count_and_draws_reply_before_poke_back() 
     assert await handler.handle_event(_message("20004", "ambient-3", "一起去附近那家"), SESSION)
     assert len(enqueued) == 2
     assert enqueued[1].is_chime_in is True
+
+
+@pytest.mark.asyncio
+async def test_quote_orders_only_its_own_chat():
+    started, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def fetch(mid):
+        started.set()
+        await release.wait()
+
+    async def enqueue(task):
+        order.append(task.message_id)
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_private_qq=frozenset({"2", "3"})),
+                             enqueue, fetch_message=fetch)
+    quote = _message("2", "first", "/ping", private=True,
+                     segments=({"type": "reply", "data": {"id": "old"}},))
+    first = asyncio.create_task(handler.handle_event(quote, SESSION))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(handler.handle_event(_message("2", "second", "/ping", private=True), SESSION))
+    await asyncio.sleep(0)
+    try:
+        await asyncio.wait_for(handler.handle_event(_message("3", "other", "/ping", private=True), SESSION), 2)
+        assert order == ["other"]
+    finally:
+        release.set()
+        await asyncio.gather(first, second)
+    assert order == ["other", "first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary", [True, False])
+@pytest.mark.parametrize("outcome", ["reject", "cancel", "error"])
+async def test_unsuccessful_enqueue_allows_group_retry(summary, outcome):
+    attempts = []
+
+    async def enqueue(task):
+        attempts.append(task.command)
+        if len(attempts) == 1:
+            if outcome == "cancel":
+                raise asyncio.CancelledError
+            if outcome == "error":
+                raise RuntimeError
+            return False
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_group_ids=frozenset({"88888"}),
+                             group_repeat_enabled=True, group_repeat_min_senders=2,
+                             group_chime_enabled=False), enqueue)
+    text = "/summary" if summary else "again"
+    if not summary:
+        assert not await handler.handle_event(_message("1", "1", text), SESSION)
+    first = handler.handle_event(_message("2", "2", text), SESSION)
+    if outcome == "reject":
+        assert not await first
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            await first
+    assert await handler.handle_event(_message("3", "3", text), SESSION)
+    assert not await handler.handle_event(_message("4", "4", text), SESSION)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_quote_and_waiter_release_chat():
+    started = asyncio.Event()
+
+    async def fetch(mid):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def enqueue(task):
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_private_qq=frozenset({"2"})),
+                             enqueue, fetch_message=fetch)
+    quote = _message("2", "first", "/ping", private=True,
+                     segments=({"type": "reply", "data": {"id": "old"}},))
+    first = asyncio.create_task(handler.handle_event(quote, SESSION))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(handler.handle_event(_message("2", "second", "/ping", private=True), SESSION))
+    await asyncio.sleep(0)
+    second.cancel()
+    first.cancel()
+    for task in (first, second):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert await asyncio.wait_for(handler.handle_event(_message("2", "third", "/ping", private=True), SESSION), 2)
+    assert not handler._chat_locks

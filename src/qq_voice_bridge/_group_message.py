@@ -223,38 +223,48 @@ async def _handle_group_message(
 
     if summary_arg is not None:
         handler._group_repeat_state.pop(target_id, None)
-        if not handler._check_and_mark_summary_cooldown(
+        if not handler._check_summary_cooldown(
             account_id, target_id, sender_id, is_vip, now
         ):
             return False
-        req_count, window_sec, base_label = parse_summary_scope(
-            summary_arg,
-            default_count=handler._config.group_summary_default_count,
-            max_count=handler._config.group_summary_max_count,
-        )
-        lines = await handler._collect_group_summary_lines(
-            target_id,
-            account_id,
-            count=req_count,
-            window_sec=window_sec,
-            exclude_msg_id=message_id,
-        )
-        scope_label = f"{base_label}，共 {len(lines)} 条" if lines else base_label
-        task = CommandTask(
-            request_id=uuid.uuid4().hex[:10],
-            account_id=account_id,
-            connection_id=cast(str, session.connection_id),
-            chat_type="group",
-            target_id=target_id,
-            sender_id=sender_id,
-            sender_name=sender_name,
-            message_id=message_id,
-            command="summary",
-            argument=scope_label,
-            ambient_context=tuple(lines),
-            enqueued_monotonic=now,
-        )
-        return await handler._enqueue(task)
+        if target_id in handler._summary_pending:
+            return False
+        handler._summary_pending.add(target_id)
+        try:
+            req_count, window_sec, base_label = parse_summary_scope(
+                summary_arg,
+                default_count=handler._config.group_summary_default_count,
+                max_count=handler._config.group_summary_max_count,
+            )
+            lines = await handler._collect_group_summary_lines(
+                target_id,
+                account_id,
+                count=req_count,
+                window_sec=window_sec,
+                exclude_msg_id=message_id,
+            )
+            scope_label = f"{base_label}，共 {len(lines)} 条" if lines else base_label
+            task = CommandTask(
+                request_id=uuid.uuid4().hex[:10],
+                account_id=account_id,
+                connection_id=cast(str, session.connection_id),
+                chat_type="group",
+                target_id=target_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+                message_id=message_id,
+                command="summary",
+                argument=scope_label,
+                ambient_context=tuple(lines),
+                enqueued_monotonic=now,
+            )
+            if not await handler._enqueue(task):
+                return False
+            if not is_vip and handler._config.group_summary_cooldown_sec > 0:
+                handler._group_summary_other_last_trigger[target_id] = handler._clock()
+            return True
+        finally:
+            handler._summary_pending.discard(target_id)
 
     # +1 Repeat detection: when >= N distinct senders consecutively send the same pure text
     repeat_text = handler._update_and_check_group_repeat(
@@ -267,8 +277,9 @@ async def _handle_group_message(
         now=now,
     )
     if repeat_text is not None:
-        handler._group_msgs_since_reply[target_id] = 0
-        handler._group_last_chime[target_id] = now
+        if target_id in handler._repeat_pending:
+            return False
+        streak = handler._group_repeat_state[target_id]
         task = CommandTask(
             request_id=uuid.uuid4().hex[:10],
             account_id=account_id,
@@ -282,7 +293,18 @@ async def _handle_group_message(
             argument=repeat_text,
             enqueued_monotonic=now,
         )
-        return await handler._enqueue(task)
+        handler._repeat_pending.add(target_id)
+        try:
+            if not await handler._enqueue(task):
+                return False
+            if handler._group_repeat_state.get(target_id) is streak:
+                handler._group_repeat_state[target_id] = (streak[0], streak[1], True)
+            handler._group_repeat_last_trigger[target_id] = handler._clock()
+            handler._group_msgs_since_reply[target_id] = 0
+            handler._group_last_chime[target_id] = now
+            return True
+        finally:
+            handler._repeat_pending.discard(target_id)
 
     is_chime_in = False
     ambient_snapshot: tuple[str, ...] = ()
@@ -438,7 +460,7 @@ def _check_and_mark_group_cooldown(
     return True
 
 
-def _check_and_mark_summary_cooldown(
+def _check_summary_cooldown(
     handler: MessageHandler,
     account_id: str,
     group_id: str,
@@ -461,7 +483,6 @@ def _check_and_mark_summary_cooldown(
             if handler._on_skip is not None:
                 handler._on_skip(account_id, f"group:{group_id}", "summary_cooldown", detail)
             return False
-        handler._group_summary_other_last_trigger[group_id] = now
     return True
 
 
@@ -491,7 +512,6 @@ def _update_and_check_group_repeat(
         key, senders, repeated = prev
         senders.add(sender_id)
         if not repeated and len(senders) >= handler._config.group_repeat_min_senders:
-            handler._group_repeat_state[group_id] = (key, senders, True)
             cooldown = handler._config.group_repeat_cooldown_sec
             last = handler._group_repeat_last_trigger.get(group_id)
             if cooldown > 0 and last is not None and (now - last) < cooldown:
@@ -501,7 +521,6 @@ def _update_and_check_group_repeat(
                 if handler._on_skip is not None:
                     handler._on_skip(account_id, f"group:{group_id}", "repeat_cooldown", detail)
                 return None
-            handler._group_repeat_last_trigger[group_id] = now
             logger.info(
                 "Group +1 repeat triggered: group=%s senders=%d chars=%d",
                 group_id,

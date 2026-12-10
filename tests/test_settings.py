@@ -348,3 +348,10 @@ def test_rechecks_malformed_settings_before_replacement(tmp_path):
     path.write_text('{"account_modes": {"123": "voice"}}', encoding="utf-8")
     store.set_persona("updated")
     assert AccountSettingsStore(path).get_mode("123") == "voice"
+
+
+def test_unhashable_modes_preserve_valid_accounts(tmp_path, caplog):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"account_modes": {"1": [], "2": {}, "3": "voice"}}))
+    assert AccountSettingsStore(path).snapshot() == {"3": "voice"}
+    assert caplog.text.count("Ignoring invalid reply mode") == 2
