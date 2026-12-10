@@ -18,6 +18,53 @@ from qq_voice_bridge.worker import BridgeWorker
 
 
 @pytest.mark.asyncio
+async def test_queue_priority_and_fifo(tmp_path: Path) -> None:
+    cfg = replace(_cfg(tmp_path), max_pending_queue=10, group_vip_qq=frozenset({"99"}))
+    worker = BridgeWorker(cfg, AccountSettingsStore(cfg.settings_file), FakeLLM(),
+                          FakeTTS(cfg.outbox_dir), FakeTransport())
+    group = replace(_task("chat"), chat_type="group", sender_id="88")
+    tasks = [
+        replace(group, request_id="chime", is_chime_in=True, sender_id="99"),
+        replace(group, request_id="normal"),
+        _task("chat", req_id="private"),
+        replace(group, request_id="vip", sender_id="99"),
+        replace(group, request_id="summary", command="summary"),
+        replace(group, request_id="repeat", command="repeat", sender_id="99"),
+        _task("chat", req_id="private-2"),
+    ]
+    for task in tasks:
+        assert await worker.enqueue(task)
+    assert [task.request_id for task in worker._queue] == [
+        "private", "vip", "private-2", "normal", "summary", "chime", "repeat",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "chime"), [("chat", True), ("repeat", False)])
+async def test_full_queue_evicts_latest_low_priority_without_notice(
+    tmp_path: Path, command, chime: bool,
+) -> None:
+    cfg = replace(_cfg(tmp_path), max_pending_queue=2, group_vip_qq=frozenset({"99"}))
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, AccountSettingsStore(cfg.settings_file), FakeLLM(),
+                          FakeTTS(cfg.outbox_dir), transport)
+    worker._in_flight = _task("chat")
+    old = replace(_task("chat", req_id="old"), chat_type="group", is_chime_in=True)
+    latest = replace(old, request_id="latest", command=command, is_chime_in=chime, sender_id="99")
+    assert await worker.enqueue(old)
+    assert await worker.enqueue(latest)
+    assert not await worker.enqueue(replace(latest, request_id="rejected"))
+    high = (_task("chat", req_id="high") if chime else
+            replace(latest, request_id="high", command="chat"))
+    assert await worker.enqueue(high)
+    assert [task.request_id for task in worker._queue] == ["high", "old"]
+    assert any(log["request_id"] == "latest" and log["status"] == "cancelled"
+               for log in worker.recent_logs())
+    await asyncio.sleep(0)
+    assert transport.sent_texts == []
+
+
+@pytest.mark.asyncio
 async def test_text_mode_skips_tts_even_when_tts_is_down(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     settings = AccountSettingsStore(cfg.settings_file)

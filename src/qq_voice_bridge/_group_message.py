@@ -9,6 +9,7 @@ from collections import deque
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
+from ._group_policy import GroupPolicy
 from ._message_content import (
     _CQ_TAG_RE,
     _extract_sender_id,
@@ -179,6 +180,7 @@ async def _handle_group_message(
     quoted_context: str,
     combined_images: tuple[str, ...],
     now: float,
+    policy: GroupPolicy,
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
     ambient_buf = handler._group_ambient.setdefault(target_id, deque(maxlen=8))
@@ -196,7 +198,9 @@ async def _handle_group_message(
     is_mentioned = account_id in mentions
     is_direct = is_mentioned or is_reply_to_bot
     is_keyword_hit = (
-        not is_direct
+        not policy.muted
+        and policy.keyword_enabled
+        and not is_direct
         and bool(rich_text)
         and handler._config.natural_chat_enabled
         and not rich_text.startswith("/")
@@ -205,7 +209,7 @@ async def _handle_group_message(
 
     # Check explicit /总结 or /summary (works with or without @bot) and natural summary requests
     summary_arg: str | None = None
-    if handler._config.group_summary_enabled and rich_text:
+    if not policy.muted and policy.summary_enabled and rich_text:
         slash_parsed = parse_command(rich_text, natural_chat=False)
         if slash_parsed is not None and slash_parsed[0] == "summary":
             summary_arg = slash_parsed[1]
@@ -220,6 +224,11 @@ async def _handle_group_message(
 
     if summary_arg is None and plain_text and not _is_summary_noise(plain_text):
         summary_buf.append((msg_epoch, message_id, summary_speaker, plain_text[:160]))
+
+    if policy.muted:
+        handler._group_repeat_state.pop(target_id, None)
+        handler._record_group_muted(account_id, target_id, sender_id)
+        return False
 
     if summary_arg is not None:
         handler._group_repeat_state.pop(target_id, None)
@@ -275,6 +284,7 @@ async def _handle_group_message(
         raw_segments=raw_msg_segments,
         is_direct=is_direct,
         now=now,
+        policy=policy,
     )
     if repeat_text is not None:
         if target_id in handler._repeat_pending:
@@ -330,13 +340,13 @@ async def _handle_group_message(
         if command == "summary":
             return False
         if command != "ping" and not handler._check_group_cooldown(
-            account_id, target_id, sender_id, is_vip, now
+            account_id, target_id, sender_id, is_vip, now, policy
         ):
             return False
     elif is_keyword_hit:
         command, argument = ("chat", rich_text)
         if not handler._check_group_cooldown(
-            account_id, target_id, sender_id, is_vip, now
+            account_id, target_id, sender_id, is_vip, now, policy
         ):
             return False
         ambient_snapshot = tuple(ambient_buf)
@@ -345,7 +355,7 @@ async def _handle_group_message(
         handler._group_msgs_since_reply[target_id] = (
             handler._group_msgs_since_reply.get(target_id, 0) + 1
         )
-        if not handler._should_chime_in(target_id, plain_text, now):
+        if not handler._should_chime_in(target_id, plain_text, now, policy):
             return False
         is_chime_in = True
         command, argument = ("chat", plain_text)
@@ -390,9 +400,9 @@ async def _handle_group_message(
     if not await handler._enqueue(task):
         return False
     committed_at = handler._clock()
-    if is_chime_in or (not is_vip and command != "ping" and handler._config.group_other_cooldown_sec > 0):
+    if is_chime_in or (not is_vip and command != "ping" and policy.other_cooldown_sec > 0):
         handler._group_other_last_trigger[target_id] = committed_at
-    elif is_vip and command != "ping" and handler._config.group_cooldown_sec > 0:
+    elif is_vip and command != "ping" and policy.vip_cooldown_sec > 0:
         handler._group_vip_last_trigger[target_id] = committed_at
     handler._group_msgs_since_reply[target_id] = 0
     handler._group_last_chime[target_id] = committed_at
@@ -444,12 +454,13 @@ def _check_group_cooldown(
     sender_id: str,
     is_vip: bool,
     now: float,
+    policy: GroupPolicy,
 ) -> bool:
     if is_vip:
-        cooldown = handler._config.group_cooldown_sec
+        cooldown = policy.vip_cooldown_sec
         tracker = handler._group_vip_last_trigger
     else:
-        cooldown = handler._config.group_other_cooldown_sec
+        cooldown = policy.other_cooldown_sec
         tracker = handler._group_other_last_trigger
     if cooldown > 0:
         last = tracker.get(group_id)
@@ -499,8 +510,10 @@ def _update_and_check_group_repeat(
     raw_segments: Any,
     is_direct: bool,
     now: float,
+    policy: GroupPolicy,
 ) -> str | None:
-    if not handler._config.group_repeat_enabled:
+    if not policy.repeat_enabled:
+        handler._group_repeat_state.pop(group_id, None)
         return None
     if is_direct or not _is_pure_text_message(raw_segments):
         handler._group_repeat_state.pop(group_id, None)
@@ -515,7 +528,7 @@ def _update_and_check_group_repeat(
         key, senders, repeated = prev
         senders.add(sender_id)
         if not repeated and len(senders) >= handler._config.group_repeat_min_senders:
-            cooldown = handler._config.group_repeat_cooldown_sec
+            cooldown = policy.repeat_cooldown_sec
             last = handler._group_repeat_last_trigger.get(group_id)
             if cooldown > 0 and last is not None and (now - last) < cooldown:
                 remaining = cooldown - (now - last)
@@ -611,26 +624,28 @@ async def _collect_group_summary_lines(
     return lines
 
 
-def _should_chime_in(handler: MessageHandler, group_id: str, text: str, now: float) -> bool:
-    if not handler._config.natural_chat_enabled or not handler._config.group_chime_enabled:
+def _should_chime_in(
+    handler: MessageHandler, group_id: str, text: str, now: float, policy: GroupPolicy,
+) -> bool:
+    if not handler._config.natural_chat_enabled or not policy.chime_enabled:
         return False
     if text.startswith("/") or len(text) < 4:
         return False
-    if handler._group_msgs_since_reply.get(group_id, 0) < handler._config.group_chime_min_msgs:
+    if handler._group_msgs_since_reply.get(group_id, 0) < policy.chime_min_msgs:
         return False
     last_chime = handler._group_last_chime.get(group_id)
-    if last_chime is not None and (now - last_chime) < handler._config.group_chime_cooldown_sec:
+    if last_chime is not None and (now - last_chime) < policy.chime_cooldown_sec:
         return False
-    if handler._config.group_chime_prob <= 0.0:
+    if policy.chime_prob <= 0.0:
         return False
     roll = handler._random()
-    if roll < handler._config.group_chime_prob:
+    if roll < policy.chime_prob:
         logger.info(
             "Group chime-in triggered: group=%s msgs=%d roll=%.2f<%.2f",
             group_id,
             handler._group_msgs_since_reply.get(group_id, 0),
             roll,
-            handler._config.group_chime_prob,
+            policy.chime_prob,
         )
         return True
     return False

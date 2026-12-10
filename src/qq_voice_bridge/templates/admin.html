@@ -31,6 +31,10 @@
           <i data-icon="sparkles" class="icon-md"></i>
           <span>人设</span>
         </a>
+        <a class="rail-link" href="#sec-group-policy" title="分群回复策略">
+          <i data-icon="message-square" class="icon-md"></i>
+          <span>分群</span>
+        </a>
         <a class="rail-link" href="#sec-stickers" title="表情包图库">
           <i data-icon="smile" class="icon-md"></i>
           <span>表情</span>
@@ -174,6 +178,27 @@
           </button>
         </div>
         <div class="msg" id="personaMsg"></div>
+      </section>
+
+      <section class="card" id="sec-group-policy" aria-labelledby="groupPolicyTitle">
+        <div class="card-head">
+          <h2 id="groupPolicyTitle"><i data-icon="message-square" class="icon-md"></i>分群回复策略</h2>
+        </div>
+        <div class="group-policy-picker">
+          <label for="groupPolicyGroup">群号</label>
+          <select id="groupPolicyGroup" disabled></select>
+          <span class="badge" id="groupPolicyBadge" aria-live="polite"></span>
+        </div>
+        <div class="group-policy-actions">
+          <button class="secondary small" type="button" id="groupPolicyPreset" disabled>大群省流 / 低打扰</button>
+          <button class="secondary small" type="button" id="groupPolicyMute" disabled>临时静音</button>
+          <button class="secondary small" type="button" id="groupPolicyReset" disabled>恢复跟随全局</button>
+        </div>
+        <div class="group-policy-fields" id="groupPolicyFields"></div>
+        <div class="group-policy-actions">
+          <button type="button" id="groupPolicySave" disabled>保存本群策略</button>
+        </div>
+        <div class="msg" id="groupPolicyMsg" role="status"></div>
       </section>
 
       <section class="card" id="sec-stickers">

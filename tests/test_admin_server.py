@@ -21,6 +21,7 @@ from qq_voice_bridge import admin_server, stickers
 from qq_voice_bridge.admin_server import ADMIN_HTML, AdminServer
 from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
+from qq_voice_bridge.handlers import MessageHandler
 from qq_voice_bridge.models import ChatType, SessionState
 from qq_voice_bridge.settings import AccountSettingsStore
 from qq_voice_bridge.stickers import StickerStore
@@ -66,6 +67,54 @@ class DummyTTS:
 
 AUTH = {"Authorization": "Bearer secret-token"}
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(32)
+
+
+@pytest.mark.asyncio
+async def test_group_policy_admin_api_validates_and_updates_running_handler(config) -> None:
+    cfg = replace(config, allowed_group_ids=frozenset({"99", "88"}), group_chime_enabled=True)
+    settings = AccountSettingsStore(cfg.settings_file)
+    transport = DummyTransport()
+    worker = BridgeWorker(cfg, settings, DummyLLM(), DummyTTS(), transport)
+    admin = AdminServer(cfg, settings, transport, worker)
+    handler = MessageHandler(cfg, worker.enqueue, settings=settings)
+    route = "/api/group-policy"
+    payload = {"group_id": "88", "policy": {"muted": True}}
+    event = {
+        "post_type": "message", "message_type": "group", "group_id": 88, "user_id": 12,
+        "message": [{"type": "at", "data": {"qq": "123456789"}},
+                    {"type": "text", "data": {"text": "/ping"}}],
+    }
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.get("/api/status", headers=AUTH)
+        status = await response.json()
+        assert status["allowed_group_ids"] == ["88", "99"]
+        assert status["group_policies"] == {}
+        assert len(status["group_policy_defaults"]) == 12
+        assert status["group_policy_defaults"]["chime_enabled"] is True
+        assert (await client.post(route, json=payload)).status == 401
+        assert (await client.post(route, json=payload, headers={**AUTH, "Host": "evil.test"})).status == 403
+        assert (await client.post(route, data="{", headers=AUTH)).status == 400
+        for invalid in (
+            [], {}, {"group_id": 88}, {"group_id": "８８"}, {"group_id": "77", "policy": {}},
+            {"group_id": "88", "reset": 1}, {"group_id": "88", "policy": []},
+            {"group_id": "88", "policy": {"chime_prob": True}},
+            {"group_id": "88", "policy": {"unknown": False}},
+            {"group_id": "88", "reset": True, "policy": {}},
+        ):
+            assert (await client.post(route, json=invalid, headers=AUTH)).status == 400
+        response = await client.post(route, json=payload, headers=AUTH)
+        assert response.status == 200
+        saved = await response.json()
+        assert saved["overrides"] == {"muted": True}
+        assert saved["effective"]["muted"] and saved["effective"]["chime_enabled"]
+        assert saved["group_policies"] == {"88": {"muted": True}}
+        assert not await handler.handle_event(event, transport.state)
+        response = await client.post(route, json={"group_id": "88", "reset": True}, headers=AUTH)
+        assert response.status == 200
+        reset = await response.json()
+        assert reset["overrides"] == reset["group_policies"] == {}
+        assert not reset["effective"]["muted"]
+        assert await handler.handle_event(event, transport.state)
 
 
 @pytest.fixture

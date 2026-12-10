@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from qq_voice_bridge import settings
+from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.settings import AccountMismatchError, AccountSettingsStore
 
 
@@ -24,6 +25,77 @@ def test_default_mode_and_persistence_across_restart(tmp_path: Path) -> None:
     assert reloaded.get_mode("123456789") == "voice"
     assert reloaded.get_mode("987654321") == "text"
     assert reloaded.get_mode("555555555") == "text"
+
+
+def test_group_policy_merges_defaults_and_survives_other_settings_writes(tmp_path: Path) -> None:
+    path = tmp_path / "modes.json"
+    path.write_text('{"account_modes": {"123": "voice"}}', encoding="utf-8")
+    store = AccountSettingsStore(path)
+    config = BridgeConfig(group_chime_enabled=True, group_cooldown_sec=17)
+    assert store.get_group_policies() == {}
+    store.set_group_policy("88", {"muted": True, "chime_prob": 0.3})
+    store.set_group_policy("99", {"other_cooldown_sec": 120})
+    store.set_persona("updated")
+    store = AccountSettingsStore(path)
+    assert store.get_mode("123") == "voice"
+    snapshot = store.get_group_policies()
+    snapshot["88"]["muted"] = False
+    effective = store.resolve_group_policy("88", config)
+    assert effective.muted and effective.chime_enabled
+    assert effective.chime_prob == 0.3 and effective.vip_cooldown_sec == 17
+    store.set_group_policy("88", {"keyword_enabled": False})
+    assert store.get_group_policies()["88"] == {"keyword_enabled": False}
+    store.reset_group_policy("88")
+    assert store.resolve_group_policy("88", config).keyword_enabled
+    assert AccountSettingsStore(path).get_group_policies() == {"99": {"other_cooldown_sec": 120}}
+
+
+@pytest.mark.parametrize(("group_id", "overrides"), [
+    ("", {}), ("８８", {}), ("88 ", {}), (88, {}), ("88", []),
+    ("88", {"extra": True}), ("88", {"muted": 1}),
+    ("88", {"chime_min_msgs": True}), ("88", {"chime_min_msgs": 1.0}),
+    ("88", {"chime_min_msgs": 0}), ("88", {"chime_prob": False}),
+    ("88", {"chime_prob": float("nan")}), ("88", {"chime_prob": 1.1}),
+    ("88", {"vip_cooldown_sec": float("inf")}), ("88", {"repeat_cooldown_sec": -1}),
+    ("88", {"other_cooldown_sec": 10**400}),
+])
+def test_group_policy_rejects_invalid_updates(tmp_path: Path, group_id, overrides) -> None:
+    store = AccountSettingsStore(tmp_path / "modes.json")
+    with pytest.raises(ValueError):
+        store.set_group_policy(group_id, overrides)
+    assert not store.path.exists()
+
+
+def test_group_policy_load_salvages_valid_fields(tmp_path: Path, caplog) -> None:
+    path = tmp_path / "modes.json"
+    path.write_text(json.dumps({"group_policies": {
+        "88": {"muted": True, "chime_prob": float("nan"), "extra": 1},
+        "99": False, "９９": {"muted": True}, "77": {"chime_min_msgs": True},
+    }}), encoding="utf-8")
+    assert AccountSettingsStore(path).get_group_policies() == {"88": {"muted": True}}
+    assert caplog.text.count("Ignoring invalid group policy") == 5
+
+
+def test_group_policy_failed_replace_preserves_disk_and_memory(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "modes.json"
+    path.write_text("{", encoding="utf-8")
+    store = AccountSettingsStore(path)
+    assert store.get_group_policies() == {}
+    path.write_text('{"group_policies": {"99": {"muted": true}}}', encoding="utf-8")
+    store.set_group_policy("88", {"muted": True})
+    original = path.read_bytes()
+
+    def fail_replace(source, destination):
+        assert json.loads(source.read_bytes())["group_policies"] == {"99": {"muted": True}}
+        assert destination == path
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(settings.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        store.reset_group_policy("88")
+    assert path.read_bytes() == original
+    assert store.get_group_policies() == {"88": {"muted": True}, "99": {"muted": True}}
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_rejects_invalid_mode_and_account_mismatch(tmp_path: Path) -> None:

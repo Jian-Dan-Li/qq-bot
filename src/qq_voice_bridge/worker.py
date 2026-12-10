@@ -262,11 +262,29 @@ class BridgeWorker:
     async def enqueue(self, task: CommandTask) -> bool:
         now = time.monotonic()
         mode = self._settings.get_mode(task.account_id)
-        is_vip = task.sender_id in self._config.effective_group_vip_qq()
-        queue_cap = self._config.max_pending_queue + (2 if is_vip else 0)
+        vip_ids = self._config.effective_group_vip_qq()
+        priority = self._queue_priority(task, vip_ids)
+        # Preserve the existing VIP reserve for interactive requests.
+        queue_cap = self._config.max_pending_queue + (2 if priority == 0 and task.sender_id in vip_ids else 0)
 
         # Reserve one queue slot for the next running task when the worker is idle.
-        if len(self._queue) >= queue_cap + (self._in_flight is None):
+        idle_slot = int(self._in_flight is None)
+        if (
+            priority == 0
+            and len(self._queue) >= self._config.max_pending_queue + idle_slot
+            and self._queue
+            and self._queue_priority(self._queue[-1], vip_ids) == 2
+        ):
+            dropped = self._queue.pop()
+            self._record_log(
+                dropped,
+                mode=self._settings.get_mode(dropped.account_id),
+                stage="queue",
+                status="cancelled",
+                start_ts=now,
+                detail="evicted_for_high_priority",
+            )
+        elif len(self._queue) >= queue_cap + idle_slot:
             self._record_log(
                 task,
                 mode=mode,
@@ -275,13 +293,26 @@ class BridgeWorker:
                 start_ts=now,
                 detail=f"pending={len(self._queue)}/{queue_cap}",
             )
-            if _mode_sends_text(mode):
+            if priority != 2 and _mode_sends_text(mode):
                 self._schedule_busy_text_notice(task, now)
             return False
 
-        self._queue.append(task)
+        for index, waiting in enumerate(self._queue):
+            if self._queue_priority(waiting, vip_ids) > priority:
+                self._queue.insert(index, task)
+                break
+        else:
+            self._queue.append(task)
         self._queue_event.set()
         return True
+
+    @staticmethod
+    def _queue_priority(task: CommandTask, vip_ids: frozenset[str]) -> int:
+        if task.chat_type == "private":
+            return 0
+        if task.is_chime_in or task.command == "repeat":
+            return 2
+        return 0 if task.sender_id in vip_ids else 1
 
     def _schedule_busy_text_notice(self, task: CommandTask, now: float) -> None:
         if self._stop_event.is_set() or len(self._busy_notices) >= MAX_BUSY_NOTICES:

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from itertools import count
+from pathlib import Path
+
 import pytest
 
 from qq_voice_bridge.config import BridgeConfig
@@ -10,6 +13,145 @@ from qq_voice_bridge.handlers import (
     parse_command,
 )
 from qq_voice_bridge.models import CommandTask, SessionState
+from qq_voice_bridge.settings import AccountSettingsStore
+
+
+@pytest.fixture
+def policy_handler(tmp_path: Path):
+    config = BridgeConfig(
+        allowed_group_ids=frozenset({"88", "99"}),
+        allowed_private_qq=frozenset({"20002"}),
+        group_chime_enabled=False,
+        group_repeat_enabled=False,
+        group_summary_enabled=True,
+        group_cooldown_sec=0,
+        group_other_cooldown_sec=0,
+        poke_enabled=True,
+        poke_back_prob=0,
+    )
+    store = AccountSettingsStore(tmp_path / "modes.json")
+    queued, skips = [], []
+    clock = [100.0]
+    accept = [True]
+    ids = count()
+
+    async def enqueue(task: CommandTask) -> bool:
+        if accept[0]:
+            queued.append(task)
+        return accept[0]
+
+    handler = MessageHandler(config, enqueue, settings=store, clock_fn=lambda: clock[0],
+                             random_fn=lambda: 0.25, on_skip=lambda *entry: skips.append(entry))
+
+    async def message(group, text, *, direct=False, sender="12", reply=None):
+        segments = []
+        if direct:
+            segments.append({"type": "at", "data": {"qq": "10001"}})
+        if reply:
+            segments.append({"type": "reply", "data": {"id": reply}})
+        segments.append({"type": "text", "data": {"text": text}})
+        return await handler.handle_event({
+            "post_type": "message", "message_type": "group", "group_id": group,
+            "user_id": sender, "message_id": next(ids), "message": segments,
+        }, _session())
+
+    async def poke(group=None):
+        return await handler.handle_event({
+            "post_type": "notice", "notice_type": "notify", "sub_type": "poke",
+            "user_id": "20002", "target_id": "10001", "group_id": group,
+        }, _session())
+
+    return handler, store, queued, skips, clock, accept, message, poke
+
+
+@pytest.mark.asyncio
+async def test_group_muting_keyword_summary_and_poke_policy(policy_handler) -> None:
+    handler, store, queued, skips, _, _, message, poke = policy_handler
+    store.set_group_policy("88", {"muted": True})
+    assert not await message("88", "哈基米今天好", direct=True)
+    assert not await message("88", "/summary")
+    assert not await poke("88")
+    assert await message("99", "哈基米今天好")
+    assert await message("99", "/summary")
+    assert await poke("99")
+    assert [entry[2] for entry in skips] == ["group_muted"] * 3
+    assert handler._group_summary_log["88"][0][3] == "哈基米今天好"
+
+    store.set_group_policy("88", {"keyword_enabled": False, "summary_enabled": False,
+                                  "poke_enabled": False})
+    assert not await message("88", "哈基米今天好")
+    assert not await message("88", "/summary", direct=True)
+    assert not await poke("88")
+    assert await poke()
+    assert queued[-1].chat_type == "private"
+    assert await message("88", "哈基米今天好", direct=True)
+    handler.record_bot_message_id("bot-1", "你好", account_id="10001", chat_type="group",
+                                  target_id="88")
+    assert await message("88", "继续聊吧", reply="bot-1")
+
+
+@pytest.mark.asyncio
+async def test_group_chime_threshold_probability_and_cooldown(policy_handler) -> None:
+    handler, store, queued, _, clock, accept, message, _ = policy_handler
+    fields = {"chime_enabled": True, "chime_min_msgs": 2, "chime_cooldown_sec": 30}
+    store.set_group_policy("88", {**fields, "chime_prob": 0.25})
+    assert not await message("88", "just talking")
+    assert not await message("88", "just talking")
+    assert not await message("99", "just talking")
+    store.set_group_policy("88", {**fields, "chime_prob": 0.5})
+    accept[0] = False
+    assert not await message("88", "just talking")
+    assert handler._group_msgs_since_reply["88"] == 3
+    assert "88" not in handler._group_last_chime
+    accept[0] = True
+    assert await message("88", "just talking")
+    assert queued[-1].is_chime_in
+    assert not await message("88", "just talking")
+    clock[0] += 29
+    assert not await message("88", "just talking")
+    clock[0] += 1
+    assert await message("88", "just talking")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sender", "field"), [
+    ("12", "other_cooldown_sec"), ("20002", "vip_cooldown_sec"),
+])
+async def test_group_chat_cooldown_commits_only_after_enqueue(policy_handler, sender, field) -> None:
+    _, store, _, skips, clock, accept, message, _ = policy_handler
+    store.set_group_policy("88", {field: 60})
+    accept[0] = False
+    assert not await message("88", "hello", direct=True, sender=sender)
+    accept[0] = True
+    assert await message("88", "hello", direct=True, sender=sender)
+    assert not await message("88", "hello", direct=True, sender=sender)
+    assert skips[-1][2] == "cooldown"
+    assert await message("99", "hello", direct=True, sender=sender)
+    clock[0] += 60
+    assert await message("88", "hello", direct=True, sender=sender)
+
+
+@pytest.mark.asyncio
+async def test_group_repeat_override_and_poke_queue_rejection(policy_handler) -> None:
+    handler, store, queued, skips, _, accept, message, poke = policy_handler
+    store.set_group_policy("88", {"repeat_enabled": True, "repeat_cooldown_sec": 60})
+    for sender in ("1", "2", "3"):
+        assert not await message("99", "repeat this", sender=sender)
+    for sender in ("1", "2"):
+        assert not await message("88", "repeat this", sender=sender)
+    accept[0] = False
+    assert not await message("88", "repeat this", sender="3")
+    assert "88" not in handler._group_repeat_last_trigger
+    assert not await poke("88")
+    assert handler._poke_last_trigger == {}
+    assert "88" not in handler._group_last_chime
+    accept[0] = True
+    assert await message("88", "repeat this", sender="4")
+    assert queued[-1].command == "repeat"
+    for sender in ("1", "2", "3"):
+        assert not await message("88", "repeat again", sender=sender)
+    assert skips[-1][2] == "repeat_cooldown"
+    assert await poke("88")
 
 
 def _session(account_id: str = "10001", conn_id: str = "c1", authorized: bool = True) -> SessionState:

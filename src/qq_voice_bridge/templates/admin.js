@@ -264,6 +264,7 @@ function showUnauthenticated(message) {
   memoryRequest?.abort();
   memoryRequest = null;
   authenticated = false;
+  clearGroupPolicies();
   displayedAccountId = null;
   lastSavedMode = "text";
   lastStickerSummary = null;
@@ -412,6 +413,7 @@ diagnosticsBtn.addEventListener("click", async () => {
 
 function renderStatus(data, syncForms) {
   renderHealth(data.health_stats);
+  renderGroupPolicies(data);
   const s = data.session;
   const badge = s.connected
     ? (s.authorized ? element("span", "badge badge-ok", "已连接") : element("span", "badge badge-warn", "账号不匹配"))
@@ -513,6 +515,205 @@ function renderStatus(data, syncForms) {
       ? rows : [emptyRow(4, "暂无模拟发送记录")]));
   }
 }
+
+const GROUP_POLICY_FIELDS = {
+  muted: { label: "静音", on: "静音", off: "正常" },
+  keyword_enabled: { label: "关键词唤醒" },
+  chime_enabled: { label: "主动插话" },
+  chime_cooldown_sec: { label: "插话冷却（秒）", min: 0 },
+  chime_prob: { label: "插话概率（0–1）", min: 0, max: 1 },
+  chime_min_msgs: { label: "插话最少消息数", min: 1, step: 1 },
+  other_cooldown_sec: { label: "普通回复冷却（秒）", min: 0 },
+  vip_cooldown_sec: { label: "VIP 回复冷却（秒）", min: 0 },
+  repeat_enabled: { label: "+1 复读" },
+  repeat_cooldown_sec: { label: "复读冷却（秒）", min: 0 },
+  poke_enabled: { label: "拍一拍回复" },
+  summary_enabled: { label: "群聊总结" },
+};
+const GROUP_POLICY_PRESET = {
+  muted: false, keyword_enabled: false, chime_enabled: false, other_cooldown_sec: 120,
+  repeat_enabled: false, poke_enabled: false,
+};
+const groupPolicyGroup = document.getElementById("groupPolicyGroup");
+const groupPolicyFields = document.getElementById("groupPolicyFields");
+const groupPolicyBadge = document.getElementById("groupPolicyBadge");
+const groupPolicyMsg = document.getElementById("groupPolicyMsg");
+const groupPolicyPreset = document.getElementById("groupPolicyPreset");
+const groupPolicyMute = document.getElementById("groupPolicyMute");
+const groupPolicyReset = document.getElementById("groupPolicyReset");
+const groupPolicySave = document.getElementById("groupPolicySave");
+const groupPolicyInputs = new Map();
+let groupPolicyIds = [];
+let groupPolicyDefaults = {};
+let groupPolicies = {};
+let groupPolicyDirty = false;
+let groupPolicySaving = false;
+
+function groupPolicyOption(value, label) {
+  const option = element("option", "", label);
+  option.value = value;
+  return option;
+}
+
+function updateGroupPolicyControls() {
+  groupPolicyGroup.disabled = !authenticated || groupPolicySaving || !groupPolicyIds.length;
+  const disabled = groupPolicyGroup.disabled || !groupPolicyIds.includes(groupPolicyGroup.value);
+  for (const control of [groupPolicyPreset, groupPolicyMute, groupPolicyReset, groupPolicySave,
+    ...groupPolicyInputs.values()]) {
+    control.disabled = disabled;
+  }
+}
+
+function renderGroupPolicyBadge() {
+  const groupId = groupPolicyGroup.value;
+  const overrides = groupPolicies[groupId] ?? {};
+  const muted = overrides.muted ?? groupPolicyDefaults.muted;
+  const customized = Object.keys(overrides).length > 0;
+  groupPolicyBadge.className = "badge" + (muted ? " badge-warn" : customized ? " badge-ok" : "");
+  groupPolicyBadge.textContent = groupId ? (muted ? "已静音" : customized ? "已自定义" : "跟随全局") : "";
+}
+
+function renderGroupPolicyForm() {
+  groupPolicyInputs.clear();
+  groupPolicyFields.replaceChildren();
+  const groupId = groupPolicyGroup.value;
+  if (groupId) {
+    const overrides = groupPolicies[groupId] ?? {};
+    for (const [key, field] of Object.entries(GROUP_POLICY_FIELDS)) {
+      const row = element("label", "group-policy-field");
+      const defaultValue = groupPolicyDefaults[key];
+      const input = element(field.min === undefined ? "select" : "input", "");
+      if (field.min === undefined) {
+        const on = field.on ?? "开启";
+        const off = field.off ?? "关闭";
+        input.append(groupPolicyOption("", `全局 · ${defaultValue ? on : off}`),
+          groupPolicyOption("true", on), groupPolicyOption("false", off));
+      } else {
+        input.type = "number";
+        input.min = String(field.min);
+        input.step = String(field.step ?? "any");
+        if (field.max !== undefined) input.max = String(field.max);
+        input.placeholder = `全局 ${defaultValue}`;
+      }
+      input.value = Object.hasOwn(overrides, key) ? String(overrides[key]) : "";
+      input.addEventListener("input", () => { groupPolicyDirty = true; });
+      row.append(element("span", "", field.label), input);
+      groupPolicyFields.append(row);
+      groupPolicyInputs.set(key, input);
+    }
+  }
+  groupPolicyDirty = false;
+  renderGroupPolicyBadge();
+  updateGroupPolicyControls();
+}
+
+function renderGroupPolicies(data) {
+  if (groupPolicySaving) return;
+  const previousId = groupPolicyGroup.value;
+  const previousOverrides = groupPolicies[previousId];
+  const previousDefaults = groupPolicyDefaults;
+  const ids = (data.allowed_group_ids ?? []).filter(id => typeof id === "string" && /^[0-9]+$/.test(id));
+  groupPolicyDefaults = data.group_policy_defaults ?? {};
+  groupPolicies = data.group_policies ?? {};
+  if (JSON.stringify(ids) !== JSON.stringify(groupPolicyIds)) {
+    groupPolicyIds = ids;
+    groupPolicyGroup.replaceChildren(...ids.map(id => groupPolicyOption(id, id)));
+    groupPolicyGroup.value = ids.includes(previousId) ? previousId : (ids[0] ?? "");
+  }
+  if (!ids.length) groupPolicyMsg.textContent = "群白名单为空，请先配置允许的群号。";
+  if (previousId !== groupPolicyGroup.value) {
+    if (ids.length) groupPolicyMsg.textContent = "";
+    renderGroupPolicyForm();
+  } else if (!groupPolicyDirty && (
+    JSON.stringify(previousOverrides) !== JSON.stringify(groupPolicies[previousId])
+    || JSON.stringify(previousDefaults) !== JSON.stringify(groupPolicyDefaults)
+  )) {
+    renderGroupPolicyForm();
+  } else {
+    renderGroupPolicyBadge();
+    updateGroupPolicyControls();
+  }
+}
+
+function clearGroupPolicies() {
+  groupPolicyIds = [];
+  groupPolicyDefaults = {};
+  groupPolicies = {};
+  groupPolicySaving = false;
+  groupPolicyGroup.replaceChildren();
+  groupPolicyGroup.value = "";
+  groupPolicyMsg.textContent = "";
+  renderGroupPolicyForm();
+}
+
+groupPolicyGroup.addEventListener("change", () => {
+  groupPolicyMsg.textContent = "";
+  renderGroupPolicyForm();
+});
+
+function fillGroupPolicyPreset(values, message) {
+  if (groupPolicySave.disabled) return;
+  for (const [key, value] of Object.entries(values)) {
+    groupPolicyInputs.get(key).value = String(value);
+  }
+  groupPolicyDirty = true;
+  groupPolicyMsg.textContent = message;
+}
+
+groupPolicyPreset.addEventListener("click", () => fillGroupPolicyPreset(
+  GROUP_POLICY_PRESET, "已填入低打扰预设，确认后点击「保存本群策略」。"
+));
+groupPolicyMute.addEventListener("click", () => fillGroupPolicyPreset(
+  { muted: true }, "已选中静音，保存后暂停本群自动回复。"
+));
+
+async function saveGroupPolicy(reset) {
+  if (groupPolicySave.disabled) return;
+  const generation = authGeneration;
+  const groupId = groupPolicyGroup.value;
+  const policy = {};
+  if (!reset) {
+    for (const [key, input] of groupPolicyInputs) {
+      if (input.validity?.valid === false) {
+        input.reportValidity();
+        groupPolicyMsg.textContent = `请检查「${GROUP_POLICY_FIELDS[key].label}」的数值。`;
+        return;
+      }
+      if (input.value !== "") {
+        policy[key] = GROUP_POLICY_FIELDS[key].min === undefined ? input.value === "true" : Number(input.value);
+      }
+    }
+  }
+  groupPolicySaving = true;
+  updateGroupPolicyControls();
+  groupPolicyMsg.textContent = "正在保存…";
+  try {
+    const response = await adminFetch("/api/group-policy", {
+      method: "POST",
+      body: JSON.stringify(reset ? { group_id: groupId, reset: true } : { group_id: groupId, policy }),
+    });
+    if (generation !== authGeneration) return;
+    const data = await response.json();
+    if (generation !== authGeneration) return;
+    if (!response.ok) throw new Error(data.error || "保存失败，请重试。");
+    // Prevent an older poll from replacing the settings returned by the write.
+    statusRequest?.abort();
+    statusRequest = null;
+    groupPolicies = data.group_policies;
+    renderGroupPolicyForm();
+    groupPolicyMsg.textContent = reset ? "已恢复跟随全局。" : "本群策略已保存并生效。";
+  } catch (error) {
+    if (generation === authGeneration) groupPolicyMsg.textContent = error.message || "保存失败，请重试。";
+  } finally {
+    if (generation === authGeneration) {
+      groupPolicySaving = false;
+      updateGroupPolicyControls();
+    }
+  }
+}
+
+groupPolicySave.addEventListener("click", () => saveGroupPolicy(false));
+groupPolicyReset.addEventListener("click", () => saveGroupPolicy(true));
 
 document.getElementById("refreshBtn").addEventListener("click", () => {
   clearTimeout(tokenTimer);

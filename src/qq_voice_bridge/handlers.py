@@ -11,8 +11,10 @@ from weakref import WeakValueDictionary
 from typing import Any, Awaitable, Callable
 
 from . import _group_message, _message_content, _poke_notice
+from ._group_policy import GroupPolicy
 from .config import BridgeConfig
 from .models import ChatType, CommandTask, SessionState
+from .settings import AccountSettingsStore
 from .tts_client import parse_say_emotion_prefix
 
 # Keep the original handlers import paths for callers.
@@ -98,8 +100,10 @@ class MessageHandler:
         fetch_message: FetchMessageCallback | None = None,
         fetch_group_history: FetchGroupHistoryCallback | None = None,
         wall_clock_fn: Callable[[], float] | None = None,
+        settings: AccountSettingsStore | None = None,
     ) -> None:
         self._config = config
+        self._settings = settings
         self._enqueue = enqueue
         self._dedup = deduplicator or MessageDeduplicator(ttl_sec=config.dedup_ttl_sec)
         self._random = random_fn or random.random
@@ -144,20 +148,33 @@ class MessageHandler:
         )
 
     def _group_quote_lookup_allowed(
-        self, group_id: str, sender_id: str, text: str, now: float
+        self, group_id: str, sender_id: str, text: str, now: float, policy: GroupPolicy
     ) -> bool:
+        if policy.muted:
+            return False
         command = parse_command(text, natural_chat=False)
-        if command and command[0] == "summary" and self._config.group_summary_enabled:
+        if command and command[0] == "summary" and policy.summary_enabled:
             return False  # Explicit summaries do not consume quote content.
         if command and command[0] == "ping":
             return True  # Group /ping is exempt from the chat cooldown.
         if sender_id in self._config.effective_group_vip_qq():
             last = self._group_vip_last_trigger.get(group_id)
-            cooldown = self._config.group_cooldown_sec
+            cooldown = policy.vip_cooldown_sec
         else:
             last = self._group_other_last_trigger.get(group_id)
-            cooldown = self._config.group_other_cooldown_sec
+            cooldown = policy.other_cooldown_sec
         return last is None or now - last >= cooldown
+
+    def _resolve_group_policy(self, group_id: str) -> GroupPolicy:
+        if self._settings is None:
+            return GroupPolicy.from_config(self._config)
+        return self._settings.resolve_group_policy(group_id, self._config)
+
+    def _record_group_muted(self, account_id: str, group_id: str, sender_id: str) -> None:
+        detail = f"sender={sender_id}"
+        logger.info("Group muted: group=%s %s", group_id, detail)
+        if self._on_skip is not None:
+            self._on_skip(account_id, f"group:{group_id}", "group_muted", detail)
 
     def _record_group_speaker(self, group_id: str, sender_id: str, now: float) -> None:
         _group_message._record_group_speaker(self, group_id, sender_id, now)
@@ -243,9 +260,9 @@ class MessageHandler:
             max_image_bytes=self._config.vision_max_bytes,
             max_images=self._config.vision_max_images,
         )
-        allow_lookup = (
-            chat_type != "group" or not reply_ids
-            or self._group_quote_lookup_allowed(target_id, sender_id, plain_text, self._clock())
+        policy = self._resolve_group_policy(target_id) if chat_type == "group" else None
+        allow_lookup = policy is None or not reply_ids or self._group_quote_lookup_allowed(
+            target_id, sender_id, plain_text, self._clock(), policy
         )
         is_reply_to_bot, quoted_sender_id, quoted_context, quoted_image_urls = (
             await _message_content._resolve_quoted(
@@ -284,7 +301,10 @@ class MessageHandler:
             and combined_images
             and self._config.vision_enabled
         )
-        if not rich_text and not (is_quote_only_mention or is_private_image_only or is_group_image_mention):
+        if not rich_text and not (
+            is_quote_only_mention or is_private_image_only or is_group_image_mention
+            or (policy is not None and policy.muted)
+        ):
             if chat_type == "group":
                 self._group_repeat_state.pop(target_id, None)
             return False
@@ -330,6 +350,7 @@ class MessageHandler:
             )
             return await self._enqueue(task)
 
+        assert policy is not None
         return await _group_message._handle_group_message(
             self,
             event,
@@ -347,6 +368,7 @@ class MessageHandler:
             quoted_context=quoted_context,
             combined_images=combined_images,
             now=now,
+            policy=policy,
         )
 
     def _check_group_cooldown(
@@ -356,9 +378,11 @@ class MessageHandler:
         sender_id: str,
         is_vip: bool,
         now: float,
+        policy: GroupPolicy | None = None,
     ) -> bool:
         return _group_message._check_group_cooldown(
-            self, account_id, group_id, sender_id, is_vip, now
+            self, account_id, group_id, sender_id, is_vip, now,
+            policy or self._resolve_group_policy(group_id),
         )
 
     def _check_summary_cooldown(
@@ -383,6 +407,7 @@ class MessageHandler:
         raw_segments: Any,
         is_direct: bool,
         now: float,
+        policy: GroupPolicy | None = None,
     ) -> str | None:
         return _group_message._update_and_check_group_repeat(
             self,
@@ -393,6 +418,7 @@ class MessageHandler:
             raw_segments=raw_segments,
             is_direct=is_direct,
             now=now,
+            policy=policy or self._resolve_group_policy(group_id),
         )
 
     async def _collect_group_summary_lines(
@@ -408,8 +434,12 @@ class MessageHandler:
             self, group_id, account_id, count=count, window_sec=window_sec, exclude_msg_id=exclude_msg_id
         )
 
-    def _should_chime_in(self, group_id: str, text: str, now: float) -> bool:
-        return _group_message._should_chime_in(self, group_id, text, now)
+    def _should_chime_in(
+        self, group_id: str, text: str, now: float, policy: GroupPolicy | None = None,
+    ) -> bool:
+        return _group_message._should_chime_in(
+            self, group_id, text, now, policy or self._resolve_group_policy(group_id)
+        )
 
     def _pick_poke_reply(self, chat_key: str, pool: tuple[str, ...]) -> str:
         return _poke_notice._pick_poke_reply(self, chat_key, pool)

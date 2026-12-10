@@ -208,6 +208,7 @@ class BridgeApplication:
     def _install_handler(self) -> None:
         self._handler = MessageHandler(
             config=self._config,
+            settings=self._settings,
             enqueue=self._worker.enqueue,
             on_skip=self._worker.record_skip,
             fetch_message=self._ws_client.get_msg if self._ws_client is not None else None,

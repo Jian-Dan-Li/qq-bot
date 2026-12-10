@@ -15,6 +15,7 @@ from aiohttp import BodyPartReader, MultipartReader, StreamReader, web
 from aiohttp.http_exceptions import BadHttpMessage
 
 from ._diagnostics import run_diagnostics
+from ._group_policy import is_group_id
 from ._health_stats import HealthStats
 from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
@@ -201,6 +202,7 @@ class AdminServer:
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_post("/api/diagnostics", self._handle_diagnostics)
         app.router.add_post("/api/mode", self._handle_set_mode)
+        app.router.add_post("/api/group-policy", self._handle_group_policy)
         app.router.add_post("/api/persona", self._handle_set_persona)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
         app.router.add_post("/api/stickers/settings", self._handle_set_sticker_settings)
@@ -392,6 +394,9 @@ class AdminServer:
             "persona": self._settings.get_persona(),
             "natural_chat_enabled": self._config.natural_chat_enabled,
             "account_modes": self._settings.snapshot(),
+            "allowed_group_ids": sorted(self._config.allowed_group_ids),
+            "group_policy_defaults": self._settings.get_group_policy_defaults(self._config),
+            "group_policies": self._settings.get_group_policies(),
             "llm_provider": self._config.llm_provider,
             "llm_model": self._config.llm_model,
             "worker": {
@@ -406,6 +411,35 @@ class AdminServer:
         if self._demo_messages is not None:
             payload["demo_sent"] = self._demo_messages()
         return web.json_response(payload)
+
+    async def _handle_group_policy(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+
+        body = await _read_json_object(request)
+        group_id = body.get("group_id")
+        if not is_group_id(group_id) or group_id not in self._config.allowed_group_ids:
+            return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
+
+        try:
+            if body.keys() == {"group_id", "reset"} and body["reset"] is True:
+                await asyncio.to_thread(self._settings.reset_group_policy, group_id)
+            elif body.keys() == {"group_id", "policy"}:
+                await asyncio.to_thread(self._settings.set_group_policy, group_id, body["policy"])
+            else:
+                raise ValueError("请提交 policy 对象或 reset: true。")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        policies = self._settings.get_group_policies()
+        overrides = policies.get(group_id, {})
+        return web.json_response({
+            "group_id": group_id,
+            "overrides": overrides,
+            "effective": self._settings.get_group_policy_defaults(self._config) | overrides,
+            "group_policies": policies,
+        })
 
     async def _handle_set_mode(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)

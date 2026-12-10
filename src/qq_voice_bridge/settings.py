@@ -5,10 +5,12 @@ import logging
 import os
 import tempfile
 import threading
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
-from .config import DEFAULT_PERSONA
+from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
+from .config import DEFAULT_PERSONA, BridgeConfig
 from .models import ReplyMode, VoiceLanguage
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ class AccountMismatchError(RuntimeError):
 
 
 class AccountSettingsStore:
-    """Persists per-account reply mode, occasional voice probability, and bot persona atomically."""
+    """Persists account reply settings and per-group policies atomically."""
 
     def __init__(
         self,
@@ -39,6 +41,7 @@ class AccountSettingsStore:
         self._path = settings_path
         self._lock = threading.RLock()
         self._account_modes: dict[str, ReplyMode] = {}
+        self._group_policies: dict[str, dict[str, Any]] = {}
         self._mode_versions: dict[str, int] = {}
         self._persona: str = default_persona
         self._occasional_voice_prob: float = default_voice_prob
@@ -75,6 +78,7 @@ class AccountSettingsStore:
                     exc,
                 )
                 self._account_modes = {}
+                self._group_policies = {}
                 return True
             if not isinstance(raw, dict):
                 self._retry_load = True
@@ -83,6 +87,7 @@ class AccountSettingsStore:
                     self._path,
                 )
                 self._account_modes = {}
+                self._group_policies = {}
                 return True
             modes = raw.get("account_modes", {})
             parsed: dict[str, ReplyMode] = {}
@@ -106,6 +111,7 @@ class AccountSettingsStore:
                     self._path,
                 )
             self._account_modes = parsed
+            self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
 
             saved_persona = raw.get("persona")
             if isinstance(saved_persona, str) and saved_persona.strip():
@@ -139,6 +145,69 @@ class AccountSettingsStore:
     def _ensure_loaded_locked(self) -> None:
         if self._retry_load and not self._load():
             raise OSError(f"Cannot safely overwrite unreadable settings file {self._path}")
+
+    def _parse_group_policies(self, raw: Any) -> dict[str, dict[str, Any]]:
+        policies: dict[str, dict[str, Any]] = {}
+        if not isinstance(raw, dict):
+            logger.warning("Ignoring invalid group policy map in %s: expected an object.", self._path)
+            return policies
+        for group_id, overrides in raw.items():
+            if not is_group_id(group_id) or not isinstance(overrides, dict):
+                logger.warning("Ignoring invalid group policy entry for %r in %s.", group_id, self._path)
+                continue
+            parsed: dict[str, Any] = {}
+            for field, value in overrides.items():
+                try:
+                    parsed[field] = validate_policy_value(field, value)
+                except ValueError as exc:
+                    logger.warning("Ignoring invalid group policy for %r in %s: %s", group_id, self._path, exc)
+            if parsed:
+                policies[group_id] = parsed
+        return policies
+
+    def get_group_policies(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {group_id: dict(overrides) for group_id, overrides in self._group_policies.items()}
+
+    @staticmethod
+    def get_group_policy_defaults(config: BridgeConfig) -> dict[str, Any]:
+        return asdict(GroupPolicy.from_config(config))
+
+    def resolve_group_policy(self, group_id: str, config: BridgeConfig) -> GroupPolicy:
+        defaults = GroupPolicy.from_config(config)
+        with self._lock:
+            overrides = self._group_policies.get(group_id)
+            return replace(defaults, **overrides) if overrides else defaults
+
+    def set_group_policy(self, group_id: str, overrides: dict[str, Any]) -> None:
+        """Replace the group's overrides. An empty object restores inheritance."""
+        if not is_group_id(group_id):
+            raise ValueError("group_id 必须是非空的 ASCII 数字字符串。")
+        if not isinstance(overrides, dict):
+            raise ValueError("policy 必须是 JSON 对象。")
+        validated = {key: validate_policy_value(key, value) for key, value in overrides.items()}
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = dict(self._group_policies)
+            if validated:
+                candidate[group_id] = validated
+            else:
+                candidate.pop(group_id, None)
+            if candidate == self._group_policies:
+                return
+            self._write_atomic(
+                self._build_payload(
+                    account_modes=self._account_modes,
+                    persona=self._persona,
+                    occasional_voice_prob=self._occasional_voice_prob,
+                    voice_language=self._voice_language,
+                    group_policies=candidate,
+                )
+            )
+            self._group_policies = candidate
+
+    def reset_group_policy(self, group_id: str) -> None:
+        self.set_group_policy(group_id, {})
 
     def get_mode(self, account_id: str) -> ReplyMode:
         key = str(account_id).strip()
@@ -304,9 +373,11 @@ class AccountSettingsStore:
         voice_language: VoiceLanguage,
         sticker_enabled: bool | None = None,
         sticker_prob: float | None = None,
+        group_policies: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         eff_enabled = self._sticker_enabled if sticker_enabled is None else sticker_enabled
         eff_prob = self._sticker_prob if sticker_prob is None else sticker_prob
+        policies = self._group_policies if group_policies is None else group_policies
         return {
             "account_modes": account_modes,
             "occasional_voice_prob": round(occasional_voice_prob, 3),
@@ -314,6 +385,7 @@ class AccountSettingsStore:
             "sticker_enabled": eff_enabled,
             "sticker_prob": round(eff_prob, 3),
             "persona": persona,
+            **({"group_policies": policies} if policies else {}),
         }
 
     def _write_atomic(self, payload_obj: dict[str, Any]) -> None:

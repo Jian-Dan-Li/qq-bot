@@ -61,8 +61,6 @@ async def _handle_notice_event(
     *,
     get_reply_pool: Callable[[bool], tuple[str, ...]],
 ) -> bool:
-    if not handler._config.poke_enabled:
-        return False
     if str(event.get("notice_type", "")).strip().lower() != "notify":
         return False
     if str(event.get("sub_type", "")).strip().lower() != "poke":
@@ -88,15 +86,23 @@ async def _handle_notice_event(
     raw_group = event.get("group_id")
     group_id = str(raw_group).strip() if raw_group is not None else ""
     chat_type: ChatType
+    vip_cooldown = handler._config.group_cooldown_sec
     if group_id:
         chat_type = "group"
         target_id = group_id
         if group_id not in handler._config.allowed_group_ids:
             return False
+        policy = handler._resolve_group_policy(group_id)
+        if policy.muted:
+            handler._record_group_muted(account_id, group_id, sender_id)
+            return False
+        if not policy.poke_enabled:
+            return False
+        vip_cooldown = policy.vip_cooldown_sec
     else:
         chat_type = "private"
         target_id = sender_id
-        if sender_id not in handler._config.allowed_private_qq:
+        if not handler._config.poke_enabled or sender_id not in handler._config.allowed_private_qq:
             return False
 
     now = handler._clock()
@@ -106,7 +112,7 @@ async def _handle_notice_event(
         handler._record_group_speaker(target_id, sender_id, now)
 
     cooldown = (
-        min(handler._config.poke_cooldown_sec, handler._config.group_cooldown_sec)
+        min(handler._config.poke_cooldown_sec, vip_cooldown)
         if is_vip
         else handler._config.poke_cooldown_sec
     )
@@ -119,7 +125,6 @@ async def _handle_notice_event(
         same_user = handler._poke_last_sender.get(cooldown_key) == sender_id
         already_warned = handler._poke_warned_in_cooldown.get(cooldown_key, False)
         if same_user and not already_warned:
-            handler._poke_warned_in_cooldown[cooldown_key] = True
             is_spam_warning = True
         else:
             detail = f"sender={sender_id} vip={is_vip} remaining={remaining:.1f}s"
@@ -127,11 +132,6 @@ async def _handle_notice_event(
             if handler._on_skip is not None:
                 handler._on_skip(account_id, chat_key, "poke_cooldown", detail)
             return False
-    else:
-        handler._poke_last_trigger[cooldown_key] = now
-        handler._poke_last_sender[cooldown_key] = sender_id
-        handler._poke_warned_in_cooldown[cooldown_key] = False
-
     if is_spam_warning:
         reply_text = handler._pick_poke_reply(chat_key, get_reply_pool(True))
         should_poke_back = False
@@ -145,13 +145,6 @@ async def _handle_notice_event(
             and can_poke_back
             and (handler._random() < handler._config.poke_back_prob)
         )
-        if should_poke_back:
-            handler._poke_back_last_trigger[chat_key] = now
-
-    if chat_type == "group":
-        handler._group_msgs_since_reply[target_id] = 0
-        handler._group_last_chime[target_id] = now
-
     task = CommandTask(
         request_id=uuid.uuid4().hex[:10],
         account_id=account_id,
@@ -165,4 +158,15 @@ async def _handle_notice_event(
         poke_back=should_poke_back,
         enqueued_monotonic=now,
     )
-    return await handler._enqueue(task)
+    if not await handler._enqueue(task):
+        return False
+    if not is_spam_warning:
+        handler._poke_last_trigger[cooldown_key] = now
+        handler._poke_last_sender[cooldown_key] = sender_id
+    handler._poke_warned_in_cooldown[cooldown_key] = is_spam_warning
+    if should_poke_back:
+        handler._poke_back_last_trigger[chat_key] = now
+    if chat_type == "group":
+        handler._group_msgs_since_reply[target_id] = 0
+        handler._group_last_chime[target_id] = now
+    return True

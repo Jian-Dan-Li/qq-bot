@@ -743,6 +743,31 @@ code {
 }
 
 .persona-controls { margin-top: 12px; }
+.group-policy-picker, .group-policy-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.group-policy-picker select { flex: 1; max-width: 220px; min-width: 0; }
+#groupPolicyBadge:empty, .group-policy-fields:empty { display: none; }
+.group-policy-actions { margin-top: 12px; }
+.group-policy-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 20px;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.group-policy-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 46%);
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-body);
+}
+.group-policy-field select, .group-policy-field input { width: 100%; min-width: 0; }
 .sticker-controls { border-top: none; padding-top: 0; margin-bottom: 12px; }
 .sticker-toggle { cursor: pointer; }
 #stickerUploadCategory { min-width: 150px; }
@@ -750,6 +775,10 @@ code {
 .demo-actions, .demo-table { margin-top: 10px; }
 #probBox.inactive { opacity: 0.55; }
 .memory-session, .memory-actions { display: grid; justify-items: start; gap: 4px; }
+
+@media (max-width: 580px) {
+  .group-policy-fields { grid-template-columns: minmax(0, 1fr); }
+}
 
 @media (max-width: 430px) {
   .rail { padding: 6px 8px; gap: 6px; }
@@ -766,6 +795,7 @@ code {
   section[id] { scroll-margin-top: 68px; }
   button, button.small, select, .sticker-tab, .sticker-toggle,
   input[type="password"], input[type="text"], input[type="range"] { min-height: 44px; }
+  .group-policy-field input { min-height: 44px; }
   .card-head { flex-wrap: wrap; }
   .msg, .timeline-body { overflow-wrap: anywhere; }
   .table-wrap { overscroll-behavior-x: contain; }

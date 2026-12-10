@@ -27,7 +27,9 @@ async function testAuthenticationLifecycle() {
       value: "",
       textContent: "",
       listeners: {},
-      replaceChildren() {},
+      children: [],
+      replaceChildren(...children) { this.children = children; },
+      append(...children) { this.children.push(...children); },
       classList: { add() {}, toggle() {} },
       addEventListener(type, listener) { this.listeners[type] = listener; },
     });
@@ -37,7 +39,11 @@ async function testAuthenticationLifecycle() {
     AbortController, DOMException, Headers,
     document: {
       getElementById: getNode, querySelectorAll: () => [], querySelector: () => null,
-      createElement: () => ({}),
+      createElement: () => ({
+        value: "", children: [], listeners: {},
+        append(...children) { this.children.push(...children); },
+        addEventListener(type, listener) { this.listeners[type] = listener; },
+      }),
     },
     window: {
       localStorage, sessionStorage,
@@ -100,6 +106,7 @@ async function testAuthenticationLifecycle() {
   assert.equal(requests.length, 0);
 
   tokenInput.value = "token-A";
+  getNode("rememberDevice").checked = true;
   tokenInput.listeners.input();
   finishPersona({});
   let parsed = false;
@@ -109,6 +116,85 @@ async function testAuthenticationLifecycle() {
   assert.equal(run("rejectedToken"), null);
   assert.equal(getNode("personaMsg").textContent, "");
   assert.equal(getNode("saveMsg").textContent, "");
+
+  run(`renderStatus = data => renderGroupPolicies(data);
+    var groupStatusFixture = {
+      allowed_group_ids: ["88", "99"], group_policies: { "99": { muted: true } },
+      group_policy_defaults: { muted: false, keyword_enabled: true, chime_enabled: true,
+        chime_cooldown_sec: 30, chime_prob: 0.25, chime_min_msgs: 3, other_cooldown_sec: 15,
+        vip_cooldown_sec: 5, repeat_enabled: true, repeat_cooldown_sec: 60,
+        poke_enabled: true, summary_enabled: true }
+    };`);
+  const refresh = run("loadStatus(true)");
+  requests.shift().resolve({ ok: true, status: 200, json: async () => run("groupStatusFixture") });
+  await refresh;
+  const selector = getNode("groupPolicyGroup");
+  const badge = getNode("groupPolicyBadge");
+  const msg = getNode("groupPolicyMsg");
+  const field = key => run(`groupPolicyInputs.get("${key}")`);
+  assert.deepEqual(selector.children.map(option => option.value), ["88", "99"]);
+  assert.equal(badge.textContent, "跟随全局");
+  selector.value = "99";
+  selector.listeners.change();
+  assert.equal(badge.textContent, "已静音");
+  assert.equal(field("muted").value, "true");
+  selector.value = "88";
+  selector.listeners.change();
+  assert.equal(getNode("groupPolicyFields").children.length, 12);
+  assert.equal(field("chime_prob").placeholder, "全局 0.25");
+  getNode("groupPolicyPreset").listeners.click();
+  assert.equal(field("keyword_enabled").value, "false");
+  assert.equal(field("other_cooldown_sec").value, "120");
+  assert.match(msg.textContent, /保存/);
+  run("renderGroupPolicies(groupStatusFixture)");
+  assert.equal(field("other_cooldown_sec").value, "120");
+
+  const save = getNode("groupPolicySave").listeners.click();
+  const pendingSave = requests.shift();
+  const body = JSON.parse(pendingSave.options.body);
+  assert.equal(pendingSave.url, "/api/group-policy");
+  assert.equal(pendingSave.options.headers.get("Authorization"), "Bearer token-A");
+  assert.deepEqual(body, { group_id: "88", policy: {
+    muted: false, keyword_enabled: false, chime_enabled: false, other_cooldown_sec: 120,
+    repeat_enabled: false, poke_enabled: false,
+  } });
+  pendingSave.resolve({ ok: true, status: 200, json: async () => ({
+    group_policies: { "88": body.policy, "99": { muted: true } },
+  }) });
+  await save;
+  assert.equal(badge.textContent, "已自定义");
+
+  const reset = getNode("groupPolicyReset").listeners.click();
+  const pendingReset = requests.shift();
+  assert.deepEqual(JSON.parse(pendingReset.options.body), { group_id: "88", reset: true });
+  pendingReset.resolve({ ok: true, status: 200, json: async () => ({
+    group_policies: { "99": { muted: true } },
+  }) });
+  await reset;
+  assert.equal(badge.textContent, "跟随全局");
+  assert.equal(field("other_cooldown_sec").value, "");
+  run("renderGroupPolicies({ ...groupStatusFixture, allowed_group_ids: [] })");
+  assert.ok(getNode("groupPolicySave").disabled);
+  assert.match(msg.textContent, /白名单/);
+  run("renderGroupPolicies(groupStatusFixture)");
+  getNode("groupPolicyMute").listeners.click();
+  assert.equal(field("muted").value, "true");
+  const staleSave = getNode("groupPolicySave").listeners.click();
+  const staleRequest = requests.shift();
+  let finishSave;
+  staleRequest.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { finishSave = resolve; }) });
+  await tick();
+  assert.equal(typeof finishSave, "function");
+  localStorage.removeItem(tokenKey);
+  listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  assert.ok(staleRequest.options.signal.aborted);
+  finishSave({ group_policies: { "88": { muted: true } } });
+  await staleSave;
+  assert.deepEqual(selector.children, []);
+  assert.equal(badge.textContent, "");
+  assert.equal(msg.textContent, "");
+  assert.equal(getNode("groupPolicyFields").children.length, 0);
+  assert.equal(run("groupPolicyInputs.size"), 0);
 }
 
 testAuthenticationLifecycle().catch(error => {
