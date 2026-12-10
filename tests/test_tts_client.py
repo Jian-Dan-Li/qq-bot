@@ -350,3 +350,85 @@ def test_cleanup_expired_files_only_removes_matching_wavs_at_or_past_ttl(
     assert client.cleanup_expired_files() == 0
     assert client.cleanup_expired_files(retention_sec=30) == 1
     assert {item.name for item in outbox.iterdir()} == {"manual.wav", ".tts-fresh.wav.tmp"}
+
+
+@pytest.mark.asyncio
+async def test_gpt_sovits_client_forwards_advanced_tuning_and_dedupes_aux_refs(
+    tmp_path: Path,
+) -> None:
+    refs_file = tmp_path / "voice_refs.json"
+    refs_file.write_text(
+        json.dumps(
+            {
+                "normal": {
+                    "ref_audio": "E:/refs/normal.wav",
+                    "ref_text": "normal prompt",
+                    "ref_lang": "all_ja",
+                    "top_k": 10,
+                    "top_p": 0.9,
+                    "temperature": 0.85,
+                    "repetition_penalty": 1.35,
+                    "cfg_rate": 1.3,
+                    "fragment_interval": 0.25,
+                    "aux_ref_audio_paths": [
+                        "E:/refs/normal.wav",
+                        "E:/refs/soft.wav",
+                        "E:/refs/soft.wav",
+                        "E:/refs/stern.wav",
+                    ],
+                },
+                "stern": {
+                    "ref_audio": "E:/refs/stern.wav",
+                    "ref_text": "stern prompt",
+                    "ref_lang": "all_ja",
+                    "top_k": True,  # bool must be ignored in favor of config fallback
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=WAV_BYTES)
+
+    cfg = BridgeConfig(
+        outbox_dir=tmp_path / "outbox",
+        tts_ref_audio="E:/refs/fallback.wav",
+        tts_ref_text="fallback",
+        tts_ref_lang="all_ja",
+        tts_emotion_refs_file=refs_file,
+        tts_aux_ref_audios=("E:/refs/normal.wav", "E:/refs/stern.wav"),
+        tts_top_k=12,
+        tts_top_p=0.95,
+        tts_temperature=0.9,
+        tts_repetition_penalty=1.3,
+        tts_speed_factor=1.05,
+        tts_cfg_rate=0.0,
+        tts_fragment_interval=0.3,
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = GPTSoVITSClient(cfg, http_client=http_client)
+        p1 = await client.synthesize("テスト", text_lang="ja", emotion="normal")
+        p2 = await client.synthesize("テスト二", text_lang="ja", emotion="stern")
+        client.cleanup_file(p1)
+        client.cleanup_file(p2)
+
+    assert len(captured) == 2
+    assert captured[0]["top_k"] == 10
+    assert captured[0]["top_p"] == 0.9
+    assert captured[0]["temperature"] == 0.85
+    assert captured[0]["repetition_penalty"] == 1.35
+    assert captured[0]["cfg_rate"] == 1.3
+    assert captured[0]["fragment_interval"] == 0.25
+    assert captured[0]["speed_factor"] == 1.05
+    assert captured[0]["aux_ref_audio_paths"] == ["E:/refs/soft.wav", "E:/refs/stern.wav"]
+
+    assert captured[1]["top_k"] == 12
+    assert captured[1]["top_p"] == 0.95
+    assert captured[1]["temperature"] == 0.9
+    assert captured[1]["aux_ref_audio_paths"] == ["E:/refs/normal.wav"]

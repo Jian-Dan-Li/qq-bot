@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -44,6 +45,38 @@ class VoiceRefProfile:
     sample_steps: int | None = None
     speed_factor: float | None = None
     temperature: float | None = None
+    aux_ref_audio_paths: tuple[str, ...] = ()
+    top_k: int | None = None
+    top_p: float | None = None
+    repetition_penalty: float | None = None
+    cfg_rate: float | None = None
+    fragment_interval: float | None = None
+
+
+def _valid_int(raw: object, *, minimum: int) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= minimum:
+        return raw
+    return None
+
+
+def _valid_float(raw: object, *, minimum: float, maximum: float) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and minimum <= val <= maximum:
+            return val
+    return None
+
+
+def _parse_aux_refs(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    result: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in result:
+                result.append(cleaned)
+    return tuple(result)
 
 
 EMOTION_LABELS_ZH: dict[str, str] = {
@@ -305,20 +338,19 @@ class GPTSoVITSClient:
             if not emo or not ref_audio or not ref_text:
                 continue
             ref_lang = str(item.get("ref_lang") or "").strip()
-            steps_raw = item.get("sample_steps")
-            speed_raw = item.get("speed_factor")
-            temp_raw = item.get("temperature")
-            sample_steps = int(steps_raw) if isinstance(steps_raw, int) and steps_raw >= 1 else None
-            speed_factor = (
-                float(speed_raw)
-                if isinstance(speed_raw, (int, float)) and 0.5 <= float(speed_raw) <= 2.0
-                else None
+            sample_steps = _valid_int(item.get("sample_steps"), minimum=1)
+            speed_factor = _valid_float(item.get("speed_factor"), minimum=0.5, maximum=2.0)
+            temperature = _valid_float(item.get("temperature"), minimum=0.1, maximum=2.0)
+            top_k = _valid_int(item.get("top_k"), minimum=1)
+            top_p = _valid_float(item.get("top_p"), minimum=0.05, maximum=1.0)
+            repetition_penalty = _valid_float(
+                item.get("repetition_penalty"), minimum=0.5, maximum=3.0
             )
-            temperature = (
-                float(temp_raw)
-                if isinstance(temp_raw, (int, float)) and 0.1 <= float(temp_raw) <= 2.0
-                else None
+            cfg_rate = _valid_float(item.get("cfg_rate"), minimum=0.0, maximum=5.0)
+            fragment_interval = _valid_float(
+                item.get("fragment_interval"), minimum=0.01, maximum=2.0
             )
+            aux_refs = _parse_aux_refs(item.get("aux_ref_audio_paths"))
             parsed[emo] = VoiceRefProfile(
                 ref_audio=ref_audio,
                 ref_text=ref_text,
@@ -326,6 +358,12 @@ class GPTSoVITSClient:
                 sample_steps=sample_steps,
                 speed_factor=speed_factor,
                 temperature=temperature,
+                aux_ref_audio_paths=aux_refs,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                cfg_rate=cfg_rate,
+                fragment_interval=fragment_interval,
             )
         self._refs_cache_mtime_ns = stat.st_mtime_ns
         self._refs_cache = parsed
@@ -402,10 +440,48 @@ class GPTSoVITSClient:
             "media_type": "wav",
             "streaming_mode": False,
         }
-        if profile.speed_factor is not None:
-            payload["speed_factor"] = profile.speed_factor
-        if profile.temperature is not None:
-            payload["temperature"] = profile.temperature
+        speed_factor = (
+            profile.speed_factor
+            if profile.speed_factor is not None
+            else self._config.tts_speed_factor
+        )
+        temperature = (
+            profile.temperature
+            if profile.temperature is not None
+            else self._config.tts_temperature
+        )
+        top_k = profile.top_k if profile.top_k is not None else self._config.tts_top_k
+        top_p = profile.top_p if profile.top_p is not None else self._config.tts_top_p
+        repetition_penalty = (
+            profile.repetition_penalty
+            if profile.repetition_penalty is not None
+            else self._config.tts_repetition_penalty
+        )
+        cfg_rate = profile.cfg_rate if profile.cfg_rate is not None else self._config.tts_cfg_rate
+        fragment_interval = (
+            profile.fragment_interval
+            if profile.fragment_interval is not None
+            else self._config.tts_fragment_interval
+        )
+        raw_aux_refs = profile.aux_ref_audio_paths or self._config.tts_aux_ref_audios
+        aux_refs = [p for p in raw_aux_refs if p and p != profile.ref_audio]
+
+        if speed_factor is not None:
+            payload["speed_factor"] = speed_factor
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if repetition_penalty is not None:
+            payload["repetition_penalty"] = repetition_penalty
+        if cfg_rate is not None:
+            payload["cfg_rate"] = cfg_rate
+        if fragment_interval is not None:
+            payload["fragment_interval"] = fragment_interval
+        if aux_refs:
+            payload["aux_ref_audio_paths"] = aux_refs
 
         client = await self._client()
         try:

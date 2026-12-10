@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -42,6 +43,44 @@ def _parse_id_set(raw: str | None) -> frozenset[str]:
     if not raw:
         return frozenset()
     return frozenset(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_csv_tuple(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    seen: list[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return tuple(seen)
+
+
+def _parse_optional_int(raw: str | None, *, minimum: int = 1) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    value = int(raw.strip())
+    if value < minimum:
+        raise ValueError(f"Expected integer >= {minimum}, got {value}")
+    return value
+
+
+def _parse_optional_float(
+    raw: str | None,
+    *,
+    minimum: float = 0.0,
+    maximum: float | None = None,
+) -> float | None:
+    if raw is None or not raw.strip():
+        return None
+    value = float(raw.strip())
+    if not math.isfinite(value):
+        raise ValueError(f"Expected finite float, got {value}")
+    if value < minimum:
+        raise ValueError(f"Expected float >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"Expected float <= {maximum}, got {value}")
+    return value
 
 
 def _parse_int(raw: str | None, default: int, *, minimum: int = 1) -> int:
@@ -159,7 +198,7 @@ class BridgeConfig:
     memory_max_turns: int = 10
     memory_ttl_sec: int = 7200
 
-    # GPT-SoVITS V5 Turbo (/tts)
+    # GPT-SoVITS (/tts: v2ProPlus / v5dev / v5turbo)
     tts_url: str = "http://127.0.0.1:9880/tts"
     tts_ref_audio: str = ""
     tts_ref_text: str = ""
@@ -168,6 +207,14 @@ class BridgeConfig:
     tts_sample_steps: int = 4
     tts_timeout_sec: float = 60.0
     tts_emotion_refs_file: Path = field(default_factory=lambda: Path("./data/voice_refs.json"))
+    tts_aux_ref_audios: tuple[str, ...] = ()
+    tts_top_k: int | None = None
+    tts_top_p: float | None = None
+    tts_temperature: float | None = None
+    tts_repetition_penalty: float | None = None
+    tts_speed_factor: float | None = None
+    tts_cfg_rate: float | None = None
+    tts_fragment_interval: float | None = None
 
     # Storage & queue
     outbox_dir: Path = field(default_factory=lambda: Path("./data/outbox"))
@@ -348,6 +395,24 @@ class BridgeConfig:
             tts_emotion_refs_file=Path(
                 os.getenv("TTS_EMOTION_REFS_FILE", "./data/voice_refs.json").strip()
                 or "./data/voice_refs.json"
+            ),
+            tts_aux_ref_audios=_parse_csv_tuple(os.getenv("TTS_AUX_REF_AUDIOS")),
+            tts_top_k=_parse_optional_int(os.getenv("TTS_TOP_K"), minimum=1),
+            tts_top_p=_parse_optional_float(os.getenv("TTS_TOP_P"), minimum=0.05, maximum=1.0),
+            tts_temperature=_parse_optional_float(
+                os.getenv("TTS_TEMPERATURE"), minimum=0.1, maximum=2.0
+            ),
+            tts_repetition_penalty=_parse_optional_float(
+                os.getenv("TTS_REPETITION_PENALTY"), minimum=0.5, maximum=3.0
+            ),
+            tts_speed_factor=_parse_optional_float(
+                os.getenv("TTS_SPEED_FACTOR"), minimum=0.5, maximum=2.0
+            ),
+            tts_cfg_rate=_parse_optional_float(
+                os.getenv("TTS_CFG_RATE"), minimum=0.0, maximum=5.0
+            ),
+            tts_fragment_interval=_parse_optional_float(
+                os.getenv("TTS_FRAGMENT_INTERVAL"), minimum=0.01, maximum=2.0
             ),
             outbox_dir=Path(os.getenv("OUTBOX_DIR", "./data/outbox").strip() or "./data/outbox"),
             settings_file=Path(
