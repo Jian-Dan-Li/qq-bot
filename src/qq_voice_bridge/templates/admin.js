@@ -78,16 +78,66 @@ document.querySelectorAll(".rail-link").forEach(link => {
 });
 
 const tokenInput = document.getElementById("adminToken");
-const savedToken = sessionStorage.getItem("qq_bridge_admin_token");
+const rememberDevice = document.getElementById("rememberDevice");
+const clearTokenBtn = document.getElementById("clearTokenBtn");
+const tokenStorageKey = "qq_bridge_admin_token";
+
+function readToken(storageName) {
+  try {
+    return window[storageName].getItem(tokenStorageKey)?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeToken(storageName, token) {
+  try {
+    const storage = window[storageName];
+    if (token) storage.setItem(tokenStorageKey, token);
+    else storage.removeItem(tokenStorageKey);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function syncStoredToken() {
+  const token = tokenInput.value.trim();
+  if (rememberDevice.checked) {
+    writeToken("localStorage", token);
+    writeToken("sessionStorage", "");
+  } else {
+    writeToken("localStorage", "");
+    writeToken("sessionStorage", token);
+  }
+}
+
+const rememberedToken = readToken("localStorage");
+const savedToken = rememberedToken || readToken("sessionStorage");
+rememberDevice.checked = Boolean(rememberedToken);
 if (savedToken) tokenInput.value = savedToken;
+rememberDevice.addEventListener("change", syncStoredToken);
 tokenInput.addEventListener("input", () => {
-  sessionStorage.setItem("qq_bridge_admin_token", tokenInput.value);
+  syncStoredToken();
   statusRequest?.abort();
   rejectedToken = null;
   const token = tokenInput.value.trim();
   showUnauthenticated(token ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
   clearTimeout(tokenTimer);
   if (token) tokenTimer = setTimeout(() => loadStatus(true), 350);
+});
+clearTokenBtn.addEventListener("click", () => {
+  clearTimeout(tokenTimer);
+  statusRequest?.abort();
+  statusRequest = null;
+  rejectedToken = null;
+  tokenInput.value = "";
+  rememberDevice.checked = false;
+  const clearedLocal = writeToken("localStorage", "");
+  const clearedSession = writeToken("sessionStorage", "");
+  showUnauthenticated(clearedLocal && clearedSession
+    ? "已退出并清除本机保存的凭据。"
+    : "已退出，但浏览器限制了存储访问，无法确认本机保存的凭据已清除。");
 });
 
 const personaInput = document.getElementById("personaInput");
@@ -174,6 +224,7 @@ function updateActionButtons() {
 }
 
 function showUnauthenticated(message) {
+  memoryRequest?.abort();
   memoryRequest = null;
   authenticated = false;
   displayedAccountId = null;
@@ -213,7 +264,9 @@ async function adminFetch(path, options = {}, token = tokenInput.value.trim()) {
   headers.set("Authorization", "Bearer " + token);
   if (typeof options.body === "string") headers.set("Content-Type", "application/json");
   const res = await fetch(path, { ...options, headers });
-  if (token !== tokenInput.value.trim()) throw new DOMException("Token changed", "AbortError");
+  if (options.signal?.aborted || token !== tokenInput.value.trim()) {
+    throw new DOMException("Request canceled", "AbortError");
+  }
   if (res.status === 401 || res.status === 403) {
     rejectedToken = token;
     showUnauthenticated(res.status === 401 ? "管理 Token 无效，请重新输入。" : "管理接口不可访问。");
@@ -252,7 +305,9 @@ async function loadStatus(syncForms = false, force = false) {
     showAuthMessage("");
     renderStatus(data, needsSync);
   } catch (error) {
-    if (error.name !== "AbortError") showAuthMessage("暂时无法获取管理状态，稍后会自动重试。");
+    if (!controller.signal.aborted && error.name !== "AbortError") {
+      showAuthMessage("暂时无法获取管理状态，稍后会自动重试。");
+    }
   } finally {
     if (statusRequest === controller) statusRequest = null;
   }
@@ -433,7 +488,7 @@ function updateMemoryButtons() {
 
 async function clearMemory(scope, target) {
   if (!authenticated || memoryRequest) return;
-  const request = {};
+  const request = new AbortController();
   memoryRequest = request;
   updateMemoryButtons();
   const msgEl = document.getElementById("memoryMsg");
@@ -442,6 +497,7 @@ async function clearMemory(scope, target) {
   try {
     const res = await adminFetch("/api/memory/clear", {
       method: "POST",
+      signal: request.signal,
       body: JSON.stringify(scope),
     });
     const body = await res.json();

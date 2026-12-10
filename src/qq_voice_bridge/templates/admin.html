@@ -52,12 +52,19 @@
         <div class="token-bar">
           <div class="token-wrap">
             <span class="field-icon"><i data-icon="key-round" class="icon-sm"></i></span>
-            <input type="password" id="adminToken" placeholder="ADMIN_TOKEN" aria-label="ADMIN_TOKEN" aria-describedby="authMsg" />
+            <input type="password" id="adminToken" name="adminToken" autocomplete="current-password" placeholder="ADMIN_TOKEN" aria-label="ADMIN_TOKEN" aria-describedby="authMsg" />
           </div>
           <button class="secondary" id="refreshBtn" type="button">
             <i data-icon="refresh-cw" class="icon-sm"></i>
             <span>刷新</span>
           </button>
+          <div class="token-options">
+            <label class="remember-device">
+              <input type="checkbox" id="rememberDevice" autocomplete="off" />
+              记住此设备
+            </label>
+            <button class="secondary" id="clearTokenBtn" type="button">退出并清除</button>
+          </div>
         </div>
       </header>
       <p class="msg" id="authMsg" role="status">请输入管理 Token 查看运行状态。</p>

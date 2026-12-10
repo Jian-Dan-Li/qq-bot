@@ -151,6 +151,20 @@ h1 {
   gap: 8px;
   flex-wrap: wrap;
 }
+.token-options,
+.remember-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.token-options {
+  flex-wrap: wrap;
+}
+.remember-device {
+  min-height: 44px;
+  cursor: pointer;
+}
+.remember-device input { margin: 0; }
 .token-wrap {
   position: relative;
   display: flex;
@@ -679,9 +693,11 @@ code {
   .card, .stat-card {
     padding: 16px;
   }
-  .token-bar, .token-wrap {
+  .token-bar, .token-options {
     width: 100%;
   }
+  .token-options { justify-content: space-between; }
+  .token-wrap { flex: 1; min-width: 0; }
   .token-wrap input[type="password"] {
     min-width: 0;
     width: 100%;
@@ -729,8 +745,6 @@ code {
   }
   .rail-status { flex-direction: column; gap: 3px; }
   section[id] { scroll-margin-top: 68px; }
-  .token-bar { flex-wrap: nowrap; }
-  .token-wrap { flex: 1; min-width: 0; }
   button, button.small, select, .sticker-tab, .sticker-toggle,
   input[type="password"], input[type="text"], input[type="range"] { min-height: 44px; }
   .card-head { flex-wrap: wrap; }

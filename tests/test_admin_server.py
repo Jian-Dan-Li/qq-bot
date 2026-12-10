@@ -104,6 +104,8 @@ async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None
         resp = await client.get("/api/status")
         assert resp.status == 401
         assert resp.headers["Cache-Control"] == "no-store"
+        resp = await client.get("/api/status", headers={"Authorization": "Bearer wrong-token"})
+        assert resp.status == 401
         resp = await client.get("/api/status", headers=AUTH)
         assert resp.status == 200
         assert resp.headers["Cache-Control"] == "no-store"
@@ -245,12 +247,17 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert not re.search(r"<style\b|\sstyle\s*=", body, re.I)
         for element_id in (
             'id="adminToken"',
+            'id="rememberDevice"',
+            'id="clearTokenBtn"',
             'id="saveModeBtn"',
             'id="savePersonaBtn"',
             'id="stickerTabs"',
             'id="logsBody"',
         ):
             assert element_id in body
+        assert re.search(r'<input\b[^>]*id="adminToken"[^>]*autocomplete="current-password"', body)
+        assert re.search(r'<input\b[^>]*type="checkbox"[^>]*id="rememberDevice"', body)
+        assert "记住此设备" in body and "退出并清除" in body
 
         head_resp = await client.head("/")
         assert head_resp.status == 200
@@ -263,6 +270,10 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert script.content_type in {"text/javascript", "application/javascript"}
         assert script.headers["X-Content-Type-Options"] == "nosniff"
         js = await script.text()
+        assert 'readToken("localStorage")' in js and 'readToken("sessionStorage")' in js
+        assert 'rememberDevice.addEventListener("change", syncStoredToken)' in js
+        assert 'clearTokenBtn.addEventListener("click"' in js
+        assert 'headers.set("Authorization", "Bearer " + token)' in js
         assert 'id="memoryMsg" role="status"' in body
         assert "window.confirm(" in js
         assert "clearMemory({ account_id: m.account_id, chat_key: m.chat_key }" in js
