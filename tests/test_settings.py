@@ -427,3 +427,54 @@ def test_unhashable_modes_preserve_valid_accounts(tmp_path, caplog):
     path.write_text(json.dumps({"account_modes": {"1": [], "2": {}, "3": "voice"}}))
     assert AccountSettingsStore(path).snapshot() == {"3": "voice"}
     assert caplog.text.count("Ignoring invalid reply mode") == 2
+
+
+@pytest.mark.parametrize("tuning", [
+    None, [], {"unknown": 1}, {"top_k": 0}, {"top_k": True}, {"top_k": 1.0},
+    {"top_p": False}, {"top_p": 0.049}, {"temperature": float("nan")},
+    {"temperature": 2.1}, {"speed_factor": float("inf")}, {"speed_factor": "1.0"},
+    {"fragment_interval": 0}, {"repetition_penalty": 3.01}, {"use_aux_refs": 1},
+    {"top_p": 10**400},
+])
+def test_reject_invalid_tts_tuning(tmp_path: Path, tuning) -> None:
+    store = AccountSettingsStore(tmp_path / "settings.json")
+    with pytest.raises(ValueError):
+        store.set_tts_tuning(tuning)
+    assert store.get_tts_tuning() == {}
+    assert not store.path.exists()
+
+
+def test_tuning_and_presets_persist_atomically(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "modes.json"
+    path.write_text('{"account_modes":{"1":"both"}}', encoding="utf-8")
+    store = AccountSettingsStore(path)
+    assert store.get_tts_tuning() == store.get_persona_presets() == {}
+    tuning = {"top_k": 1, "top_p": 0.05, "temperature": 2, "repetition_penalty": 0.5,
+              "speed_factor": 2, "fragment_interval": 0.01, "use_aux_refs": False}
+    store.set_tts_tuning(tuning)
+    for name, text in [("", "x"), ("x" * 33, "x"), ("0", ""), ("0", "x" * 2001)]:
+        with pytest.raises(ValueError):
+            store.save_persona_preset(name, text)
+    for i in range(20):
+        store.save_persona_preset(str(i), "original")
+    store.save_persona_preset("0", "updated")
+    with pytest.raises(ValueError):
+        store.save_persona_preset("21", "x")
+    store.apply_persona_preset("0")
+    store.set_group_policy("88", {"persona_preset": "0", "muted": True})
+    store = AccountSettingsStore(path)
+    assert store.get_mode("1") == "both"
+    assert store.get_tts_tuning() == tuning
+    assert store.get_persona() == store.get_persona_presets()["0"] == "updated"
+
+    def fail(payload):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_write_atomic", fail)
+    with pytest.raises(OSError):
+        store.delete_persona_preset("0")
+    with pytest.raises(OSError):
+        store.set_tts_tuning({})
+    assert store.get_tts_tuning() == tuning
+    assert store.get_persona_presets()["0"] == "updated"
+    assert store.get_group_policies()["88"]["persona_preset"] == "0"

@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from itertools import chain
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 from urllib.parse import urlparse
 
 import httpx
 
 from .config import BridgeConfig
+from .settings import TTS_RANGES, AccountSettingsStore, validate_tts_tuning
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +62,8 @@ def _valid_int(raw: object, *, minimum: int) -> int | None:
 
 def _valid_float(raw: object, *, minimum: float, maximum: float) -> float | None:
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        val = float(raw)
-        if math.isfinite(val) and minimum <= val <= maximum:
-            return val
+        if minimum <= raw <= maximum and math.isfinite(raw):
+            return float(raw)
     return None
 
 
@@ -280,6 +280,27 @@ class TTSClientProtocol(Protocol):
     def cleanup_file(self, path: Path) -> None: ...
 
 
+class PreviewTTSClient(Protocol):
+    def available_emotions(self) -> list[str]: ...
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        text_lang: str | None = None,
+        emotion: str | None = None,
+        tuning: dict[str, Any] | None = None,
+    ) -> Path: ...
+    def cleanup_file(self, path: Path) -> None: ...
+
+
+def tts_tuning_defaults(config: BridgeConfig) -> dict[str, Any]:
+    return {
+        "top_k": config.tts_top_k,
+        **{key: getattr(config, f"tts_{key}") for key in TTS_RANGES},
+        "use_aux_refs": True,
+    }
+
+
 def is_valid_wav_bytes(data: bytes) -> bool:
     return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
@@ -304,7 +325,14 @@ def _clean_tts_text(raw: str) -> str:
 class GPTSoVITSClient:
     """Client for local GPT-SoVITS api_v2.py /tts endpoint (V5 Turbo defaults)."""
 
-    def __init__(self, config: BridgeConfig, http_client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        config: BridgeConfig,
+        http_client: httpx.AsyncClient | None = None,
+        *,
+        settings: AccountSettingsStore | None = None,
+    ) -> None:
+        self._settings = settings
         self._config = config
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
@@ -420,6 +448,7 @@ class GPTSoVITSClient:
         *,
         text_lang: str | None = None,
         emotion: str | None = None,
+        tuning: dict[str, Any] | None = None,
     ) -> Path:
         clean_text = _clean_tts_text(text)
         if not clean_text:
@@ -440,48 +469,22 @@ class GPTSoVITSClient:
             "media_type": "wav",
             "streaming_mode": False,
         }
-        speed_factor = (
-            profile.speed_factor
-            if profile.speed_factor is not None
-            else self._config.tts_speed_factor
-        )
-        temperature = (
-            profile.temperature
-            if profile.temperature is not None
-            else self._config.tts_temperature
-        )
-        top_k = profile.top_k if profile.top_k is not None else self._config.tts_top_k
-        top_p = profile.top_p if profile.top_p is not None else self._config.tts_top_p
-        repetition_penalty = (
-            profile.repetition_penalty
-            if profile.repetition_penalty is not None
-            else self._config.tts_repetition_penalty
-        )
-        cfg_rate = profile.cfg_rate if profile.cfg_rate is not None else self._config.tts_cfg_rate
-        fragment_interval = (
-            profile.fragment_interval
-            if profile.fragment_interval is not None
-            else self._config.tts_fragment_interval
-        )
-        raw_aux_refs = profile.aux_ref_audio_paths or self._config.tts_aux_ref_audios
-        aux_refs = [p for p in raw_aux_refs if p and p != profile.ref_audio]
-
-        if speed_factor is not None:
-            payload["speed_factor"] = speed_factor
-        if temperature is not None:
-            payload["temperature"] = temperature
-        if top_k is not None:
-            payload["top_k"] = top_k
-        if top_p is not None:
-            payload["top_p"] = top_p
-        if repetition_penalty is not None:
-            payload["repetition_penalty"] = repetition_penalty
-        if cfg_rate is not None:
-            payload["cfg_rate"] = cfg_rate
-        if fragment_interval is not None:
-            payload["fragment_interval"] = fragment_interval
-        if aux_refs:
-            payload["aux_ref_audio_paths"] = aux_refs
+        params = tts_tuning_defaults(self._config)
+        if self._settings is not None:
+            params.update(self._settings.get_tts_tuning())
+        for key in ("top_k", *TTS_RANGES):
+            value = getattr(profile, key)
+            if value is not None:
+                params[key] = value
+        if tuning is not None:
+            params.update(validate_tts_tuning(tuning))
+        if params.pop("use_aux_refs"):
+            raw_aux_refs = profile.aux_ref_audio_paths or self._config.tts_aux_ref_audios
+            aux_refs = [p for p in raw_aux_refs if p and p != profile.ref_audio]
+            if aux_refs:
+                payload["aux_ref_audio_paths"] = aux_refs
+        params["cfg_rate"] = profile.cfg_rate if profile.cfg_rate is not None else self._config.tts_cfg_rate
+        payload.update({key: value for key, value in params.items() if value is not None})
 
         client = await self._client()
         try:

@@ -27,6 +27,10 @@
           <i data-icon="sliders-horizontal" class="icon-md"></i>
           <span>模式</span>
         </a>
+        <a class="rail-link" href="#sec-tts" title="TTS 试听与调参">
+          <i data-icon="radio" class="icon-md"></i>
+          <span>试听</span>
+        </a>
         <a class="rail-link" href="#sec-persona" title="定制人设">
           <i data-icon="sparkles" class="icon-md"></i>
           <span>人设</span>
@@ -160,11 +164,56 @@
         <div class="msg" id="saveMsg"></div>
       </section>
 
+      <section class="card" id="sec-tts" aria-labelledby="ttsTitle">
+        <div class="card-head">
+          <h2 id="ttsTitle"><i data-icon="radio" class="icon-md"></i>TTS 试听与调参</h2>
+          <span class="badge" id="ttsBadge"></span>
+        </div>
+        <div class="editor-grid">
+          <label>情绪<select id="ttsEmotion"></select></label>
+          <label>台词语种
+            <select id="ttsLang">
+              <option value="">跟随配置</option>
+              <option value="zh">中文</option>
+              <option value="all_ja">日语</option>
+              <option value="en">英语</option>
+            </select>
+          </label>
+          <label class="editor-wide">试听台词 · 最多 80 字
+            <input id="ttsText" type="text" maxlength="80" placeholder="你好，今天过得怎么样？" required>
+          </label>
+        </div>
+        <div class="editor-grid" id="ttsFields"></div>
+        <div class="row">
+          <label class="inline-field"><input id="ttsAux" type="checkbox" checked>使用辅助参考音频</label>
+        </div>
+        <p class="meta">留空跟随默认值。试听时手动调整的参数优先，保存后同名参数以情绪配置为准。</p>
+        <div class="row tts-player">
+          <button type="button" id="ttsPreview" disabled>试听</button>
+          <audio id="ttsAudio" controls preload="none" aria-label="试听录音"></audio>
+        </div>
+        <div class="row">
+          <button type="button" id="ttsSave" disabled>保存热生效</button>
+          <button class="secondary" type="button" id="ttsReset" disabled>恢复默认</button>
+        </div>
+        <div class="msg" id="ttsMsg" role="status"></div>
+      </section>
+
       <section class="card" id="sec-persona">
         <div class="card-head">
           <h2><i data-icon="sparkles" class="icon-md"></i>定制人设</h2>
         </div>
-        <textarea id="personaInput" placeholder="描述机器人的性格、口癖、称呼和说话风格..."></textarea>
+        <div class="editor-grid">
+          <label>命名预设<select id="presetSelect"></select></label>
+          <label>预设名称<input type="text" id="presetName" maxlength="32" placeholder="最多 32 字"></label>
+        </div>
+        <textarea id="personaInput" maxlength="2000" aria-label="人设正文" placeholder="描述机器人的性格、口癖、称呼和说话风格..."></textarea>
+        <div class="row persona-controls">
+          <button class="secondary small" type="button" id="presetSave" disabled>保存预设</button>
+          <button class="secondary small" type="button" id="presetApply" disabled>应用到全局</button>
+          <button class="danger small" type="button" id="presetDelete" disabled>删除预设</button>
+        </div>
+        <p class="meta">选择预设可编辑正文。同名保存会同步更新绑定的群，应用到全局使用已保存的版本。</p>
         <div class="controls-bar persona-controls">
           <div class="row">
             <span class="meta">快速预设</span>
@@ -174,7 +223,7 @@
           </div>
           <button id="savePersonaBtn" type="button">
             <i data-icon="check" class="icon-sm"></i>
-            <span>保存人设</span>
+            <span>保存为全局人设</span>
           </button>
         </div>
         <div class="msg" id="personaMsg"></div>

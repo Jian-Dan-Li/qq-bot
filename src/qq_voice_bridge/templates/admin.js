@@ -240,6 +240,7 @@ function showAuthMessage(message) {
 }
 
 function updateActionButtons() {
+  updateEditorControls();
   diagnosticsBtn.disabled = !authenticated || Boolean(diagnosticRequest);
   for (const id of ["savePersonaBtn", "clearAllMemoryBtn", "saveStickerCfgBtn", "uploadStickerBtn", "demoSendBtn"]) {
     document.getElementById(id).disabled = !authenticated;
@@ -265,6 +266,9 @@ function showUnauthenticated(message) {
   memoryRequest = null;
   authenticated = false;
   clearGroupPolicies();
+  clearEditors();
+  visibleMemories = [];
+  memoryAccount = null;
   displayedAccountId = null;
   lastSavedMode = "text";
   lastStickerSummary = null;
@@ -313,6 +317,224 @@ async function adminFetch(path, options = {}, token = tokenInput.value.trim()) {
   }
   return res;
 }
+
+const ttsEmotion = document.getElementById("ttsEmotion");
+const ttsAux = document.getElementById("ttsAux");
+const ttsAudio = document.getElementById("ttsAudio");
+const ttsText = document.getElementById("ttsText");
+const ttsLang = document.getElementById("ttsLang");
+const ttsMsg = document.getElementById("ttsMsg");
+const ttsInputs = new Map();
+const tuningEdits = new Set();
+let audioURL = null;
+let ttsBusy = false;
+let presetBusy = false;
+let presets = {};
+let globalPersona = "";
+const presetSelect = document.getElementById("presetSelect");
+const presetName = document.getElementById("presetName");
+const personaMsg = document.getElementById("personaMsg");
+
+for (const [key, label, min, max] of [
+  ["top_k", "Top K", 1, null],
+  ["top_p", "Top P", 0.05, 1],
+  ["temperature", "温度", 0.1, 2],
+  ["repetition_penalty", "重复惩罚", 0.5, 3],
+  ["speed_factor", "语速倍率", 0.5, 2],
+  ["fragment_interval", "分段间隔（秒）", 0.01, 2],
+]) {
+  const field = element("label", "", label);
+  const input = element("input");
+  input.type = "number";
+  input.inputMode = key === "top_k" ? "numeric" : "decimal";
+  input.min = String(min);
+  if (max !== null) input.max = String(max);
+  input.step = key === "top_k" ? "1" : "any";
+  input.addEventListener("input", () => tuningEdits.add(key));
+  field.append(input);
+  document.getElementById("ttsFields").append(field);
+  ttsInputs.set(key, input);
+}
+ttsAux.addEventListener("change", () => tuningEdits.add("use_aux_refs"));
+
+function setOptions(select, choices, emptyLabel) {
+  const previous = select.value;
+  select.replaceChildren(groupPolicyOption("", emptyLabel),
+    ...choices.map(value => groupPolicyOption(value, value)));
+  select.value = choices.includes(previous) ? previous : "";
+}
+
+function renderTuning(tuning, defaults) {
+  for (const [key, input] of ttsInputs) {
+    if (!tuningEdits.has(key)) input.value = String(tuning[key] ?? "");
+    if (defaults) input.placeholder = String(defaults[key] ?? "服务默认");
+  }
+  if (!tuningEdits.has("use_aux_refs")) ttsAux.checked = tuning.use_aux_refs ?? true;
+  const badge = document.getElementById("ttsBadge");
+  const count = Object.keys(tuning).length;
+  badge.textContent = count ? `已覆盖 ${count} 项` : "跟随默认";
+  badge.className = count ? "badge badge-ok" : "badge";
+}
+
+function clearAudio() {
+  if (!audioURL) return;
+  ttsAudio.pause();
+  ttsAudio.removeAttribute("src");
+  ttsAudio.load();
+  URL.revokeObjectURL(audioURL);
+  audioURL = null;
+}
+
+function updateEditorControls() {
+  for (const control of [ttsAux, ...ttsInputs.values(), ttsText, ttsLang, ttsEmotion,
+    ...["ttsPreview", "ttsSave", "ttsReset"].map(id => document.getElementById(id))]) {
+    control.disabled = !authenticated || ttsBusy;
+  }
+  presetName.disabled = presetSelect.disabled = !authenticated || presetBusy;
+  document.getElementById("presetSave").disabled = !authenticated || presetBusy;
+  for (const id of ["presetApply", "presetDelete"]) {
+    document.getElementById(id).disabled = !authenticated || presetBusy || !presetSelect.value;
+  }
+}
+
+function clearEditors() {
+  clearAudio();
+  tuningEdits.clear();
+  renderTuning({}, {});
+  document.getElementById("ttsBadge").textContent = "";
+  ttsText.value = ttsLang.value = ttsMsg.textContent = "";
+  ttsEmotion.replaceChildren();
+  ttsBusy = presetBusy = false;
+  presets = {};
+  globalPersona = presetName.value = presetSelect.value = "";
+  presetSelect.replaceChildren();
+  expandedMemory = null;
+}
+
+async function editorRequest(path, payload, audio = false) {
+  const generation = authGeneration;
+  const res = await adminFetch(path, payload ? { method: "POST", body: JSON.stringify(payload) } : {});
+  if (generation !== authGeneration) throw new DOMException("已退出", "AbortError");
+  const body = audio && res.ok ? await res.blob() : await res.json();
+  if (generation !== authGeneration) throw new DOMException("已退出", "AbortError");
+  if (!res.ok) throw new Error(body.error || `请求失败 (${res.status})`);
+  return body;
+}
+
+async function submitTTS(action) {
+  if (!authenticated || ttsBusy) return;
+  const preview = action === "preview";
+  const reset = action === "reset";
+  const tuning = {};
+  if (preview && !ttsText.value.trim()) {
+    ttsMsg.textContent = "请先输入试听台词。";
+    return;
+  }
+  if (!reset) {
+    for (const [key, input] of ttsInputs) {
+      if (input.validity?.valid === false) return input.reportValidity();
+      if (input.value !== "" && (!preview || tuningEdits.has(key))) tuning[key] = Number(input.value);
+    }
+    if (!ttsAux.checked || (preview && tuningEdits.has("use_aux_refs"))) tuning.use_aux_refs = ttsAux.checked;
+  }
+  const generation = authGeneration;
+  ttsBusy = true;
+  updateEditorControls();
+  ttsMsg.className = "msg";
+  ttsMsg.textContent = preview ? "正在合成…" : "正在保存…";
+  try {
+    if (preview) {
+      clearAudio();
+      const blob = await editorRequest("/api/tts/preview", {
+        text: ttsText.value.trim(), emotion: ttsEmotion.value, text_lang: ttsLang.value, tuning,
+      }, true);
+      if (generation !== authGeneration) return;
+      const url = URL.createObjectURL(blob);
+      audioURL = url;
+      ttsAudio.src = url;
+      ttsMsg.textContent = "合成完成，可用播放器重听。";
+      ttsAudio.play().catch(() => {
+        if (generation === authGeneration && ttsAudio.src === url) ttsMsg.textContent = "请点击播放器开始试听。";
+      });
+    } else {
+      const data = await editorRequest("/api/tts/tuning", reset ? { reset: true } : { tuning });
+      if (generation !== authGeneration) return;
+      statusRequest?.abort();
+      tuningEdits.clear();
+      renderTuning(data.tts_tuning);
+      ttsMsg.textContent = reset ? "已恢复默认配置。" : "已保存，下次合成生效。";
+    }
+  } catch (error) {
+    if (generation === authGeneration) {
+      ttsMsg.className = "msg err";
+      ttsMsg.textContent = error.message;
+    }
+  } finally {
+    if (generation === authGeneration) {
+      ttsBusy = false;
+      updateEditorControls();
+    }
+  }
+}
+
+document.getElementById("ttsPreview").addEventListener("click", () => submitTTS("preview"));
+document.getElementById("ttsSave").addEventListener("click", () => submitTTS("save"));
+document.getElementById("ttsReset").addEventListener("click", () => submitTTS("reset"));
+
+function renderPresets(values) {
+  presets = values;
+  const names = Object.keys(presets);
+  setOptions(presetSelect, names, "全局人设");
+  const groupSelect = groupPolicyInputs.get("persona_preset");
+  if (groupSelect) setOptions(groupSelect, names, "不绑定预设");
+}
+
+presetSelect.addEventListener("change", () => {
+  const name = presetSelect.value;
+  presetName.value = name;
+  personaDirty = Boolean(name);
+  personaInput.value = name ? presets[name] : globalPersona;
+  updateEditorControls();
+});
+
+async function submitPreset(action) {
+  if (!authenticated || presetBusy) return;
+  const name = action === "save" ? presetName.value.trim() : presetSelect.value;
+  if (!name) {
+    personaMsg.textContent = "请填写预设名称。";
+    return;
+  }
+  if (action === "delete" && !window.confirm(`删除「${name}」？绑定该预设的群将恢复全局人设。`)) return;
+  const generation = authGeneration;
+  const payload = { action, name };
+  if (action === "save") payload.persona = personaInput.value;
+  presetBusy = true;
+  updateEditorControls();
+  personaMsg.className = "msg";
+  personaMsg.textContent = "正在更新预设…";
+  try {
+    const data = await editorRequest("/api/persona-presets", payload);
+    if (generation !== authGeneration) return;
+    statusRequest?.abort();
+    renderPresets(data.persona_presets);
+    globalPersona = data.persona;
+    presetSelect.value = presetName.value = action === "save" ? name : "";
+    personaDirty = action === "save";
+    if (!personaDirty) personaInput.value = globalPersona;
+    personaMsg.textContent = { save: "预设已保存。", apply: "已应用到全局。", delete: "预设已删除。" }[action];
+  } catch (error) {
+    if (generation === authGeneration) personaMsg.textContent = error.message;
+  } finally {
+    if (generation === authGeneration) {
+      presetBusy = false;
+      updateEditorControls();
+    }
+  }
+}
+
+document.getElementById("presetSave").addEventListener("click", () => submitPreset("save"));
+document.getElementById("presetApply").addEventListener("click", () => submitPreset("apply"));
+document.getElementById("presetDelete").addEventListener("click", () => submitPreset("delete"));
 
 function logBadgeMeta(status) {
   const s = String(status || "").toLowerCase();
@@ -413,6 +635,18 @@ diagnosticsBtn.addEventListener("click", async () => {
 
 function renderStatus(data, syncForms) {
   renderHealth(data.health_stats);
+  globalPersona = data.persona || "";
+  if (!presetBusy && (!presetSelect.children.length || JSON.stringify(data.persona_presets || {}) !== JSON.stringify(presets))) {
+    renderPresets(data.persona_presets || {});
+  }
+  if (!ttsBusy) {
+    renderTuning(data.tts_tuning || {}, data.tts_tuning_defaults || {});
+    const emotions = data.tts_emotions || [];
+    if (ttsEmotion.children.length !== emotions.length + 1 ||
+        emotions.some((name, index) => ttsEmotion.children[index + 1].value !== name)) {
+      setOptions(ttsEmotion, emotions, "默认情绪");
+    }
+  }
   renderGroupPolicies(data);
   const s = data.session;
   const badge = s.connected
@@ -445,7 +679,7 @@ function renderStatus(data, syncForms) {
     probLabel.textContent = pct + "%";
     voiceLangSelect.value = data.voice_language || "same";
   }
-  if (syncForms || !personaDirty) {
+  if (!personaDirty) {
     personaInput.value = data.persona || "";
     personaDirty = false;
   }
@@ -465,22 +699,13 @@ function renderStatus(data, syncForms) {
   }
   updateActionButtons();
 
-  const mems = data.memories || [];
-  const memoryRows = mems.map(m => {
-    const session = element("div", "memory-session");
-    session.append(element("code", "", m.chat_key), element("span", "meta", `账号 ${m.account_id}`));
-    const actions = element("div", "memory-actions");
-    const target = `账号 ${m.account_id} 的会话 ${m.chat_key}`;
-    actions.append(element("span", "", `${m.messages} 条 / ${m.turns} 轮`), actionButton("danger small", "清空会话", () => {
-      if (!memoryRequest && window.confirm(`确认清空${target}的 ${m.messages} 条历史消息（${m.turns} 轮）？`)) {
-        clearMemory({ account_id: m.account_id, chat_key: m.chat_key }, target);
-      }
-    }));
-    return tableRow([session, actions, m.last_timestamp, m.last_preview]);
-  });
-  document.getElementById("memoryBody").replaceChildren(...(memoryRows.length
-    ? memoryRows : [emptyRow(4, "暂无活跃对话记忆")]));
-  updateMemoryButtons();
+  const account = s.connected && s.authorized ? s.account_id : null;
+  const memories = data.memories || [];
+  if (memoryAccount !== account || syncForms || JSON.stringify(visibleMemories) !== JSON.stringify(memories)) {
+    if (memoryAccount !== account) expandedMemory = null;
+    memoryAccount = account;
+    renderMemoryRows(memories);
+  }
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
@@ -529,6 +754,8 @@ const GROUP_POLICY_FIELDS = {
   repeat_cooldown_sec: { label: "复读冷却（秒）", min: 0 },
   poke_enabled: { label: "拍一拍回复" },
   summary_enabled: { label: "群聊总结" },
+  persona_preset: { label: "本群专属人设" },
+  persona: { label: "自定义人设" },
 };
 const GROUP_POLICY_PRESET = {
   muted: false, keyword_enabled: false, chime_enabled: false, other_cooldown_sec: 120,
@@ -582,8 +809,13 @@ function renderGroupPolicyForm() {
     for (const [key, field] of Object.entries(GROUP_POLICY_FIELDS)) {
       const row = element("label", "group-policy-field");
       const defaultValue = groupPolicyDefaults[key];
-      const input = element(field.min === undefined ? "select" : "input", "");
-      if (field.min === undefined) {
+      const input = element(key === "persona" ? "textarea" : field.min === undefined ? "select" : "input");
+      if (key === "persona_preset") {
+        setOptions(input, Object.keys(presets), "不绑定预设");
+      } else if (key === "persona") {
+        input.placeholder = "留空继承全局";
+        input.maxLength = 2000;
+      } else if (field.min === undefined) {
         const on = field.on ?? "开启";
         const off = field.off ?? "关闭";
         input.append(groupPolicyOption("", `全局 · ${defaultValue ? on : off}`),
@@ -596,7 +828,11 @@ function renderGroupPolicyForm() {
         input.placeholder = `全局 ${defaultValue}`;
       }
       input.value = Object.hasOwn(overrides, key) ? String(overrides[key]) : "";
-      input.addEventListener("input", () => { groupPolicyDirty = true; });
+      input.addEventListener("input", () => {
+        groupPolicyDirty = true;
+        if (key === "persona_preset" && input.value) groupPolicyInputs.get("persona").value = "";
+        if (key === "persona" && input.value.trim()) groupPolicyInputs.get("persona_preset").value = "";
+      });
       row.append(element("span", "", field.label), input);
       groupPolicyFields.append(row);
       groupPolicyInputs.set(key, input);
@@ -680,7 +916,8 @@ async function saveGroupPolicy(reset) {
         return;
       }
       if (input.value !== "") {
-        policy[key] = GROUP_POLICY_FIELDS[key].min === undefined ? input.value === "true" : Number(input.value);
+        if (key === "persona" || key === "persona_preset") policy[key] = input.value.trim();
+        else policy[key] = GROUP_POLICY_FIELDS[key].min === undefined ? input.value === "true" : Number(input.value);
       }
     }
   }
@@ -778,6 +1015,9 @@ document.getElementById("savePersonaBtn").addEventListener("click", async () => 
       return;
     }
     personaDirty = false;
+    presetSelect.value = presetName.value = "";
+    globalPersona = body.persona;
+    updateEditorControls();
     msgEl.className = "msg ok";
     msgEl.textContent = "人设已保存，下一条回复生效。";
   } catch (err) {
@@ -786,6 +1026,89 @@ document.getElementById("savePersonaBtn").addEventListener("click", async () => 
     msgEl.textContent = "请求异常：" + err;
   }
 });
+
+let expandedMemory = null;
+let visibleMemories = [];
+let memoryAccount = null;
+
+function renderMemoryRows(mems) {
+  visibleMemories = mems;
+  if (expandedMemory && !mems.some(m => m.chat_key === expandedMemory.key && m.account_id === memoryAccount)) {
+    expandedMemory = null;
+  }
+  const memoryRows = [];
+  for (const m of mems) {
+    const session = element("div", "memory-session");
+    const active = m.account_id === memoryAccount;
+    const open = active && expandedMemory?.key === m.chat_key;
+    const link = active
+      ? actionButton("secondary small", (open ? "收起 " : "展开 ") + m.chat_key, () => toggleMemory(m.chat_key))
+      : element("code", "", m.chat_key);
+    if (active) link.setAttribute("aria-expanded", String(open));
+    session.append(link, element("span", "meta", `账号 ${m.account_id}`));
+    const actions = element("div", "memory-actions");
+    const target = `账号 ${m.account_id} 的会话 ${m.chat_key}`;
+    actions.append(element("span", "", `${m.messages} 条 / ${m.turns} 轮`), actionButton("danger small", "清空会话", () => {
+      if (!memoryRequest && window.confirm(`确认清空${target}的 ${m.messages} 条历史消息（${m.turns} 轮）？`)) {
+        clearMemory({ account_id: m.account_id, chat_key: m.chat_key }, target);
+      }
+    }));
+    memoryRows.push(tableRow([session, actions, m.last_timestamp, m.last_preview]));
+    if (open) {
+      const detailRow = tableRow([expandedMemory.panel]);
+      detailRow.firstChild.colSpan = 4;
+      memoryRows.push(detailRow);
+    }
+  }
+  document.getElementById("memoryBody").replaceChildren(...(memoryRows.length
+    ? memoryRows : [emptyRow(4, "暂无活跃对话记忆")]));
+  updateMemoryButtons();
+}
+
+function toggleMemory(key) {
+  if (!authenticated || memoryRequest || !memoryAccount) return;
+  expandedMemory = expandedMemory?.key === key ? null : {
+    key, account: memoryAccount, panel: element("div", "memory-detail"),
+  };
+  renderMemoryRows(visibleMemories);
+  if (expandedMemory) return refreshMemory(expandedMemory);
+}
+
+async function refreshMemory(view, index) {
+  if (!authenticated || expandedMemory !== view || view.busy || memoryRequest) return;
+  const deleting = index !== undefined;
+  if (deleting && !window.confirm("确认删除这一条记忆？")) return;
+  const generation = authGeneration;
+  const current = () => generation === authGeneration && expandedMemory === view && memoryAccount === view.account;
+  view.busy = true;
+  const { key, panel } = view;
+  panel.replaceChildren(element("span", "meta", deleting ? "正在删除…" : "正在读取…"));
+  try {
+    if (deleting) {
+      await editorRequest("/api/memory/delete-item", { chat_key: key, index, revision: view.revision });
+      if (!current()) return;
+      loadStatus(false, true);
+    }
+    const data = await editorRequest("/api/memory/session?chat_key=" + encodeURIComponent(key));
+    if (!current()) return;
+    if (data.account_id !== view.account || data.chat_key !== key) throw new Error("会话已切换，请刷新。");
+    view.revision = data.revision;
+    const items = data.messages.map(message => {
+      const item = element("div", "memory-item");
+      const header = element("div", "row");
+      const role = message.role === "user" ? "用户" : "助手";
+      header.append(element("strong", "", role), element("span", "meta", message.timestamp),
+        actionButton("danger small", "删除", () => refreshMemory(view, message.index)));
+      item.append(header, element("p", "memory-content", message.content));
+      return item;
+    });
+    panel.replaceChildren(...(items.length ? items : [element("span", "meta", "会话暂无消息。")]));
+  } catch (error) {
+    if (current()) panel.replaceChildren(element("span", "msg err", error.message));
+  } finally {
+    view.busy = false;
+  }
+}
 
 function updateMemoryButtons() {
   for (const button of document.querySelectorAll("#sec-memory button")) {
@@ -817,6 +1140,8 @@ async function clearMemory(scope, target) {
       return;
     }
     msgEl.className = "msg ok";
+    expandedMemory = null;
+    renderMemoryRows(visibleMemories);
     msgEl.textContent = `已清空${target}的 ${body.cleared} 条历史消息。`;
     await loadStatus(false, true);
   } catch (error) {
@@ -1075,6 +1400,7 @@ document.getElementById("demoSendBtn").addEventListener("click", () => {
 });
 
 window.addEventListener("pagehide", () => {
+  clearAudio();
   statusRequest?.abort();
   clearStickerPreviews();
 });

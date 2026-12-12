@@ -161,7 +161,7 @@ class BridgeApplication:
         self._stickers: StickerStore = StickerStore(config.stickers_dir)
         self._health_stats = HealthStats()
         self._llm = CloudLLMClient(config, health_stats=self._health_stats)
-        self._tts: GPTSoVITSClient = GPTSoVITSClient(config)
+        self._tts: GPTSoVITSClient = GPTSoVITSClient(config, settings=self._settings)
         self._demo_transport: DemoOneBotTransport | None = None
         self._ws_client: OneBotWSClient | None = None
 
@@ -198,6 +198,7 @@ class BridgeApplication:
             settings=self._settings,
             transport=transport,
             worker=self._worker,
+            tts_client=self._tts,
             health_stats=self._health_stats,
             sticker_store=self._stickers,
             demo_simulate=self._simulate_demo_message if demo_mode else None,

@@ -558,3 +558,24 @@ async def test_health_counts_delivered_replies_by_source(tmp_path: Path) -> None
         "private": 1, "group": 1, "summary": 1, "repeat": 1, "poke": 1,
     }
     assert stats.snapshot()["replies"] == 5
+
+
+@pytest.mark.asyncio
+async def test_group_persona_follows_preset_edits_and_falls_back(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    settings = AccountSettingsStore(cfg.settings_file, default_persona="global")
+    llm = FakeLLM()
+    worker = BridgeWorker(cfg, settings, llm, FakeTTS(cfg.outbox_dir), FakeTransport())
+    settings.save_persona_preset("friend", "friendly")
+    settings.set_group_policy("88", {"persona_preset": "friend", "chime_enabled": False})
+    settings.set_group_policy("99", {"persona": "custom"})
+    group = replace(_task("chat", "你好"), chat_type="group", target_id="88")
+    await worker.process_one(group)
+    settings.save_persona_preset("friend", "edited")
+    await worker.process_one(replace(group, request_id="second"))
+    await worker.process_one(replace(group, target_id="99", request_id="third"))
+    await worker.process_one(_task("ask", "你好"))
+    settings.delete_persona_preset("friend")
+    await worker.process_one(replace(group, request_id="fourth"))
+    assert [call[2] for call in llm.calls] == ["friendly", "edited", "custom", "global", "global"]
+    assert AccountSettingsStore(cfg.settings_file).get_group_policies()["88"] == {"chime_enabled": False}

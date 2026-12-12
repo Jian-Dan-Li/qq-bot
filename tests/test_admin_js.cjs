@@ -17,6 +17,20 @@ function storage(initialValue) {
 
 async function testAuthenticationLifecycle() {
   const requests = [];
+  const revoked = [];
+  const created = [];
+  class Element {
+    constructor() {
+      this.value = "";
+      this.children = [];
+      this.listeners = {};
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
   const nodes = new Map();
   const listeners = {};
   const polls = new Set();
@@ -36,17 +50,17 @@ async function testAuthenticationLifecycle() {
     return nodes.get(id);
   };
   const context = vm.createContext({
-    AbortController, DOMException, Headers,
+    AbortController, DOMException, Headers, Node: Element,
+    URL: {
+      createObjectURL: blob => { created.push(blob); return "blob:" + created.length; },
+      revokeObjectURL: url => revoked.push(url),
+    },
     document: {
       getElementById: getNode, querySelectorAll: () => [], querySelector: () => null,
-      createElement: () => ({
-        value: "", children: [], listeners: {},
-        append(...children) { this.children.push(...children); },
-        addEventListener(type, listener) { this.listeners[type] = listener; },
-      }),
+      createElement: () => new Element(),
     },
     window: {
-      localStorage, sessionStorage,
+      localStorage, sessionStorage, confirm: () => true,
       addEventListener: (type, listener) => { listeners[type] = listener; },
     },
     setInterval: callback => polls.add(callback) && callback,
@@ -58,7 +72,7 @@ async function testAuthenticationLifecycle() {
   vm.runInContext(script, context);
   const run = code => vm.runInContext(code, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
-  run("renderStatus = () => { document.getElementById('accountId').textContent = 'rendered'; }");
+  run("var renderFullStatus = renderStatus; renderStatus = () => { document.getElementById('accountId').textContent = 'rendered'; }");
   const tokenInput = getNode("adminToken");
   assert.equal(tokenInput.value, "token-A");
   assert.equal(polls.size, 1);
@@ -140,7 +154,10 @@ async function testAuthenticationLifecycle() {
   assert.equal(field("muted").value, "true");
   selector.value = "88";
   selector.listeners.change();
-  assert.equal(getNode("groupPolicyFields").children.length, 12);
+  assert.equal(getNode("groupPolicyFields").children.length, 14);
+  run('renderPresets({"陪伴": "温柔"})');
+  field("persona_preset").value = "陪伴";
+  field("persona_preset").listeners.input();
   assert.equal(field("chime_prob").placeholder, "全局 0.25");
   getNode("groupPolicyPreset").listeners.click();
   assert.equal(field("keyword_enabled").value, "false");
@@ -156,7 +173,7 @@ async function testAuthenticationLifecycle() {
   assert.equal(pendingSave.options.headers.get("Authorization"), "Bearer token-A");
   assert.deepEqual(body, { group_id: "88", policy: {
     muted: false, keyword_enabled: false, chime_enabled: false, other_cooldown_sec: 120,
-    repeat_enabled: false, poke_enabled: false,
+    repeat_enabled: false, poke_enabled: false, persona_preset: "陪伴",
   } });
   pendingSave.resolve({ ok: true, status: 200, json: async () => ({
     group_policies: { "88": body.policy, "99": { muted: true } },
@@ -179,6 +196,81 @@ async function testAuthenticationLifecycle() {
   run("renderGroupPolicies(groupStatusFixture)");
   getNode("groupPolicyMute").listeners.click();
   assert.equal(field("muted").value, "true");
+  run(`var fullStatus = {
+    ...groupStatusFixture, session: { account_id: "123", connected: true, authorized: true },
+    worker: {}, tts_emotions: ["soft"], tts_tuning: { speed_factor: 1.1 },
+    tts_tuning_defaults: { top_k: 5 }, persona_presets: { "陪伴": "温柔" },
+    memories: [{ account_id: "123", chat_key: "private:88", messages: 2, turns: 1 }]
+  }; renderFullStatus(fullStatus, true)`);
+  const respond = (req, data) => {
+    assert.equal(req.options.headers.get("Authorization"), "Bearer token-A");
+    req.resolve({ ok: true, status: 200, json: async () => data });
+  };
+  const topK = run('ttsInputs.get("top_k")');
+  assert.equal(topK.placeholder, "5");
+  topK.value = "9";
+  topK.listeners.input();
+  run("renderFullStatus(fullStatus, false)");
+  assert.equal(topK.value, "9");
+  const audio = getNode("ttsAudio");
+  Object.assign(audio, {
+    play: async () => {}, pause() {}, load() {}, removeAttribute(key) { delete this[key]; },
+  });
+  getNode("ttsText").value = "你好";
+  getNode("ttsEmotion").value = "soft";
+  const preview = () => getNode("ttsPreview").listeners.click();
+  for (let i = 1; i <= 2; i++) {
+    const playing = preview();
+    const request = requests.shift();
+    assert.equal(request.url, "/api/tts/preview");
+    assert.deepEqual(JSON.parse(request.options.body), {
+      text: "你好", emotion: "soft", text_lang: "", tuning: { top_k: 9 },
+    });
+    request.resolve({ ok: true, status: 200, blob: async () => "audio" });
+    await playing;
+    assert.equal(audio.src, "blob:" + i);
+  }
+  assert.deepEqual(revoked, ["blob:1"]);
+  const tuning = getNode("ttsSave").listeners.click();
+  const tuningRequest = requests.shift();
+  assert.equal(tuningRequest.url, "/api/tts/tuning");
+  assert.deepEqual(JSON.parse(tuningRequest.options.body), { tuning: { top_k: 9, speed_factor: 1.1 } });
+  respond(tuningRequest, { tts_tuning: { top_k: 9 } });
+  await tuning;
+
+  getNode("presetSelect").value = "陪伴";
+  getNode("presetSelect").listeners.change();
+  assert.equal(getNode("personaInput").value, "温柔");
+  const apply = getNode("presetApply").listeners.click();
+  const preset = requests.shift();
+  assert.equal(preset.url, "/api/persona-presets");
+  assert.deepEqual(JSON.parse(preset.options.body), { action: "apply", name: "陪伴" });
+  respond(preset, { persona: "温柔", persona_presets: { "陪伴": "温柔" } });
+  await apply;
+
+  const view = run('toggleMemory("private:88")');
+  const session = requests.shift();
+  assert.equal(session.url, "/api/memory/session?chat_key=private%3A88");
+  respond(session, { account_id: "123", chat_key: "private:88", revision: "snapshot",
+    messages: [{ role: "user", content: "<img>", index: 0, timestamp: "now" }] });
+  await view;
+  run("renderFullStatus(fullStatus, false)");
+  const panel = run("expandedMemory.panel");
+  assert.equal(panel.firstChild.children[1].textContent, "<img>");
+  const deleting = panel.firstChild.firstChild.children[2].listeners.click();
+  const deletion = requests.shift();
+  assert.equal(deletion.url, "/api/memory/delete-item");
+  assert.deepEqual(JSON.parse(deletion.options.body), { chat_key: "private:88", index: 0, revision: "snapshot" });
+
+  const latePreview = preview();
+  const lateAudio = requests.shift();
+  let finishAudio;
+  lateAudio.resolve({ ok: true, status: 200, blob: () => new Promise(resolve => { finishAudio = resolve; }) });
+  await tick();
+  assert.deepEqual(revoked, ["blob:1", "blob:2"]);
+  getNode("presetName").value = "测试";
+  const lateSave = getNode("presetSave").listeners.click();
+  const latePreset = requests.shift();
   const staleSave = getNode("groupPolicySave").listeners.click();
   const staleRequest = requests.shift();
   let finishSave;
@@ -188,6 +280,16 @@ async function testAuthenticationLifecycle() {
   localStorage.removeItem(tokenKey);
   listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
   assert.ok(staleRequest.options.signal.aborted);
+  for (const request of [lateAudio, deletion, latePreset]) assert.ok(request.options.signal.aborted);
+  finishAudio("late");
+  respond(deletion, { deleted: true });
+  respond(latePreset, { persona_presets: { "测试": "late" } });
+  await Promise.all([latePreview, deleting, lateSave]);
+  assert.equal(created.length, 2);
+  assert.equal(getNode("ttsText").value, "");
+  assert.equal(getNode("presetSelect").children.length, 0);
+  assert.equal(getNode("memoryBody").children.length, 0);
+  assert.equal(requests.length, 0);
   finishSave({ group_policies: { "88": { muted: true } } });
   await staleSave;
   assert.deepEqual(selector.children, []);
@@ -195,9 +297,28 @@ async function testAuthenticationLifecycle() {
   assert.equal(msg.textContent, "");
   assert.equal(getNode("groupPolicyFields").children.length, 0);
   assert.equal(run("groupPolicyInputs.size"), 0);
+
+  tokenInput.value = "token-C";
+  getNode("rememberDevice").checked = true;
+  tokenInput.listeners.input();
+  run("renderStatus = renderFullStatus");
+  const relogin = run("loadStatus(true)");
+  requests.shift().resolve({ ok: true, status: 200, json: async () => run("fullStatus") });
+  await relogin;
+  getNode("ttsText").value = "试听";
+  const playing = preview();
+  requests.shift().resolve({ ok: true, status: 200, blob: async () => "new audio" });
+  await playing;
+  assert.equal(audio.src, "blob:3");
+  localStorage.removeItem(tokenKey);
+  listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  assert.deepEqual(revoked, ["blob:1", "blob:2", "blob:3"]);
+  assert.equal(audio.src, undefined);
 }
 
-testAuthenticationLifecycle().catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+// An unresolved mock request must fail CI even if Node has no remaining event handles.
+process.exitCode = 1;
+testAuthenticationLifecycle().then(() => {
+  process.exitCode = 0;
+  console.log("Admin JavaScript tests passed");
+}).catch(error => console.error(error));

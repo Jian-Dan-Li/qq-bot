@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -19,6 +20,53 @@ VALID_MODES: frozenset[str] = frozenset({"text", "voice", "both", "text_mostly"}
 VALID_VOICE_LANGUAGES: frozenset[str] = frozenset({"same", "ja"})
 DEFAULT_MODE: ReplyMode = "text"
 DEFAULT_VOICE_LANGUAGE: VoiceLanguage = "same"
+
+
+TTS_RANGES = {
+    "top_p": (0.05, 1.0),
+    "temperature": (0.1, 2.0),
+    "repetition_penalty": (0.5, 3.0),
+    "speed_factor": (0.5, 2.0),
+    "fragment_interval": (0.01, 2.0),
+}
+
+
+def validate_tts_tuning(tuning: Any) -> dict[str, Any]:
+    if not isinstance(tuning, dict):
+        raise ValueError("tuning 必须是 JSON 对象。")
+    for key, value in tuning.items():
+        if key == "use_aux_refs":
+            if not isinstance(value, bool):
+                raise ValueError("use_aux_refs 必须是布尔值。")
+        elif key == "top_k":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError("top_k 必须是正整数。")
+        elif key in TTS_RANGES:
+            low, high = TTS_RANGES[key]
+            if (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not low <= value <= high or not math.isfinite(value)
+            ):
+                raise ValueError(f"{key} 必须是 {low} 到 {high} 之间的有限数值。")
+        else:
+            raise ValueError(f"未知的 TTS 参数 {key!r}。")
+    return dict(tuning)
+
+
+def _preset_name(name: Any) -> str:
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 32:
+        raise ValueError("预设名称须为 1 到 32 字。")
+    name.encode("utf-8")
+    return name.strip()
+
+
+def _persona_text(persona: Any) -> str:
+    if not isinstance(persona, str) or not persona.strip():
+        raise ValueError("人设提示词不能为空。")
+    if len(persona.strip()) > 2000:
+        raise ValueError("人设提示词长度不能超过 2000 字。")
+    persona.encode("utf-8")
+    return persona.strip()
 
 
 class AccountMismatchError(RuntimeError):
@@ -43,6 +91,8 @@ class AccountSettingsStore:
         self._account_modes: dict[str, ReplyMode] = {}
         self._group_policies: dict[str, dict[str, Any]] = {}
         self._mode_versions: dict[str, int] = {}
+        self._tts_tuning: dict[str, Any] = {}
+        self._persona_presets: dict[str, str] = {}
         self._persona: str = default_persona
         self._occasional_voice_prob: float = default_voice_prob
         self._voice_language: VoiceLanguage = (
@@ -113,6 +163,20 @@ class AccountSettingsStore:
             self._account_modes = parsed
             self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
 
+            try:
+                self._tts_tuning = validate_tts_tuning(raw.get("tts_tuning", {}))
+            except ValueError as exc:
+                logger.warning("Ignoring invalid TTS tuning: %s", exc)
+            presets = raw.get("persona_presets", {})
+            if isinstance(presets, dict):
+                for name, text in presets.items():
+                    if len(self._persona_presets) >= 20:
+                        break
+                    try:
+                        self._persona_presets[_preset_name(name)] = _persona_text(text)
+                    except ValueError:
+                        logger.warning("Ignoring invalid persona preset.")
+
             saved_persona = raw.get("persona")
             if isinstance(saved_persona, str) and saved_persona.strip():
                 self._persona = saved_persona.strip()
@@ -177,7 +241,10 @@ class AccountSettingsStore:
         defaults = GroupPolicy.from_config(config)
         with self._lock:
             overrides = self._group_policies.get(group_id)
-            return replace(defaults, **overrides) if overrides else defaults
+            policy = replace(defaults, **overrides) if overrides else defaults
+            if policy.persona_preset:
+                return replace(policy, persona=self._persona_presets.get(policy.persona_preset, ""))
+            return policy
 
     def set_group_policy(self, group_id: str, overrides: dict[str, Any]) -> None:
         """Replace the group's overrides. An empty object restores inheritance."""
@@ -188,6 +255,9 @@ class AccountSettingsStore:
         validated = {key: validate_policy_value(key, value) for key, value in overrides.items()}
         with self._lock:
             self._ensure_loaded_locked()
+            if validated.get("persona_preset"):
+                if validated.get("persona") or validated["persona_preset"] not in self._persona_presets:
+                    raise ValueError("请选择已有预设，或单独填写本群人设。")
             candidate = dict(self._group_policies)
             if validated:
                 candidate[group_id] = validated
@@ -195,15 +265,7 @@ class AccountSettingsStore:
                 candidate.pop(group_id, None)
             if candidate == self._group_policies:
                 return
-            self._write_atomic(
-                self._build_payload(
-                    account_modes=self._account_modes,
-                    persona=self._persona,
-                    occasional_voice_prob=self._occasional_voice_prob,
-                    voice_language=self._voice_language,
-                    group_policies=candidate,
-                )
-            )
+            self._write_atomic(self._build_payload(group_policies=candidate))
             self._group_policies = candidate
 
     def reset_group_policy(self, group_id: str) -> None:
@@ -300,7 +362,6 @@ class AccountSettingsStore:
             self._write_atomic(
                 self._build_payload(
                     account_modes=candidate_modes,
-                    persona=self._persona,
                     occasional_voice_prob=candidate_prob,
                     voice_language=candidate_vlang,
                 )
@@ -313,23 +374,64 @@ class AccountSettingsStore:
             self._mode_versions[key] = new_version
             return cast(ReplyMode, mode), new_version
 
+    def get_tts_tuning(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._tts_tuning)
+
+    def set_tts_tuning(self, tuning: dict[str, Any]) -> None:
+        validated = validate_tts_tuning(tuning)
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._write_atomic(self._build_payload(tts_tuning=validated))
+            self._tts_tuning = validated
+
+    def get_persona_presets(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._persona_presets)
+
+    def save_persona_preset(self, name: str, persona: str) -> None:
+        key = _preset_name(name)
+        text = _persona_text(persona)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = self._persona_presets | {key: text}
+            if len(candidate) > 20:
+                raise ValueError("最多保存 20 套人设预设。")
+            self._write_atomic(self._build_payload(persona_presets=candidate))
+            self._persona_presets = candidate
+
+    def delete_persona_preset(self, name: str) -> None:
+        key = _preset_name(name)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = self._persona_presets.copy()
+            if candidate.pop(key, None) is None:
+                raise ValueError("人设预设不存在。")
+            # Unbind in the same write so reusing the name cannot reactivate old bindings.
+            policies = self.get_group_policies()
+            for group_id, policy in list(policies.items()):
+                if policy.get("persona_preset") == key:
+                    del policy["persona_preset"]
+                    if not policy:
+                        del policies[group_id]
+            self._write_atomic(self._build_payload(persona_presets=candidate, group_policies=policies))
+            self._persona_presets = candidate
+            self._group_policies = policies
+
+    def apply_persona_preset(self, name: str) -> str:
+        key = _preset_name(name)
+        with self._lock:
+            self._ensure_loaded_locked()
+            if key not in self._persona_presets:
+                raise ValueError("人设预设不存在。")
+            return self.set_persona(self._persona_presets[key])
+
     def set_persona(self, persona: str) -> str:
-        cleaned = persona.strip()
-        if not cleaned:
-            raise ValueError("人设提示词不能为空。")
-        if len(cleaned) > 2000:
-            raise ValueError("人设提示词长度不能超过 2000 字。")
+        cleaned = _persona_text(persona)
 
         with self._lock:
             self._ensure_loaded_locked()
-            self._write_atomic(
-                self._build_payload(
-                    account_modes=self._account_modes,
-                    persona=cleaned,
-                    occasional_voice_prob=self._occasional_voice_prob,
-                    voice_language=self._voice_language,
-                )
-            )
+            self._write_atomic(self._build_payload(persona=cleaned))
             self._persona = cleaned
             return cleaned
 
@@ -352,10 +454,6 @@ class AccountSettingsStore:
             new_prob = self._sticker_prob if prob_val is None else round(prob_val, 3)
             self._write_atomic(
                 self._build_payload(
-                    account_modes=self._account_modes,
-                    persona=self._persona,
-                    occasional_voice_prob=self._occasional_voice_prob,
-                    voice_language=self._voice_language,
                     sticker_enabled=new_enabled,
                     sticker_prob=new_prob,
                 )
@@ -367,24 +465,32 @@ class AccountSettingsStore:
     def _build_payload(
         self,
         *,
-        account_modes: dict[str, ReplyMode],
-        persona: str,
-        occasional_voice_prob: float,
-        voice_language: VoiceLanguage,
+        account_modes: dict[str, ReplyMode] | None = None,
+        persona: str | None = None,
+        occasional_voice_prob: float | None = None,
+        voice_language: VoiceLanguage | None = None,
         sticker_enabled: bool | None = None,
         sticker_prob: float | None = None,
         group_policies: dict[str, dict[str, Any]] | None = None,
+        tts_tuning: dict[str, Any] | None = None,
+        persona_presets: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        if occasional_voice_prob is None:
+            occasional_voice_prob = self._occasional_voice_prob
         eff_enabled = self._sticker_enabled if sticker_enabled is None else sticker_enabled
         eff_prob = self._sticker_prob if sticker_prob is None else sticker_prob
         policies = self._group_policies if group_policies is None else group_policies
+        tuning = self._tts_tuning if tts_tuning is None else tts_tuning
+        presets = self._persona_presets if persona_presets is None else persona_presets
         return {
-            "account_modes": account_modes,
+            "account_modes": self._account_modes if account_modes is None else account_modes,
             "occasional_voice_prob": round(occasional_voice_prob, 3),
-            "voice_language": voice_language,
+            "voice_language": self._voice_language if voice_language is None else voice_language,
             "sticker_enabled": eff_enabled,
             "sticker_prob": round(eff_prob, 3),
-            "persona": persona,
+            "persona": self._persona if persona is None else persona,
+            **({"tts_tuning": tuning} if tuning else {}),
+            **({"persona_presets": presets} if presets else {}),
             **({"group_policies": policies} if policies else {}),
         }
 

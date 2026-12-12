@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
@@ -89,7 +90,8 @@ async def test_group_policy_admin_api_validates_and_updates_running_handler(conf
         status = await response.json()
         assert status["allowed_group_ids"] == ["88", "99"]
         assert status["group_policies"] == {}
-        assert len(status["group_policy_defaults"]) == 12
+        assert len(status["group_policy_defaults"]) == 14
+        assert status["group_policy_defaults"]["persona"] == ""
         assert status["group_policy_defaults"]["chime_enabled"] is True
         assert (await client.post(route, json=payload)).status == 401
         assert (await client.post(route, json=payload, headers={**AUTH, "Host": "evil.test"})).status == 403
@@ -1007,3 +1009,132 @@ def test_admin_script_authentication_lifecycle():
     if not node:
         pytest.skip("Node.js is required for the admin script behavior test")
     subprocess.run([node, str(Path(__file__).with_name("test_admin_js.cjs"))], check=True, timeout=10)
+
+
+@pytest.mark.parametrize(("method", "route"), [
+    ("POST", "/api/tts/preview"), ("POST", "/api/tts/tuning"),
+    ("GET", "/api/memory/session"), ("POST", "/api/memory/delete-item"),
+    ("POST", "/api/persona-presets"),
+])
+async def test_editor_routes_require_token_and_trusted_host(admin_parts, method, route) -> None:
+    admin, _, _ = admin_parts
+    async with TestClient(TestServer(admin.app)) as client:
+        assert (await client.request(method, route)).status == 401
+        headers = {**AUTH, "Host": "evil.test"}
+        assert (await client.request(method, route, headers=headers)).status == 403
+
+
+async def test_preview_validation_single_flight_cooldown_and_cleanup(config, monkeypatch) -> None:
+    config = replace(config, tts_top_k=8)
+    settings = AccountSettingsStore(config.settings_file)
+    transport = DummyTransport()
+    started, release = asyncio.Event(), asyncio.Event()
+    wav = config.outbox_dir / "preview.wav"
+    audio = b"RIFF" + bytes(4) + b"WAVE" + bytes(40)
+    cleaned = []
+    calls = []
+    now = 100.0
+    monkeypatch.setattr(admin_server, "monotonic", lambda: now)
+
+    async def synthesize(text, **kwargs):
+        calls.append((text, kwargs))
+        started.set()
+        await release.wait()
+        wav.parent.mkdir(exist_ok=True)
+        wav.write_bytes(audio)
+        return wav
+
+    def cleanup(path):
+        cleaned.append(path)
+        path.unlink()
+
+    tts = SimpleNamespace(synthesize=synthesize, cleanup_file=cleanup, available_emotions=lambda: ["soft"])
+    worker = BridgeWorker(config, settings, DummyLLM(), tts, transport)
+    admin = AdminServer(config, settings, transport, worker, tts_client=tts)
+    preview, tuning = "/api/tts/preview", "/api/tts/tuning"
+    async with TestClient(TestServer(admin.app)) as client:
+        for invalid in ({"text": ""}, {"text": " "}, {"text": 1}, {"text": "文" * 81},
+                        {"text": "文", "tuning": {"speed_factor": True}}, {"text": "文", "emotion": []}):
+            assert (await client.post(preview, headers=AUTH, json=invalid)).status == 400
+        assert not calls
+        assert (await client.post(tuning, headers=AUTH, json={"top_k": True})).status == 400
+        assert (await client.post(tuning, headers=AUTH, json={"tuning": {"top_k": 5}})).status == 200
+        status = await (await client.get("/api/status", headers=AUTH)).json()
+        assert status["tts_emotions"] == ["soft"]
+        assert status["tts_tuning_defaults"]["top_k"] == 8
+        assert status["tts_tuning"] == {"top_k": 5}
+        payload = {"text": "文" * 80, "emotion": "soft", "text_lang": "zh", "tuning": {"top_p": 0.7}}
+        pending = asyncio.create_task(client.post(preview, headers=AUTH, json=payload))
+        await asyncio.wait_for(started.wait(), 2)
+        now += 4
+        assert (await client.post(preview, headers=AUTH, json=payload)).status == 429
+        release.set()
+        response = await pending
+        assert response.content_type == "audio/wav" and response.headers["Cache-Control"] == "no-store"
+        assert await response.read() == audio
+        assert cleaned == [wav] and not wav.exists()
+        assert calls == [(payload["text"], {"emotion": "soft", "text_lang": "zh", "tuning": {"top_p": 0.7}})]
+        assert settings.get_tts_tuning() == {"top_k": 5}
+        assert (await client.post(preview, headers=AUTH, json=payload)).status == 200
+        assert (await client.post(preview, headers=AUTH, json=payload)).status == 429
+        now += 3
+        with monkeypatch.context() as patch:
+            def fail_read(path):
+                raise OSError("cannot read")
+
+            patch.setattr(Path, "read_bytes", fail_read)
+            assert (await client.post(preview, headers=AUTH, json=payload)).status == 503
+        assert cleaned == [wav] * 3 and not wav.exists()
+        assert (await client.post(tuning, headers=AUTH, json={"reset": True})).status == 200
+        assert AccountSettingsStore(config.settings_file).get_tts_tuning() == {}
+
+    demo = AdminServer(config, settings, transport, worker, tts_client=tts, demo_simulate=AsyncMock())
+    async with TestClient(TestServer(demo.app)) as client:
+        assert (await client.post(preview, headers=AUTH, json=payload)).status == 503
+    assert len(calls) == 3
+
+
+async def test_memory_session_and_delete_are_scoped_to_active_account(admin_parts) -> None:
+    admin, worker, _ = admin_parts
+    chat = "private:42"
+    worker.memory.append_turn("123456789", chat, "hello", "hi")
+    worker.memory.append_turn("other", chat, "secret", "private")
+    route = "/api/memory/session"
+    delete = "/api/memory/delete-item"
+    async with TestClient(TestServer(admin.app)) as client:
+        params = {"chat_key": chat}
+        spoof = {**params, "account_id": "other"}
+        assert (await client.get(route, params=spoof, headers=AUTH)).status == 400
+        result = await (await client.get(route, params=params, headers=AUTH)).json()
+        assert result["account_id"] == "123456789"
+        assert [m["content"] for m in result["messages"]] == ["hello", "hi"]
+        assert set(result["messages"][0]) == {"role", "content", "timestamp", "index"}
+        for bad in ({**spoof, "index": 0}, {**params, "index": True}, {**params, "index": -1}):
+            assert (await client.post(delete, json=bad, headers=AUTH)).status == 400
+        item = {**params, "index": 0}
+        assert (await client.post(delete, json=item, headers=AUTH)).status == 200
+        stale = {**item, "revision": result["revision"]}
+        assert (await client.post(delete, json=stale, headers=AUTH)).status == 409
+        assert [m.content for m in worker.memory.get_history("123456789", chat)] == ["hi"]
+        assert len(worker.memory.get_history("other", chat)) == 2
+        admin._transport.state = replace(admin._transport.session_state, authorized=False)
+        assert (await client.get(route, params=params, headers=AUTH)).status == 409
+        assert (await client.post(delete, json=item, headers=AUTH)).status == 409
+
+
+async def test_persona_presets_crud(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    route = "/api/persona-presets"
+    async with TestClient(TestServer(admin.app)) as client:
+        for text in ("first", "updated"):
+            body = {"action": "save", "name": "friend", "persona": text}
+            response = await client.post(route, headers=AUTH, json=body)
+            assert (await response.json())["persona_presets"] == {"friend": text}
+        apply = {"action": "apply", "name": "friend"}
+        assert (await client.post(route, headers=AUTH, json=apply)).status == 200
+        status = await (await client.get("/api/status", headers=AUTH)).json()
+        assert status["persona"] == status["persona_presets"]["friend"] == "updated"
+        delete = {"action": "delete", "name": "friend"}
+        response = await client.post(route, headers=AUTH, json=delete)
+        assert (await response.json())["persona_presets"] == {}
+        assert (await client.post(route, headers=AUTH, json=apply)).status == 400

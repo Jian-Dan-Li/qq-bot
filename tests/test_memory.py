@@ -294,3 +294,34 @@ def test_invalid_timestamps_skip_individual_messages(tmp_path, clock, caplog):
     path.write_text(json.dumps({"sessions": {"1:g": items}}))
     assert [m.content for m in ConversationMemoryStore(path).get_history("1", "g")] == ["5"]
     assert len(caplog.records) == 5
+
+
+def test_delete_one_message_is_atomic_and_invalidates_pending_turn(tmp_path, monkeypatch):
+    path = tmp_path / "memory.json"
+    store = ConversationMemoryStore(path)
+    chat = ("1", "private:2")
+    store.append_turn(*chat, "question", "answer")
+    before = store.get_clear_generation(*chat)
+    messages, revision = store.session_snapshot(*chat)
+    assert not store.delete_message(*chat, 2)
+    for invalid in (True, -1, 0.0):
+        with pytest.raises(ValueError):
+            store.delete_message(*chat, invalid)
+
+    def fail(candidate):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_write_atomic_locked", fail)
+        with pytest.raises(OSError):
+            store.delete_message(*chat, 0)
+    assert store.session_snapshot(*chat) == (messages, revision)
+    assert store.get_clear_generation(*chat) == before
+    assert store.delete_message(*chat, 0, expected_revision=revision)
+    assert store.get_clear_generation(*chat) != before
+    store.append_turn(*chat, "late", "reply", expected_generation=before)
+    assert ConversationMemoryStore(path).get_history(*chat) == messages[1:]
+    with pytest.raises(ValueError):
+        store.delete_message(*chat, 0, expected_revision=revision)
+    assert store.delete_message(*chat, 0)
+    assert ConversationMemoryStore(path).summary() == []

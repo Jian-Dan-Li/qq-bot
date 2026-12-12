@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -162,6 +163,42 @@ class ConversationMemoryStore:
                 self._account_clear_generations.get(account, 0),
                 self._chat_clear_generations.get(chat, 0),
             )
+
+    @staticmethod
+    def _revision(key: str, items: list[dict[str, Any]]) -> str:
+        return hashlib.sha256(json.dumps([key, items]).encode()).hexdigest()
+
+    def session_snapshot(self, account_id: str, chat_key: str) -> tuple[list[ChatMessage], str]:
+        with self._lock:
+            messages = self.get_history(account_id, chat_key)
+            key = self._session_key(account_id, chat_key)
+            return messages, self._revision(key, self._sessions.get(key, []))
+
+    def delete_message(
+        self, account_id: str, chat_key: str, index: int, *, expected_revision: str | None = None
+    ) -> bool:
+        """Delete a visible message, optionally guarding against shifted indices."""
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ValueError("消息索引必须为非负整数。")
+        key = self._session_key(account_id, chat_key)
+        chat = (account_id.strip(), chat_key.strip())
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = self._sessions.copy()
+            self._prune_expired_locked(candidate, time.time())
+            items = list(candidate.get(key, []))
+            if expected_revision is not None and expected_revision != self._revision(key, items):
+                raise ValueError("会话已变化，请重新展开后再删除。")
+            if index >= len(items):
+                return False
+            del items[index]
+            if items:
+                candidate[key] = items
+            else:
+                del candidate[key]
+            self._write_atomic_locked(candidate)
+            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
+            return True
 
     def clear_chat(self, account_id: str, chat_key: str) -> int:
         key = self._session_key(account_id, chat_key)

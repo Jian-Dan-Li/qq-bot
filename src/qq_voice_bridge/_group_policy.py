@@ -22,6 +22,8 @@ class GroupPolicy:
     repeat_cooldown_sec: float
     poke_enabled: bool
     summary_enabled: bool
+    persona: str = ""
+    persona_preset: str = ""
 
     @classmethod
     def from_config(cls, config: BridgeConfig) -> GroupPolicy:
@@ -53,7 +55,13 @@ def is_group_id(value: object) -> bool:
     return isinstance(value, str) and value.isascii() and value.isdigit()
 
 
-def validate_policy_value(field: str, value: Any) -> bool | int | float:
+def validate_policy_value(field: str, value: Any) -> bool | int | float | str:
+    if field in {"persona", "persona_preset"}:
+        limit = 32 if field == "persona_preset" else 2000
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            raise ValueError(f"{field} 必须是最多 {limit} 字的字符串。")
+        value.encode("utf-8")
+        return value.strip()
     if field in _BOOLEAN_FIELDS:
         if isinstance(value, bool):
             return value

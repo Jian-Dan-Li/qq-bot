@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,7 @@ import pytest
 
 from qq_voice_bridge import tts_client
 from qq_voice_bridge.config import BridgeConfig
+from qq_voice_bridge.settings import AccountSettingsStore
 from qq_voice_bridge.tts_client import (
     GPTSoVITSClient,
     TTSError,
@@ -432,3 +434,34 @@ async def test_gpt_sovits_client_forwards_advanced_tuning_and_dedupes_aux_refs(
     assert captured[1]["top_p"] == 0.95
     assert captured[1]["temperature"] == 0.9
     assert captured[1]["aux_ref_audio_paths"] == ["E:/refs/normal.wav"]
+
+
+@pytest.mark.asyncio
+async def test_tts_tuning_priority_and_hot_updates(tts_config: BridgeConfig, tmp_path: Path) -> None:
+    config = replace(tts_config, tts_top_k=4, tts_top_p=0.8, tts_temperature=0.4, tts_speed_factor=0.9)
+    config.tts_emotion_refs_file.write_text(json.dumps({
+        "soft": {"ref_audio": "soft.wav", "ref_text": "ref", "temperature": 1.4,
+                 "aux_ref_audio_paths": ["extra.wav"]},
+    }), encoding="utf-8")
+    settings = AccountSettingsStore(tmp_path / "settings.json")
+    payloads = []
+
+    def synth(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=b"RIFF" + bytes(4) + b"WAVE" + bytes(40))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(synth)) as http:
+        client = GPTSoVITSClient(config, http, settings=settings)
+        settings.set_tts_tuning({"top_k": 7, "temperature": 1.2, "use_aux_refs": False})
+        client.cleanup_file(await client.synthesize("hi", emotion="soft"))
+        client.cleanup_file(await client.synthesize(
+            "hi", emotion="soft", tuning={"temperature": 1.7, "use_aux_refs": True}
+        ))
+        settings.set_tts_tuning({})
+        client.cleanup_file(await client.synthesize("hi", emotion="soft"))
+    a, b, c = payloads
+    assert (a["top_k"], a["top_p"], a["temperature"], a["speed_factor"]) == (7, 0.8, 1.4, 0.9)
+    assert "aux_ref_audio_paths" not in a
+    assert b["temperature"] == 1.7 and b["aux_ref_audio_paths"] == ["extra.wav"]
+    assert c["top_k"] == 4 and c["temperature"] == 1.4 and c["aux_ref_audio_paths"] == ["extra.wav"]
+    assert all("use_aux_refs" not in payload for payload in payloads)

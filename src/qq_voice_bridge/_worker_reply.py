@@ -42,6 +42,9 @@ async def prepare_reply(
     voice_emotion: str | None = task.voice_emotion or None
     chosen_sticker: str | None = None
     persona = worker._settings.get_persona()
+    if task.chat_type == "group":
+        policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+        persona = policy.persona or persona
     avail_emotions: list[str] = (
         worker._tts.available_emotions()  # type: ignore[attr-defined]
         if (send_voice and hasattr(worker._tts, "available_emotions"))

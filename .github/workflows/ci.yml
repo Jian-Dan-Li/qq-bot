@@ -20,6 +20,15 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Check admin JavaScript
+        run: |
+          node --check src/qq_voice_bridge/templates/admin.js
+          node tests/test_admin_js.cjs
+
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 

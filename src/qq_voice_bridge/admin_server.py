@@ -6,8 +6,9 @@ import json
 import logging
 import os
 import re
-from time import monotonic
+from dataclasses import asdict
 from pathlib import Path
+from time import monotonic
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
@@ -20,8 +21,11 @@ from ._health_stats import HealthStats
 from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
-from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore
+from .settings import (
+    VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore, validate_tts_tuning,
+)
 from .stickers import MAX_STICKER_BYTES, STICKER_CATEGORIES, StickerStore
+from .tts_client import PreviewTTSClient, TTSError, tts_tuning_defaults
 from .worker import BridgeWorker
 
 logger = logging.getLogger(__name__)
@@ -39,7 +43,7 @@ _ADMIN_ASSET_FILES = {
 }
 _ADMIN_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
-    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    "media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
 _HOST_PATTERN = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", re.ASCII)
 _MAX_REQUEST_BYTES = 20 * 1024 * 1024
@@ -158,6 +162,7 @@ class AdminServer:
         *,
         health_stats: HealthStats | None = None,
         sticker_store: StickerStore | None = None,
+        tts_client: PreviewTTSClient | None = None,
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
     ) -> None:
@@ -168,6 +173,9 @@ class AdminServer:
         }
         self._config = config
         self._health_stats = health_stats if health_stats is not None else HealthStats()
+        self._tts = tts_client
+        self._preview_lock = asyncio.Lock()
+        self._preview_next = 0.0
         self._diagnostic_lock = asyncio.Lock()
         self._diagnostic_next = 0.0
         self._settings = settings
@@ -204,6 +212,11 @@ class AdminServer:
         app.router.add_post("/api/mode", self._handle_set_mode)
         app.router.add_post("/api/group-policy", self._handle_group_policy)
         app.router.add_post("/api/persona", self._handle_set_persona)
+        app.router.add_post("/api/persona-presets", self._handle_persona_presets)
+        app.router.add_post("/api/tts/tuning", self._handle_tts_tuning)
+        app.router.add_post("/api/tts/preview", self._handle_tts_preview)
+        app.router.add_get("/api/memory/session", self._handle_memory_session)
+        app.router.add_post("/api/memory/delete-item", self._handle_delete_item)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
         app.router.add_post("/api/stickers/settings", self._handle_set_sticker_settings)
         app.router.add_post("/api/stickers/upload", self._handle_upload_stickers)
@@ -392,6 +405,10 @@ class AdminServer:
             "sticker_prob": self._settings.get_sticker_prob(),
             "stickers": stickers,
             "persona": self._settings.get_persona(),
+            "persona_presets": self._settings.get_persona_presets(),
+            "tts_emotions": self._tts.available_emotions() if self._tts is not None else [],
+            "tts_tuning": self._settings.get_tts_tuning(),
+            "tts_tuning_defaults": tts_tuning_defaults(self._config),
             "natural_chat_enabled": self._config.natural_chat_enabled,
             "account_modes": self._settings.snapshot(),
             "allowed_group_ids": sorted(self._config.allowed_group_ids),
@@ -437,7 +454,7 @@ class AdminServer:
         return web.json_response({
             "group_id": group_id,
             "overrides": overrides,
-            "effective": self._settings.get_group_policy_defaults(self._config) | overrides,
+            "effective": asdict(self._settings.resolve_group_policy(group_id, self._config)),
             "group_policies": policies,
         })
 
@@ -514,6 +531,138 @@ class AdminServer:
         saved = self._settings.set_persona(persona)
 
         return web.json_response({"persona": saved})
+
+    async def _handle_persona_presets(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_json_object(request, max_bytes=32 * 1024)
+        action, name = body.get("action"), body.get("name")
+        try:
+            if action == "save" and body.keys() == {"action", "name", "persona"}:
+                await asyncio.to_thread(self._settings.save_persona_preset, name, body["persona"])
+            elif action == "delete" and body.keys() == {"action", "name"}:
+                await asyncio.to_thread(self._settings.delete_persona_preset, name)
+            elif action == "apply" and body.keys() == {"action", "name"}:
+                await asyncio.to_thread(self._settings.apply_persona_preset, name)
+            else:
+                raise ValueError("请指定预设名称和有效操作，保存时需提供人设正文。")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({
+            "persona_presets": self._settings.get_persona_presets(),
+            "persona": self._settings.get_persona(),
+            "group_policies": self._settings.get_group_policies(),
+        })
+
+    async def _handle_tts_tuning(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_json_object(request, max_bytes=4096)
+        if body.keys() == {"reset"} and body["reset"] is True:
+            tuning = {}
+        elif body.keys() == {"tuning"}:
+            tuning = body["tuning"]
+        elif body:
+            tuning = body
+        else:
+            return web.json_response({"error": "请提交调参值或明确恢复默认。"}, status=400)
+        try:
+            await asyncio.to_thread(self._settings.set_tts_tuning, tuning)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"tts_tuning": self._settings.get_tts_tuning()})
+
+    async def _handle_tts_preview(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        if self._demo_simulate is not None:
+            return web.json_response({"error": "演示模式下无法试听。"}, status=503)
+        if self._tts is None:
+            return web.json_response({"error": "尚未接入 TTS 服务。"}, status=503)
+        body = await _read_json_object(request, max_bytes=8192)
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 80:
+            return web.json_response({"error": "试听台词须为 1 到 80 字。"}, status=400)
+        emotion, lang = body.get("emotion", ""), body.get("text_lang", "")
+        if body.keys() - {"text", "emotion", "text_lang", "tuning"} or not all(
+            isinstance(value, str) and len(value) <= 64 for value in (emotion, lang)
+        ):
+            return web.json_response({"error": "试听参数无效。"}, status=400)
+        try:
+            for value in (text, emotion, lang):
+                value.encode("utf-8")
+            tuning = validate_tts_tuning(body.get("tuning", {}))
+        except UnicodeEncodeError:
+            return web.json_response({"error": "试听参数必须是有效的 UTF-8 文本。"}, status=400)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        if self._preview_lock.locked() or monotonic() < self._preview_next:
+            return web.json_response({"error": "请等待试听完成，两次请求至少间隔 3 秒。"}, status=429)
+        async with self._preview_lock:
+            self._preview_next = monotonic() + 3
+            try:
+                path = await self._tts.synthesize(
+                    text.strip(), emotion=emotion or None, text_lang=lang or None, tuning=tuning
+                )
+                try:
+                    audio = path.read_bytes()
+                finally:
+                    self._tts.cleanup_file(path)
+            except (TTSError, OSError):
+                return web.json_response({"error": "语音合成失败，请检查 TTS 服务和参考音频。"}, status=503)
+            return web.Response(body=audio, content_type="audio/wav")
+
+    def _active_account(self) -> str | None:
+        session = self._transport.session_state
+        if session.connected and session.authorized and session.account_id:
+            return session.account_id
+        return None
+
+    async def _handle_memory_session(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        chat_key = request.query.get("chat_key", "").strip()
+        if len(request.query) != 1 or not chat_key:
+            return web.json_response({"error": "请指定唯一会话。"}, status=400)
+        messages, revision = self._worker.memory.session_snapshot(account, chat_key)
+        return web.json_response({
+            "account_id": account, "chat_key": chat_key, "revision": revision,
+            "messages": [{"index": index, **asdict(msg)} for index, msg in enumerate(messages)],
+        })
+
+    async def _handle_delete_item(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_json_object(request, max_bytes=4096)
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        chat_key, index = body.get("chat_key"), body.get("index")
+        if (
+            body.keys() - {"chat_key", "index", "revision"}
+            or not isinstance(chat_key, str) or not chat_key.strip()
+            or type(index) is not int or index < 0
+            or ("revision" in body and not isinstance(body["revision"], str))
+        ):
+            return web.json_response({"error": "请指定有效会话和非负整数索引。"}, status=400)
+        try:
+            removed = self._worker.memory.delete_message(
+                account, chat_key, index, expected_revision=body.get("revision")
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        if not removed:
+            return web.json_response({"error": "该消息不存在。"}, status=404)
+        return web.json_response({"deleted": True})
 
     async def _handle_clear_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
