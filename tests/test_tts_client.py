@@ -140,7 +140,8 @@ def test_load_emotion_refs_normalizes_and_filters_profiles(tts_config: BridgeCon
                 "温柔": {
                     "ref_audio": "soft.wav",
                     "ref_text": "Soft prompt",
-                    "sample_steps": 0,
+                    "sample_steps": 101,
+                    "top_k": 101,
                     "speed_factor": 2.1,
                     "temperature": 0.09,
                 },
@@ -163,7 +164,7 @@ def test_load_emotion_refs_normalizes_and_filters_profiles(tts_config: BridgeCon
 
 
 def test_load_emotion_refs_reloads_and_preserves_cache_on_bad_json(
-    tts_config: BridgeConfig,
+    tts_config: BridgeConfig, caplog,
 ) -> None:
     path = tts_config.tts_emotion_refs_file
     client = GPTSoVITSClient(tts_config)
@@ -179,6 +180,7 @@ def test_load_emotion_refs_reloads_and_preserves_cache_on_bad_json(
     assert client.available_emotions() == ["normal", "happy"]
     write_refs("{broken", 1_700_000_020)
     assert client.available_emotions() == ["normal", "happy"]
+    assert caplog.records and str(path) not in caplog.text
     write_refs("[]", 1_700_000_030)
     assert client.available_emotions() == []
     path.unlink()
@@ -264,28 +266,59 @@ def test_is_valid_wav_bytes_rejects_invalid_payloads(payload: bytes) -> None:
 @pytest.mark.parametrize(
     ("failure", "message"),
     [
-        ("http", "GPT-SoVITS HTTP 503: service unavailable"),
-        ("timeout", "GPT-SoVITS request failed: read timed out"),
+        ("http", "GPT-SoVITS HTTP 503"),
+        ("timeout", "GPT-SoVITS synthesis timed out"),
         ("invalid-audio", "GPT-SoVITS returned invalid WAV payload"),
     ],
 )
 async def test_synthesize_failure_leaves_no_output(
-    tts_config: BridgeConfig, failure: str, message: str
+    tts_config: BridgeConfig, failure: str, message: str, caplog
 ) -> None:
+    tts_config = replace(tts_config, tts_url=tts_config.tts_url + "?key=private-secret")
+    caplog.set_level("INFO")
+
     def respond(request: httpx.Request) -> httpx.Response:
         if failure == "timeout":
-            raise httpx.ReadTimeout("read timed out", request=request)
+            raise httpx.ReadTimeout("token=private-secret", request=request)
         if failure == "http":
-            return httpx.Response(503, text="service unavailable")
+            return httpx.Response(503, text=f"Traceback: {tts_config.tts_ref_audio} private-secret")
         return httpx.Response(200, json={"error": "no audio"})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         with pytest.raises(TTSError, match=message) as exc_info:
             await GPTSoVITSClient(tts_config, http_client=http).synthesize("Hello")
 
-    if failure == "timeout":
-        assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+    assert "private-secret" not in str(exc_info.value) + caplog.text
+    assert exc_info.value.__cause__ is None
     assert list(tts_config.outbox_dir.glob("*")) == []
+
+
+@pytest.mark.parametrize("length,reads", [("10000", 0), ("1", 2), (None, 2)])
+async def test_abort_oversized_wav_before_buffering_rest(tts_config, monkeypatch, length, reads):
+    monkeypatch.setattr(tts_client, "MAX_WAV_BYTES", len(WAV_BYTES), raising=False)
+    consumed = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in (WAV_BYTES, b"x", b"unread"):
+                consumed.append(chunk)
+                yield chunk
+
+    def respond(request):
+        headers = {"Content-Length": length} if length else {}
+        return httpx.Response(200, headers=headers, stream=Stream())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(TTSError, match="too large"):
+            await GPTSoVITSClient(tts_config, http).synthesize("hi")
+    assert len(consumed) == reads
+    assert not tts_config.outbox_dir.exists()
+
+
+def test_cleanup_failure_warns_without_path(tts_config, tmp_path, caplog):
+    GPTSoVITSClient(tts_config).cleanup_file(tmp_path)
+    assert caplog.records and caplog.records[-1].levelname == "WARNING"
+    assert str(tmp_path) not in caplog.text
 
 
 @pytest.mark.asyncio

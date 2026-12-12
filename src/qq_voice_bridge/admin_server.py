@@ -22,10 +22,11 @@ from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
 from .settings import (
-    VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore, validate_tts_tuning,
+    TTS_RANGES, VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore,
+    validate_tts_tuning,
 )
 from .stickers import MAX_STICKER_BYTES, STICKER_CATEGORIES, StickerStore
-from .tts_client import PreviewTTSClient, TTSError, tts_tuning_defaults
+from .tts_client import MAX_WAV_BYTES, PreviewTTSClient, TTSError, tts_tuning_defaults
 from .worker import BridgeWorker
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ _HOST_PATTERN = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", r
 _MAX_REQUEST_BYTES = 20 * 1024 * 1024
 _MAX_DIAGNOSTICS_BYTES = 1024
 _DIAGNOSTICS_READ_TIMEOUT_SECONDS = 2
+_JSON_READ_TIMEOUT_SECONDS = 5
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _UPLOAD_READ_TIMEOUT_SECONDS = 60
 _MAX_UPLOAD_FILES = 10
@@ -75,6 +77,18 @@ def __getattr__(name: str) -> Any:
 
 
 async def _read_json_object(request: web.Request, *, max_bytes: int | None = None) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout(_JSON_READ_TIMEOUT_SECONDS):
+            return await _parse_json_object(request, max_bytes)
+    except TimeoutError:
+        error = web.HTTPRequestTimeout(
+            text=json.dumps({"error": "读取请求体超时。"}), content_type="application/json",
+        )
+        error.force_close()
+        raise error from None
+
+
+async def _parse_json_object(request: web.Request, max_bytes: int | None) -> dict[str, Any]:
     try:
         if max_bytes is None:
             body = await request.json()
@@ -587,7 +601,7 @@ class AdminServer:
         if not isinstance(text, str) or not text.strip() or len(text) > 80:
             return web.json_response({"error": "试听台词须为 1 到 80 字。"}, status=400)
         emotion, lang = body.get("emotion", ""), body.get("text_lang", "")
-        if body.keys() - {"text", "emotion", "text_lang", "tuning"} or not all(
+        if body.keys() - {"text", "emotion", "text_lang", "tuning", "unset"} or not all(
             isinstance(value, str) and len(value) <= 64 for value in (emotion, lang)
         ):
             return web.json_response({"error": "试听参数无效。"}, status=400)
@@ -595,6 +609,13 @@ class AdminServer:
             for value in (text, emotion, lang):
                 value.encode("utf-8")
             tuning = validate_tts_tuning(body.get("tuning", {}))
+            unset = body.get("unset", [])
+            if (
+                not isinstance(unset, list)
+                or any(not isinstance(key, str) or key not in ("top_k", *TTS_RANGES) for key in unset)
+                or len(set(unset)) != len(unset) or set(unset).intersection(tuning)
+            ):
+                raise ValueError("试听清空项无效或与调参值冲突。")
         except UnicodeEncodeError:
             return web.json_response({"error": "试听参数必须是有效的 UTF-8 文本。"}, status=400)
         except ValueError as exc:
@@ -605,14 +626,31 @@ class AdminServer:
         async with self._preview_lock:
             self._preview_next = monotonic() + 3
             try:
-                path = await self._tts.synthesize(
-                    text.strip(), emotion=emotion or None, text_lang=lang or None, tuning=tuning
-                )
-                try:
-                    audio = path.read_bytes()
-                finally:
-                    self._tts.cleanup_file(path)
-            except (TTSError, OSError):
+                synthesize_bytes = getattr(self._tts, "synthesize_bytes", None)
+                if synthesize_bytes is not None:
+                    audio = await synthesize_bytes(
+                        text.strip(), emotion=emotion or None, text_lang=lang or None, tuning=tuning, unset=unset,
+                    )
+                else:
+                    # Compatibility with providers that only return a WAV path.
+                    defaults = tts_tuning_defaults(self._config)
+                    tuning.update({key: defaults[key] for key in unset})
+                    path = await self._tts.synthesize(
+                        text.strip(), emotion=emotion or None, text_lang=lang or None, tuning=tuning,
+                    )
+                    try:
+                        with path.open("rb") as wav:
+                            audio = wav.read(MAX_WAV_BYTES + 1)
+                    finally:
+                        try:
+                            self._tts.cleanup_file(path)
+                        except OSError:
+                            logger.warning("Failed to remove TTS preview file.")
+                if len(audio) > MAX_WAV_BYTES:
+                    raise TTSError("TTS preview too large.")
+            except Exception as exc:
+                # Third-party providers may put upstream bodies in arbitrary exceptions.
+                logger.warning("TTS preview failed (%s).", type(exc).__name__)
                 return web.json_response({"error": "语音合成失败，请检查 TTS 服务和参考音频。"}, status=503)
             return web.Response(body=audio, content_type="audio/wav")
 
@@ -643,6 +681,9 @@ class AdminServer:
         if auth_err is not None:
             return auth_err
         body = await _read_json_object(request, max_bytes=4096)
+        revision = body.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            return web.json_response({"error": "请提供有效的会话版本。"}, status=400)
         account = self._active_account()
         if not account:
             return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
@@ -651,12 +692,11 @@ class AdminServer:
             body.keys() - {"chat_key", "index", "revision"}
             or not isinstance(chat_key, str) or not chat_key.strip()
             or type(index) is not int or index < 0
-            or ("revision" in body and not isinstance(body["revision"], str))
         ):
             return web.json_response({"error": "请指定有效会话和非负整数索引。"}, status=400)
         try:
             removed = self._worker.memory.delete_message(
-                account, chat_key, index, expected_revision=body.get("revision")
+                account, chat_key, index, expected_revision=revision
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=409)

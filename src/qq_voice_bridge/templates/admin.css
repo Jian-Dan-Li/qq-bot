@@ -651,6 +651,7 @@ code {
 
 /* Mobile */
 @media (max-width: 720px) {
+  section[id] { scroll-margin-top: 68px; }
   .shell {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -821,7 +822,6 @@ code {
     gap: 2px;
   }
   .rail-status { flex-direction: column; gap: 3px; }
-  section[id] { scroll-margin-top: 68px; }
   button, button.small, select, .sticker-tab, .sticker-toggle,
   input[type="password"], input[type="text"], input[type="range"] { min-height: 44px; }
   .group-policy-field input { min-height: 44px; }

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
-from .config import DEFAULT_PERSONA, BridgeConfig
+from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig
 from .models import ReplyMode, VoiceLanguage
 
 logger = logging.getLogger(__name__)
@@ -39,8 +39,8 @@ def validate_tts_tuning(tuning: Any) -> dict[str, Any]:
             if not isinstance(value, bool):
                 raise ValueError("use_aux_refs 必须是布尔值。")
         elif key == "top_k":
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError("top_k 必须是正整数。")
+            if type(value) is not int or not 1 <= value <= TTS_TOP_K_MAX:
+                raise ValueError(f"top_k 必须是 1 到 {TTS_TOP_K_MAX} 之间的整数。")
         elif key in TTS_RANGES:
             low, high = TTS_RANGES[key]
             if (
@@ -161,7 +161,6 @@ class AccountSettingsStore:
                     self._path,
                 )
             self._account_modes = parsed
-            self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
 
             try:
                 self._tts_tuning = validate_tts_tuning(raw.get("tts_tuning", {}))
@@ -177,9 +176,12 @@ class AccountSettingsStore:
                     except ValueError:
                         logger.warning("Ignoring invalid persona preset.")
 
-            saved_persona = raw.get("persona")
-            if isinstance(saved_persona, str) and saved_persona.strip():
-                self._persona = saved_persona.strip()
+            self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
+            if "persona" in raw:
+                try:
+                    self._persona = _persona_text(raw["persona"])
+                except ValueError:
+                    logger.warning("Ignoring invalid global persona.")
 
             saved_prob = raw.get("occasional_voice_prob")
             if (
@@ -225,6 +227,8 @@ class AccountSettingsStore:
                     parsed[field] = validate_policy_value(field, value)
                 except ValueError as exc:
                     logger.warning("Ignoring invalid group policy for %r in %s: %s", group_id, self._path, exc)
+            if parsed.get("persona") or parsed.get("persona_preset") not in self._persona_presets:
+                parsed.pop("persona_preset", None)
             if parsed:
                 policies[group_id] = parsed
         return policies

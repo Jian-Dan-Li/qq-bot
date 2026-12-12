@@ -23,6 +23,7 @@ async function testAuthenticationLifecycle() {
     constructor() {
       this.value = "";
       this.children = [];
+      this.classList = { toggle() {} };
       this.listeners = {};
     }
     get firstChild() { return this.children[0]; }
@@ -208,6 +209,7 @@ async function testAuthenticationLifecycle() {
   };
   const topK = run('ttsInputs.get("top_k")');
   assert.equal(topK.placeholder, "5");
+  assert.equal(topK.max, "100");
   topK.value = "9";
   topK.listeners.input();
   run("renderFullStatus(fullStatus, false)");
@@ -220,11 +222,17 @@ async function testAuthenticationLifecycle() {
   getNode("ttsEmotion").value = "soft";
   const preview = () => getNode("ttsPreview").listeners.click();
   for (let i = 1; i <= 2; i++) {
+    if (i === 2) {
+      const speed = run('ttsInputs.get("speed_factor")');
+      speed.value = "";
+      speed.listeners.input();
+    }
     const playing = preview();
     const request = requests.shift();
     assert.equal(request.url, "/api/tts/preview");
     assert.deepEqual(JSON.parse(request.options.body), {
       text: "你好", emotion: "soft", text_lang: "", tuning: { top_k: 9 },
+      ...(i === 2 ? { unset: ["speed_factor"] } : {}),
     });
     request.resolve({ ok: true, status: 200, blob: async () => "audio" });
     await playing;
@@ -234,7 +242,7 @@ async function testAuthenticationLifecycle() {
   const tuning = getNode("ttsSave").listeners.click();
   const tuningRequest = requests.shift();
   assert.equal(tuningRequest.url, "/api/tts/tuning");
-  assert.deepEqual(JSON.parse(tuningRequest.options.body), { tuning: { top_k: 9, speed_factor: 1.1 } });
+  assert.deepEqual(JSON.parse(tuningRequest.options.body), { tuning: { top_k: 9 } });
   respond(tuningRequest, { tts_tuning: { top_k: 9 } });
   await tuning;
 
@@ -248,19 +256,67 @@ async function testAuthenticationLifecycle() {
   respond(preset, { persona: "温柔", persona_presets: { "陪伴": "温柔" } });
   await apply;
 
+  const frames = [];
+  context.window.requestAnimationFrame = fn => frames.push(fn);
+  function flushLayout() {
+    assert.equal(frames.length, 1);
+    frames.shift()();
+  }
+  run("lastStickerSummary = {items: {}}; renderStickers()");
+  flushLayout();
+  context.IntersectionObserver = class { observe() {} disconnect() {} };
+  run("lastStickerSummary = {items: {hello: [{ category: 'hello', name: 'hello.png' }]}}; renderStickers()");
+  flushLayout();
   const view = run('toggleMemory("private:88")');
+  flushLayout();
   const session = requests.shift();
   assert.equal(session.url, "/api/memory/session?chat_key=private%3A88");
   respond(session, { account_id: "123", chat_key: "private:88", revision: "snapshot",
     messages: [{ role: "user", content: "<img>", index: 0, timestamp: "now" }] });
   await view;
+  flushLayout();
   run("renderFullStatus(fullStatus, false)");
   const panel = run("expandedMemory.panel");
   assert.equal(panel.firstChild.children[1].textContent, "<img>");
+  assert.equal(requests.length, 0);
+  const updateSummary = change => {
+    context.change = change;
+    run("fullStatus.memories = [{ ...fullStatus.memories[0], ...change }]; renderFullStatus(fullStatus, false)");
+  };
+  for (const change of [{ messages: 3 }, { last_preview: "updated" }, { revision: "new" }]) {
+    updateSummary(change);
+    const reload = requests.shift();
+    assert.equal(reload.url, session.url);
+    run("renderFullStatus(fullStatus, false)");
+    assert.equal(requests.length, 0);
+    const content = JSON.stringify(change);
+    respond(reload, { account_id: "123", chat_key: "private:88", revision: change.revision || "snapshot",
+      messages: [{ role: "user", content, index: 0, timestamp: "now" }] });
+    await tick();
+    assert.equal(panel.firstChild.children[1].textContent, content);
+    flushLayout();
+  }
+  // A second status change during a detail fetch must not display the superseded response.
+  updateSummary({ revision: "intermediate" });
+  const pendingDetail = requests.shift();
+  updateSummary({ revision: "latest" });
+  assert.equal(requests.length, 0);
+  const detail = revision => ({ account_id: "123", chat_key: "private:88", revision,
+    messages: [{ role: "user", content: revision, index: 0, timestamp: "now" }] });
+  respond(pendingDetail, detail("intermediate"));
+  await tick();
+  assert.equal(panel.children.some(item => item.children[1]?.textContent === "intermediate"), false);
+  respond(requests.shift(), detail("latest"));
+  await tick();
+  assert.equal(panel.firstChild.children[1].textContent, "latest");
+  flushLayout();
   const deleting = panel.firstChild.firstChild.children[2].listeners.click();
   const deletion = requests.shift();
   assert.equal(deletion.url, "/api/memory/delete-item");
-  assert.deepEqual(JSON.parse(deletion.options.body), { chat_key: "private:88", index: 0, revision: "snapshot" });
+  assert.deepEqual(JSON.parse(deletion.options.body), { chat_key: "private:88", index: 0, revision: "latest" });
+  run("renderFullStatus({ ...fullStatus, memories: [{ ...fullStatus.memories[0], revision: 'busy' }] }, false)");
+  assert.equal(requests.length, 0);
+  flushLayout();
 
   const latePreview = preview();
   const lateAudio = requests.shift();
@@ -305,20 +361,177 @@ async function testAuthenticationLifecycle() {
   const relogin = run("loadStatus(true)");
   requests.shift().resolve({ ok: true, status: 200, json: async () => run("fullStatus") });
   await relogin;
+  flushLayout();
   getNode("ttsText").value = "试听";
   const playing = preview();
   requests.shift().resolve({ ok: true, status: 200, blob: async () => "new audio" });
   await playing;
   assert.equal(audio.src, "blob:3");
+  const reopening = run('toggleMemory("private:88")');
+  requests.shift().resolve({ ok: true, status: 200, json: async () => ({
+    account_id: "123", chat_key: "private:88", revision: "latest", messages: [],
+  }) });
+  await reopening;
+  run("renderFullStatus({ ...fullStatus, memories: [{ ...fullStatus.memories[0], revision: 'late' }] }, false)");
+  const lateRefresh = requests.shift();
   localStorage.removeItem(tokenKey);
   listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  assert.ok(lateRefresh.options.signal.aborted);
+  lateRefresh.resolve({ ok: true, status: 200, json: async () => ({
+    account_id: "123", chat_key: "private:88", revision: "late", messages: [{ content: "stale" }],
+  }) });
+  await tick();
+  assert.equal(getNode("memoryBody").children.length, 0);
   assert.deepEqual(revoked, ["blob:1", "blob:2", "blob:3"]);
   assert.equal(audio.src, undefined);
 }
 
+async function testRailScrollSpy() {
+  const listeners = {};
+  const timers = new Map();
+  const workspace = {};
+  let resize;
+  class ResizeObserver {
+    constructor(callback) { resize = callback; }
+    observe(node) { assert.equal(node, workspace); }
+  }
+  const navScrollCalls = [];
+  const sections = {
+    "sec-status": { top: 20 },
+    "sec-group-policy": { top: 600 },
+    "sec-stickers": { top: 1200 },
+    "sec-memory": { top: 1800 },
+  };
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add: name => set.add(name),
+      remove: name => set.delete(name),
+      contains: name => set.has(name),
+      toggle: (name, force) => (force === undefined ? (set.has(name) ? set.delete(name) : set.add(name)) : (force ? set.add(name) : set.delete(name))),
+    };
+  }
+  const railLinks = [
+    { href: "#sec-status", offsetLeft: 0, offsetWidth: 60, classList: makeClassList(["active"]) },
+    { href: "#sec-group-policy", offsetLeft: 180, offsetWidth: 60, classList: makeClassList() },
+    { href: "#sec-stickers", offsetLeft: 250, offsetWidth: 60, classList: makeClassList() },
+    { href: "#sec-memory", offsetLeft: 320, offsetWidth: 60, classList: makeClassList() },
+  ].map(link => ({
+    ...link,
+    listeners: {},
+    getAttribute: key => (key === "href" ? link.href : null),
+    getBoundingClientRect: () => ({ left: 80 + link.offsetLeft - railNav.scrollLeft, width: 60 }),
+    offsetLeft: link.offsetLeft + 80, // Offset parent outside the scroller.
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  }));
+  const railNav = {
+    scrollWidth: 420,
+    clientWidth: 220,
+    scrollLeft: 50,
+    getBoundingClientRect: () => ({ left: 80 }),
+    scrollTo: opts => navScrollCalls.push(opts),
+  };
+  const railEl = { getBoundingClientRect: () => ({ height: 64 }) };
+  const nodes = new Map();
+  const getNode = id => {
+    if (sections[id]) {
+      return {
+        getBoundingClientRect: () => ({ top: sections[id].top }),
+        classList: makeClassList(),
+        addEventListener() {},
+        replaceChildren() {},
+        append() {},
+      };
+    }
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        value: "",
+        textContent: "",
+        listeners: {},
+        children: [],
+        replaceChildren() {},
+        append() {},
+        classList: makeClassList(),
+        addEventListener(type, fn) { this.listeners[type] = fn; },
+      });
+    }
+    return nodes.get(id);
+  };
+  const win = {
+    localStorage: storage(),
+    sessionStorage: storage(),
+    innerHeight: 700,
+    ResizeObserver,
+    scrollY: 0,
+    confirm: () => true,
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  };
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: class {},
+    URL: { createObjectURL: () => "blob:0", revokeObjectURL: () => {} },
+    document: {
+      documentElement: { scrollHeight: 2400 },
+      getElementById: getNode,
+      querySelector: sel => ({ ".rail": railEl, ".rail-nav": railNav, ".workspace": workspace })[sel],
+      querySelectorAll: sel => (sel === ".rail-link" ? railLinks : []),
+      createElement: () => ({ append() {}, setAttribute() {}, addEventListener() {}, classList: makeClassList() }),
+    },
+    window: win,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: (callback, delay) => timers.set(callback, delay) && callback,
+    clearTimeout: callback => timers.delete(callback),
+    fetch: () => new Promise(() => {}),
+  });
+  vm.runInContext(script, context);
+
+  // Manual scroll down to Stickers section -> rail highlights Stickers and scrolls nav horizontally.
+  sections["sec-status"].top = -900;
+  sections["sec-group-policy"].top = -200;
+  sections["sec-stickers"].top = 40;
+  sections["sec-memory"].top = 620;
+  win.scrollY = 920;
+  listeners.scroll();
+  assert.equal(railLinks[2].classList.contains("active"), true);
+  assert.equal(railLinks[0].classList.contains("active"), false);
+  assert.equal(navScrollCalls.at(-1).left, 170);
+
+  railLinks[0].listeners.click();
+  railLinks[3].listeners.click();
+  listeners.hashchange();
+  listeners.scroll();
+  assert.ok(railLinks[3].classList.contains("active"));
+  assert.equal(timers.size, 1);
+  const [[release, delay]] = timers;
+  assert.equal(delay, 650);
+  timers.delete(release);
+  release(); // Scroll interrupted during the lock, no more scroll events.
+  assert.ok(railLinks[2].classList.contains("active"));
+
+  sections["sec-stickers"].top = 300;
+  resize();
+  assert.ok(railLinks[1].classList.contains("active"));
+  assert.equal(navScrollCalls.at(-1).left, 100);
+
+  // Scrolled to bottom -> highlights the last section (Memory) even if its top is below triggerY.
+  sections["sec-memory"].top = 260;
+  win.scrollY = 1700;
+  listeners.scroll();
+  assert.equal(railLinks[3].classList.contains("active"), true);
+  assert.equal(railLinks[2].classList.contains("active"), false);
+  assert.equal(navScrollCalls.at(-1).left, 200);
+  railLinks[0].listeners.click();
+  listeners.pagehide();
+  assert.equal(timers.size, 0);
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
-testAuthenticationLifecycle().then(() => {
-  process.exitCode = 0;
-  console.log("Admin JavaScript tests passed");
-}).catch(error => console.error(error));
+Promise.resolve()
+  .then(() => testAuthenticationLifecycle())
+  .then(() => testRailScrollSpy())
+  .then(() => {
+    process.exitCode = 0;
+    console.log("Admin JavaScript tests passed");
+  })
+  .catch(error => console.error(error));

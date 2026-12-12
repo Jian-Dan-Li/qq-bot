@@ -141,6 +141,16 @@ def test_boolean_tokens_and_fallback(monkeypatch, value, expected):
     assert BridgeConfig.from_env().natural_chat_enabled is expected
 
 
+@pytest.mark.parametrize("key,value", [
+    ("TTS_TIMEOUT_SEC", "NaN"), ("TTS_TIMEOUT_SEC", "inf"), ("TTS_TIMEOUT_SEC", "0"),
+    ("LLM_TIMEOUT_SEC", "-inf"), ("TTS_TOP_K", "101"), ("TTS_SAMPLE_STEPS", "101"),
+])
+def test_reject_invalid_generation_limits(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError):
+        BridgeConfig.from_env()
+
+
 def test_whitespace_only_values_use_defaults(monkeypatch):
     for name in (
         "LLM_PROVIDER",
@@ -169,7 +179,7 @@ def test_whitespace_only_values_use_defaults(monkeypatch):
         ("ONEBOT_ACTION_TIMEOUT_SEC", "0.09", "Expected float >= 0.1"),
         ("POKE_BACK_PROB", "-0.01", "Expected float >= 0.0"),
         ("GROUP_CHIME_PROB", "1.01", "Expected float <= 1.0"),
-        ("OCCASIONAL_VOICE_PROB", "nan", "OCCASIONAL_VOICE_PROB must be between"),
+        ("OCCASIONAL_VOICE_PROB", "nan", "Expected finite float"),
         ("LLM_PROVIDER", "unsupported", "LLM_PROVIDER must be"),
         ("ADMIN_HOST", "0.0.0.0", "ADMIN_HOST must bind to loopback"),
         ("VOICE_LANGUAGE", "en", "VOICE_LANGUAGE must be"),
@@ -180,6 +190,15 @@ def test_invalid_config_raises_value_error(monkeypatch, name, value, message):
 
     with pytest.raises(ValueError, match=message):
         BridgeConfig.from_env()
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"tts_top_k": 101}, {"tts_sample_steps": 101}, {"tts_timeout_sec": float("inf")},
+    {"tts_timeout_sec": float("nan")}, {"tts_timeout_sec": 0},
+])
+def test_validate_direct_tts_config(kwargs):
+    with pytest.raises(ValueError):
+        BridgeConfig(**kwargs).validate()
 
 
 def test_unsupported_provider_has_no_active_key():

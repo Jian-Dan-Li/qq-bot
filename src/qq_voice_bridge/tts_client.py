@@ -18,10 +18,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .config import BridgeConfig
+from .config import TTS_SAMPLE_STEPS_MAX, TTS_TOP_K_MAX, BridgeConfig
 from .settings import TTS_RANGES, AccountSettingsStore, validate_tts_tuning
 
 logger = logging.getLogger(__name__)
+MAX_WAV_BYTES = 16 * 1024 * 1024
+
+# HTTPX logs the full URL (including query tokens) even on error responses.
+# Restrict suppression to this task so unrelated clients keep their request logs.
+_tts_request = ContextVar("tts_request", default=False)
+logging.getLogger("httpx").addFilter(lambda record: not _tts_request.get())
 
 
 # Task-local so optional providers and the existing reply helpers keep their call signatures.
@@ -54,8 +60,8 @@ class VoiceRefProfile:
     fragment_interval: float | None = None
 
 
-def _valid_int(raw: object, *, minimum: int) -> int | None:
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= minimum:
+def _valid_int(raw: object, *, maximum: int) -> int | None:
+    if type(raw) is int and 1 <= raw <= maximum:
         return raw
     return None
 
@@ -341,17 +347,17 @@ class GPTSoVITSClient:
 
     def _load_emotion_refs(self) -> dict[str, VoiceRefProfile]:
         path = self._config.tts_emotion_refs_file
-        if not path or not path.exists():
-            self._refs_cache_mtime_ns = None
-            self._refs_cache = {}
-            return {}
         try:
+            if not path or not path.exists():
+                self._refs_cache_mtime_ns = None
+                self._refs_cache = {}
+                return {}
             stat = path.stat()
             if self._refs_cache_mtime_ns == stat.st_mtime_ns:
                 return self._refs_cache
             raw = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
-            logger.warning("Failed to load TTS emotion refs from %s: %s", path, exc)
+            logger.warning("Failed to load TTS emotion refs (%s).", type(exc).__name__)
             return self._refs_cache
         if not isinstance(raw, dict):
             return {}
@@ -366,10 +372,10 @@ class GPTSoVITSClient:
             if not emo or not ref_audio or not ref_text:
                 continue
             ref_lang = str(item.get("ref_lang") or "").strip()
-            sample_steps = _valid_int(item.get("sample_steps"), minimum=1)
+            sample_steps = _valid_int(item.get("sample_steps"), maximum=TTS_SAMPLE_STEPS_MAX)
             speed_factor = _valid_float(item.get("speed_factor"), minimum=0.5, maximum=2.0)
             temperature = _valid_float(item.get("temperature"), minimum=0.1, maximum=2.0)
-            top_k = _valid_int(item.get("top_k"), minimum=1)
+            top_k = _valid_int(item.get("top_k"), maximum=TTS_TOP_K_MAX)
             top_p = _valid_float(item.get("top_p"), minimum=0.05, maximum=1.0)
             repetition_penalty = _valid_float(
                 item.get("repetition_penalty"), minimum=0.5, maximum=3.0
@@ -442,14 +448,15 @@ class GPTSoVITSClient:
             await self._owned_client.aclose()
             self._owned_client = None
 
-    async def synthesize(
+    async def synthesize_bytes(
         self,
         text: str,
         *,
         text_lang: str | None = None,
         emotion: str | None = None,
         tuning: dict[str, Any] | None = None,
-    ) -> Path:
+        unset: Sequence[str] = (),
+    ) -> bytes:
         clean_text = _clean_tts_text(text)
         if not clean_text:
             raise TTSError("TTS input text is empty.")
@@ -471,7 +478,10 @@ class GPTSoVITSClient:
         }
         params = tts_tuning_defaults(self._config)
         if self._settings is not None:
-            params.update(self._settings.get_tts_tuning())
+            saved = self._settings.get_tts_tuning()
+            for key in unset:
+                saved.pop(key, None)
+            params.update(saved)
         for key in ("top_k", *TTS_RANGES):
             value = getattr(profile, key)
             if value is not None:
@@ -486,53 +496,70 @@ class GPTSoVITSClient:
         params["cfg_rate"] = profile.cfg_rate if profile.cfg_rate is not None else self._config.tts_cfg_rate
         payload.update({key: value for key, value in params.items() if value is not None})
 
-        client = await self._client()
+        token = _tts_request.set(True)
         try:
+            client = await self._client()
             timeout = remaining_generation_time(self._config.tts_timeout_sec)
             async with asyncio.timeout(timeout):
-                resp = await client.post(
-                    self._config.tts_url,
-                    headers={"Content-Type": "application/json; charset=utf-8"},
+                async with client.stream(
+                    "POST", self._config.tts_url,
+                    headers={"Content-Type": "application/json; charset=utf-8", "Accept-Encoding": "identity"},
                     json=payload,
                     timeout=timeout,
-                )
-        except TimeoutError as exc:
-            raise TTSError("GPT-SoVITS synthesis timed out") from exc
-        except httpx.HTTPError as exc:
-            raise TTSError(f"GPT-SoVITS request failed: {exc}") from exc
+                ) as resp:
+                    if resp.status_code != 200:
+                        raise TTSError(f"GPT-SoVITS HTTP {resp.status_code}")
+                    if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise TTSError("Unsupported WAV response encoding.")
+                    if int(resp.headers.get("Content-Length", "0")) > MAX_WAV_BYTES:
+                        raise TTSError("GPT-SoVITS WAV response too large.")
+                    audio_bytes = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if len(audio_bytes) + len(chunk) > MAX_WAV_BYTES:
+                            raise TTSError("GPT-SoVITS WAV response too large.")
+                        audio_bytes.extend(chunk)
+        except (TimeoutError, httpx.TimeoutException):
+            raise TTSError("GPT-SoVITS synthesis timed out") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
+            raise TTSError("GPT-SoVITS request failed") from None
+        finally:
+            _tts_request.reset(token)
 
-        if resp.status_code != 200:
-            raise TTSError(f"GPT-SoVITS HTTP {resp.status_code}: {resp.text[:300]}")
-
-        audio_bytes = resp.content
         if not is_valid_wav_bytes(audio_bytes):
             raise TTSError(
                 f"GPT-SoVITS returned invalid WAV payload ({len(audio_bytes)} bytes)."
             )
+        return bytes(audio_bytes)
 
-        outbox = self._config.outbox_dir.resolve()
-        outbox.mkdir(parents=True, exist_ok=True)
-        final_path = outbox / f"tts-{uuid.uuid4().hex}.wav"
-        tmp_path = outbox / f".{final_path.name}.tmp"
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        text_lang: str | None = None,
+        emotion: str | None = None,
+        tuning: dict[str, Any] | None = None,
+    ) -> Path:
+        audio_bytes = await self.synthesize_bytes(text, text_lang=text_lang, emotion=emotion, tuning=tuning)
+        tmp_path = None
         try:
+            outbox = self._config.outbox_dir.resolve()
+            outbox.mkdir(parents=True, exist_ok=True)
+            final_path = outbox / f"tts-{uuid.uuid4().hex}.wav"
+            tmp_path = outbox / f".{final_path.name}.tmp"
             tmp_path.write_bytes(audio_bytes)
             os.replace(tmp_path, final_path)
-        except Exception as exc:
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-            raise TTSError(f"Failed to write synthesized WAV: {exc}") from exc
+        except OSError:
+            if tmp_path is not None:
+                self.cleanup_file(tmp_path)
+            raise TTSError("Failed to write synthesized WAV.") from None
 
         return final_path
 
     def cleanup_file(self, path: Path) -> None:
         try:
-            if path.exists():
-                path.unlink()
-        except OSError:
-            pass
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove synthesized WAV (%s).", type(exc).__name__)
 
     def cleanup_expired_files(self, retention_sec: int | None = None) -> int:
         ttl = retention_sec if retention_sec is not None else self._config.uncertain_file_retention_sec
@@ -546,6 +573,6 @@ class GPTSoVITSClient:
                 if now - item.stat().st_mtime >= ttl:
                     item.unlink()
                     removed += 1
-            except OSError:
-                continue
+            except OSError as exc:
+                logger.warning("Failed to remove expired WAV (%s).", type(exc).__name__)
         return removed

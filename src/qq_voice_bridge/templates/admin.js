@@ -73,12 +73,107 @@ document.querySelectorAll("[data-icon]").forEach(el => {
   el.replaceWith(icon(el.dataset.icon, el.className));
 });
 
-document.querySelectorAll(".rail-link").forEach(link => {
+const railEl = document.querySelector(".rail");
+const railNav = document.querySelector(".rail-nav");
+const railLinks = Array.from(document.querySelectorAll(".rail-link"));
+const railItems = railLinks
+  .map(link => {
+    const href = typeof link.getAttribute === "function" ? link.getAttribute("href") : link.href;
+    const id = typeof href === "string" && href.startsWith("#") ? href.slice(1) : "";
+    const section = id ? document.getElementById(id) : null;
+    return section ? { link, section, id } : null;
+  })
+  .filter(Boolean);
+
+let activeRailLink = railLinks.find(link => link.classList?.contains?.("active")) || railLinks[0] || null;
+let railClickTimer = null;
+let railScrollRaf = null;
+
+function setActiveRailLink(targetLink, { scrollNav = true, behavior = "smooth" } = {}) {
+  if (!targetLink) return;
+  const changed = activeRailLink !== targetLink;
+  activeRailLink = targetLink;
+  railLinks.forEach(a => a.classList.toggle("active", a === targetLink));
+  if (!changed || !scrollNav || !railNav) return;
+  if (typeof railNav.scrollWidth === "number" && typeof railNav.clientWidth === "number"
+      && railNav.scrollWidth > railNav.clientWidth) {
+    const linkRect = targetLink.getBoundingClientRect();
+    const navRect = railNav.getBoundingClientRect();
+    const center = railNav.scrollLeft + linkRect.left - navRect.left + linkRect.width / 2;
+    const left = Math.min(railNav.scrollWidth - railNav.clientWidth, Math.max(0, center - railNav.clientWidth / 2));
+    if (typeof railNav.scrollTo === "function") {
+      railNav.scrollTo({ left, behavior });
+    } else {
+      railNav.scrollLeft = left;
+    }
+  }
+}
+
+function getRailTriggerOffset() {
+  const railRect = typeof railEl?.getBoundingClientRect === "function" ? railEl.getBoundingClientRect() : null;
+  const isTopBar = railRect && railRect.height > 0 && railRect.height < 140;
+  return (isTopBar ? railRect.height : 68) + 28;
+}
+
+function syncActiveRailFromScroll() {
+  if (!railItems.length || railClickTimer !== null) return;
+
+  const docEl = document.documentElement;
+  const scrollY = typeof window.scrollY === "number" ? window.scrollY : 0;
+  const innerH = typeof window.innerHeight === "number" ? window.innerHeight : 0;
+  const scrollH = typeof docEl?.scrollHeight === "number" ? docEl.scrollHeight : 0;
+
+  if (scrollH > innerH && innerH > 0 && innerH + scrollY >= scrollH - 4) {
+    setActiveRailLink(railItems[railItems.length - 1].link);
+    return;
+  }
+
+  const triggerY = getRailTriggerOffset();
+  let current = railItems[0];
+  for (const item of railItems) {
+    if (typeof item.section.getBoundingClientRect !== "function") continue;
+    const rect = item.section.getBoundingClientRect();
+    if (rect.top <= triggerY) {
+      current = item;
+    } else {
+      break;
+    }
+  }
+  setActiveRailLink(current.link);
+}
+
+function scheduleRailScrollSync() {
+  if (railScrollRaf !== null) return;
+  if (typeof window.requestAnimationFrame === "function") {
+    railScrollRaf = window.requestAnimationFrame(() => {
+      railScrollRaf = null;
+      syncActiveRailFromScroll();
+    });
+  } else {
+    syncActiveRailFromScroll();
+  }
+}
+
+railLinks.forEach(link => {
   link.addEventListener("click", () => {
-    document.querySelectorAll(".rail-link").forEach(a => a.classList.remove("active"));
-    link.classList.add("active");
+    clearTimeout(railClickTimer);
+    railClickTimer = setTimeout(() => {
+      railClickTimer = null;
+      scheduleRailScrollSync();
+    }, 650);
+    setActiveRailLink(link);
   });
 });
+
+if (railItems.length) {
+  window.addEventListener("scroll", scheduleRailScrollSync, { passive: true });
+  window.addEventListener("resize", scheduleRailScrollSync, { passive: true });
+  window.addEventListener("hashchange", scheduleRailScrollSync);
+  const workspace = document.querySelector(".workspace");
+  if (workspace && window.ResizeObserver) {
+    new window.ResizeObserver(scheduleRailScrollSync).observe(workspace);
+  }
+}
 
 const tokenInput = document.getElementById("adminToken");
 const rememberDevice = document.getElementById("rememberDevice");
@@ -336,7 +431,7 @@ const presetName = document.getElementById("presetName");
 const personaMsg = document.getElementById("personaMsg");
 
 for (const [key, label, min, max] of [
-  ["top_k", "Top K", 1, null],
+  ["top_k", "Top K", 1, 100],
   ["top_p", "Top P", 0.05, 1],
   ["temperature", "温度", 0.1, 2],
   ["repetition_penalty", "重复惩罚", 0.5, 3],
@@ -348,7 +443,7 @@ for (const [key, label, min, max] of [
   input.type = "number";
   input.inputMode = key === "top_k" ? "numeric" : "decimal";
   input.min = String(min);
-  if (max !== null) input.max = String(max);
+  input.max = String(max);
   input.step = key === "top_k" ? "1" : "any";
   input.addEventListener("input", () => tuningEdits.add(key));
   field.append(input);
@@ -426,6 +521,7 @@ async function submitTTS(action) {
   const preview = action === "preview";
   const reset = action === "reset";
   const tuning = {};
+  const unset = [];
   if (preview && !ttsText.value.trim()) {
     ttsMsg.textContent = "请先输入试听台词。";
     return;
@@ -433,7 +529,9 @@ async function submitTTS(action) {
   if (!reset) {
     for (const [key, input] of ttsInputs) {
       if (input.validity?.valid === false) return input.reportValidity();
-      if (input.value !== "" && (!preview || tuningEdits.has(key))) tuning[key] = Number(input.value);
+      if (preview && !tuningEdits.has(key)) continue;
+      if (input.value !== "") tuning[key] = Number(input.value);
+      else if (preview) unset.push(key);
     }
     if (!ttsAux.checked || (preview && tuningEdits.has("use_aux_refs"))) tuning.use_aux_refs = ttsAux.checked;
   }
@@ -447,6 +545,7 @@ async function submitTTS(action) {
       clearAudio();
       const blob = await editorRequest("/api/tts/preview", {
         text: ttsText.value.trim(), emotion: ttsEmotion.value, text_lang: ttsLang.value, tuning,
+        ...(unset.length ? { unset } : {}),
       }, true);
       if (generation !== authGeneration) return;
       const url = URL.createObjectURL(blob);
@@ -569,6 +668,7 @@ async function loadStatus(syncForms = false, force = false) {
     authenticated = true;
     showAuthMessage("");
     renderStatus(data, needsSync);
+    if (needsSync) scheduleRailScrollSync();
   } catch (error) {
     if (generation === authGeneration && !controller.signal.aborted && error.name !== "AbortError") {
       showAuthMessage("暂时无法获取管理状态，稍后会自动重试。");
@@ -705,6 +805,9 @@ function renderStatus(data, syncForms) {
     if (memoryAccount !== account) expandedMemory = null;
     memoryAccount = account;
     renderMemoryRows(memories);
+  }
+  if (expandedMemory && expandedMemory.summary !== memorySummary(expandedMemory)) {
+    refreshMemory(expandedMemory);
   }
 
   const logs = data.logs || [];
@@ -1031,6 +1134,10 @@ let expandedMemory = null;
 let visibleMemories = [];
 let memoryAccount = null;
 
+function memorySummary(view) {
+  return JSON.stringify(visibleMemories.find(m => m.account_id === view.account && m.chat_key === view.key));
+}
+
 function renderMemoryRows(mems) {
   visibleMemories = mems;
   if (expandedMemory && !mems.some(m => m.chat_key === expandedMemory.key && m.account_id === memoryAccount)) {
@@ -1063,10 +1170,11 @@ function renderMemoryRows(mems) {
   document.getElementById("memoryBody").replaceChildren(...(memoryRows.length
     ? memoryRows : [emptyRow(4, "暂无活跃对话记忆")]));
   updateMemoryButtons();
+  scheduleRailScrollSync();
 }
 
 function toggleMemory(key) {
-  if (!authenticated || memoryRequest || !memoryAccount) return;
+  if (!authenticated || memoryRequest || !memoryAccount || expandedMemory?.deleting) return;
   expandedMemory = expandedMemory?.key === key ? null : {
     key, account: memoryAccount, panel: element("div", "memory-detail"),
   };
@@ -1081,17 +1189,23 @@ async function refreshMemory(view, index) {
   const generation = authGeneration;
   const current = () => generation === authGeneration && expandedMemory === view && memoryAccount === view.account;
   view.busy = true;
+  view.deleting = deleting;
   const { key, panel } = view;
   panel.replaceChildren(element("span", "meta", deleting ? "正在删除…" : "正在读取…"));
+  scheduleRailScrollSync();
+  let summary = memorySummary(view);
   try {
     if (deleting) {
       await editorRequest("/api/memory/delete-item", { chat_key: key, index, revision: view.revision });
       if (!current()) return;
       loadStatus(false, true);
+      summary = memorySummary(view);
     }
     const data = await editorRequest("/api/memory/session?chat_key=" + encodeURIComponent(key));
     if (!current()) return;
     if (data.account_id !== view.account || data.chat_key !== key) throw new Error("会话已切换，请刷新。");
+    if (summary !== memorySummary(view)) return;
+    view.summary = summary;
     view.revision = data.revision;
     const items = data.messages.map(message => {
       const item = element("div", "memory-item");
@@ -1106,7 +1220,11 @@ async function refreshMemory(view, index) {
   } catch (error) {
     if (current()) panel.replaceChildren(element("span", "msg err", error.message));
   } finally {
-    view.busy = false;
+    view.busy = view.deleting = false;
+    if (current()) {
+      scheduleRailScrollSync();
+      if (summary !== memorySummary(view)) refreshMemory(view);
+    }
   }
 }
 
@@ -1232,6 +1350,7 @@ function renderStickers() {
   const items = selectedStickerFilter === "all" ? Object.values(itemsByCat).flat() : itemsByCat[selectedStickerFilter] || [];
   if (!items.length) {
     gridEl.replaceChildren(element("div", "meta", "该分类暂无表情包"));
+    scheduleRailScrollSync();
     return;
   }
 
@@ -1248,6 +1367,7 @@ function renderStickers() {
     return card;
   });
   gridEl.replaceChildren(...cards);
+  scheduleRailScrollSync();
   const observer = new IntersectionObserver(entries => {
     if (signal.aborted) return;
     for (const { target, isIntersecting } of entries) {
@@ -1400,13 +1520,17 @@ document.getElementById("demoSendBtn").addEventListener("click", () => {
 });
 
 window.addEventListener("pagehide", () => {
+  clearTimeout(railClickTimer);
+  railClickTimer = null;
   clearAudio();
   statusRequest?.abort();
   clearStickerPreviews();
 });
 window.addEventListener("pageshow", event => {
+  scheduleRailScrollSync();
   if (event.persisted && !syncSharedLogout()) loadStatus(true);
 });
 
 showUnauthenticated(tokenInput.value ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
+scheduleRailScrollSync();
 loadStatus(true);

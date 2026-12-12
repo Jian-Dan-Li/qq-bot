@@ -18,7 +18,7 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from qq_voice_bridge import admin_server, stickers
+from qq_voice_bridge import admin_server, memory, stickers
 from qq_voice_bridge.admin_server import ADMIN_HTML, AdminServer
 from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
@@ -1024,6 +1024,51 @@ async def test_editor_routes_require_token_and_trusted_host(admin_parts, method,
         assert (await client.request(method, route, headers=headers)).status == 403
 
 
+async def test_preview_unset_uses_defaults_without_persisting_or_writing_files(config):
+    import json
+    import httpx
+    from qq_voice_bridge.tts_client import GPTSoVITSClient
+
+    config = replace(config, tts_top_k=6, tts_ref_audio="ref.wav", tts_ref_text="ref")
+    settings = AccountSettingsStore(config.settings_file)
+    saved = {"top_k": 10, "speed_factor": 1.3, "temperature": 1.2}
+    settings.set_tts_tuning(saved)
+    payloads = []
+    audio = b"RIFF" + bytes(4) + b"WAVE" + bytes(40)
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, content=audio)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        tts = GPTSoVITSClient(config, http, settings=settings)
+        transport = DummyTransport()
+        worker = BridgeWorker(config, settings, DummyLLM(), tts, transport)
+        admin = AdminServer(config, settings, transport, worker, tts_client=tts)
+        async with TestClient(TestServer(admin.app)) as client:
+            route = "/api/tts/preview"
+            body = {"text": "hi", "tuning": {"top_p": 0.7}}
+            for bad in ("top_k", [1], ["ref_audio"], ["top_p"], ["top_k", "top_k"]):
+                assert (await client.post(route, headers=AUTH, json={**body, "unset": bad})).status == 400
+            body["unset"] = ["top_k", "speed_factor"]
+            response = await client.post(route, headers=AUTH, json=body)
+            assert response.status == 200 and await response.read() == audio
+            assert not config.outbox_dir.exists()
+            assert settings.get_tts_tuning() == saved
+            settings.set_tts_tuning({"temperature": 1.2, "top_p": 0.7})
+            tts.cleanup_file(await tts.synthesize("hi"))
+            assert payloads[0] == payloads[1]
+
+
+async def test_preview_redacts_unexpected_provider_errors(admin_parts, caplog):
+    admin, _, _ = admin_parts
+    admin._tts = SimpleNamespace(synthesize=AsyncMock(side_effect=RuntimeError("private-provider-body")))
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.post("/api/tts/preview", headers=AUTH, json={"text": "hi"})
+        assert response.status == 503
+        assert "private-provider-body" not in await response.text() + caplog.text
+
+
 async def test_preview_validation_single_flight_cooldown_and_cleanup(config, monkeypatch) -> None:
     config = replace(config, tts_top_k=8)
     settings = AccountSettingsStore(config.settings_file)
@@ -1058,6 +1103,9 @@ async def test_preview_validation_single_flight_cooldown_and_cleanup(config, mon
             assert (await client.post(preview, headers=AUTH, json=invalid)).status == 400
         assert not calls
         assert (await client.post(tuning, headers=AUTH, json={"top_k": True})).status == 400
+        assert (await client.post(tuning, headers=AUTH, json={"top_k": 101})).status == 400
+        oversized = {"text": "hi", "tuning": {"top_k": 101}}
+        assert (await client.post(preview, headers=AUTH, json=oversized)).status == 400
         assert (await client.post(tuning, headers=AUTH, json={"tuning": {"top_k": 5}})).status == 200
         status = await (await client.get("/api/status", headers=AUTH)).json()
         assert status["tts_emotions"] == ["soft"]
@@ -1079,10 +1127,14 @@ async def test_preview_validation_single_flight_cooldown_and_cleanup(config, mon
         assert (await client.post(preview, headers=AUTH, json=payload)).status == 429
         now += 3
         with monkeypatch.context() as patch:
-            def fail_read(path):
-                raise OSError("cannot read")
+            original_open = Path.open
 
-            patch.setattr(Path, "read_bytes", fail_read)
+            def fail_read(path, mode="r", *args, **kwargs):
+                if path == wav and mode == "rb":
+                    raise OSError("cannot read")
+                return original_open(path, mode, *args, **kwargs)
+
+            patch.setattr(Path, "open", fail_read)
             assert (await client.post(preview, headers=AUTH, json=payload)).status == 503
         assert cleaned == [wav] * 3 and not wav.exists()
         assert (await client.post(tuning, headers=AUTH, json={"reset": True})).status == 200
@@ -1092,6 +1144,25 @@ async def test_preview_validation_single_flight_cooldown_and_cleanup(config, mon
     async with TestClient(TestServer(demo.app)) as client:
         assert (await client.post(preview, headers=AUTH, json=payload)).status == 503
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("route", ["tts/tuning", "tts/preview", "persona-presets", "memory/delete-item", "mode"])
+async def test_json_timeout_closes_unfinished_request(admin_parts, monkeypatch, route):
+    admin, _, _ = admin_parts
+    admin._tts = DummyTTS()
+    monkeypatch.setattr(admin_server, "_JSON_READ_TIMEOUT_SECONDS", 0.05, raising=False)
+    async with TestServer(admin.app) as server:
+        reader, writer = await asyncio.open_connection(server.host, server.port)
+        try:
+            writer.write(f"POST /api/{route} HTTP/1.1\r\nHost: localhost\r\n".encode()
+                         + b"Authorization: Bearer secret-token\r\nContent-Length: 20\r\n\r\n{")
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.read(), 2)
+            assert reply.startswith(b"HTTP/1.1 408 ")
+            assert b"connection: close\r\n" in reply.lower()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
 async def test_memory_session_and_delete_are_scoped_to_active_account(admin_parts) -> None:
@@ -1109,17 +1180,37 @@ async def test_memory_session_and_delete_are_scoped_to_active_account(admin_part
         assert result["account_id"] == "123456789"
         assert [m["content"] for m in result["messages"]] == ["hello", "hi"]
         assert set(result["messages"][0]) == {"role", "content", "timestamp", "index"}
-        for bad in ({**spoof, "index": 0}, {**params, "index": True}, {**params, "index": -1}):
+        item = {**params, "index": 0, "revision": result["revision"]}
+        for bad in ({**item, **spoof}, {**item, "index": True}, {**item, "index": -1},
+                    {**params, "index": 0}, *({**item, "revision": v} for v in (None, True, 1, [], "", " \t"))):
             assert (await client.post(delete, json=bad, headers=AUTH)).status == 400
-        item = {**params, "index": 0}
-        assert (await client.post(delete, json=item, headers=AUTH)).status == 200
-        stale = {**item, "revision": result["revision"]}
-        assert (await client.post(delete, json=stale, headers=AUTH)).status == 409
+        admin._transport.state = replace(admin._transport.session_state, account_id="other")
+        assert (await client.post(delete, json=item, headers=AUTH)).status == 409
+        admin._transport.state = replace(admin._transport.session_state, account_id="123456789")
+        replies = await asyncio.gather(*(client.post(delete, json=item, headers=AUTH) for _ in range(2)))
+        assert sorted(reply.status for reply in replies) == [200, 409]
         assert [m.content for m in worker.memory.get_history("123456789", chat)] == ["hi"]
         assert len(worker.memory.get_history("other", chat)) == 2
         admin._transport.state = replace(admin._transport.session_state, authorized=False)
         assert (await client.get(route, params=params, headers=AUTH)).status == 409
         assert (await client.post(delete, json=item, headers=AUTH)).status == 409
+
+
+async def test_memory_delete_rejects_index_shift_after_ttl(admin_parts, monkeypatch):
+    admin, worker, _ = admin_parts
+    now = 1000
+    monkeypatch.setattr(memory, "time", SimpleNamespace(time=lambda: now))
+    chat = ("123456789", "private:42")
+    worker.memory.append_turn(*chat, "old", "first")
+    now += 10
+    worker.memory.append_turn(*chat, "new", "second")
+    params = {"chat_key": chat[1]}
+    async with TestClient(TestServer(admin.app)) as client:
+        snapshot = await (await client.get("/api/memory/session", params=params, headers=AUTH)).json()
+        now += worker.memory._ttl_sec - 5
+        item = {**params, "index": 0, "revision": snapshot["revision"]}
+        assert (await client.post("/api/memory/delete-item", json=item, headers=AUTH)).status == 409
+        assert [m.content for m in worker.memory.get_history(*chat)] == ["new", "second"]
 
 
 async def test_persona_presets_crud(admin_parts) -> None:

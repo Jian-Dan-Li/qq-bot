@@ -61,6 +61,7 @@ def test_turn_round_trips_and_sessions_are_isolated(tmp_path, clock):
             "turns": 1,
             "last_timestamp": TIMESTAMP,
             "last_preview": reply[:50],
+            "revision": reloaded.session_snapshot("10", "private:20")[1],
         }
     ]
     assert reloaded.summary("11") == []
@@ -303,10 +304,15 @@ def test_delete_one_message_is_atomic_and_invalidates_pending_turn(tmp_path, mon
     store.append_turn(*chat, "question", "answer")
     before = store.get_clear_generation(*chat)
     messages, revision = store.session_snapshot(*chat)
-    assert not store.delete_message(*chat, 2)
+    with pytest.raises(TypeError):
+        store.delete_message(*chat, 0)
+    for invalid in (None, False, 1, "", "  "):
+        with pytest.raises(ValueError):
+            store.delete_message(*chat, 0, expected_revision=invalid)
+    assert not store.delete_message(*chat, 2, expected_revision=revision)
     for invalid in (True, -1, 0.0):
         with pytest.raises(ValueError):
-            store.delete_message(*chat, invalid)
+            store.delete_message(*chat, invalid, expected_revision=revision)
 
     def fail(candidate):
         raise OSError("disk full")
@@ -314,7 +320,7 @@ def test_delete_one_message_is_atomic_and_invalidates_pending_turn(tmp_path, mon
     with monkeypatch.context() as patch:
         patch.setattr(store, "_write_atomic_locked", fail)
         with pytest.raises(OSError):
-            store.delete_message(*chat, 0)
+            store.delete_message(*chat, 0, expected_revision=revision)
     assert store.session_snapshot(*chat) == (messages, revision)
     assert store.get_clear_generation(*chat) == before
     assert store.delete_message(*chat, 0, expected_revision=revision)
@@ -323,5 +329,5 @@ def test_delete_one_message_is_atomic_and_invalidates_pending_turn(tmp_path, mon
     assert ConversationMemoryStore(path).get_history(*chat) == messages[1:]
     with pytest.raises(ValueError):
         store.delete_message(*chat, 0, expected_revision=revision)
-    assert store.delete_message(*chat, 0)
+    assert store.delete_message(*chat, 0, expected_revision=store.session_snapshot(*chat)[1])
     assert ConversationMemoryStore(path).summary() == []

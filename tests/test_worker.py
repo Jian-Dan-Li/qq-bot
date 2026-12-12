@@ -14,6 +14,7 @@ from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.memory import ConversationMemoryStore
 from qq_voice_bridge.models import BilingualReply, ChatMessage, CommandTask
 from qq_voice_bridge.settings import AccountSettingsStore
+from qq_voice_bridge.tts_client import TTSError
 from qq_voice_bridge.worker import BridgeWorker
 
 
@@ -190,14 +191,21 @@ async def test_multi_turn_memory_persona_and_clear_command(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_voice_mode_stays_silent_when_tts_fails_and_logs_stage(tmp_path: Path) -> None:
+async def test_voice_mode_stays_silent_when_tts_fails_and_logs_stage(tmp_path: Path, caplog) -> None:
     cfg = _cfg(tmp_path)
     settings = AccountSettingsStore(cfg.settings_file)
     settings.set_mode("10001", "voice", active_account_id="10001")
     llm = FakeLLM()
-    tts = FakeTTS(cfg.outbox_dir, fail=True)
+
+    class BrokenTTS(FakeTTS):
+        async def synthesize(self, *args, **kwargs):
+            raise TTSError("HTTP 503: Traceback /private/reference.wav token=private-secret")
+
+    tts = BrokenTTS(cfg.outbox_dir)
     transport = FakeTransport()
-    worker = BridgeWorker(cfg, settings, llm, tts, transport)
+    stats = HealthStats()
+    worker = BridgeWorker(cfg, settings, llm, tts, transport, health_stats=stats)
+    caplog.set_level("INFO")
 
     await worker.process_one(_task("ask", "用两句话介绍熊猫"))
 
@@ -206,6 +214,8 @@ async def test_voice_mode_stays_silent_when_tts_fails_and_logs_stage(tmp_path: P
     logs = worker.recent_logs()
     assert logs[0]["stage"] == "tts"
     assert logs[0]["status"] == "failed"
+    for fragment in ("Traceback", "reference.wav", "private-secret"):
+        assert fragment not in str(logs) + str(stats.snapshot()) + caplog.text
 
 
 @pytest.mark.asyncio
@@ -274,6 +284,8 @@ async def test_uncertain_voice_send_keeps_wav_for_manual_check(tmp_path: Path) -
     assert len(tts.created_files) == 1
     assert tts.created_files[0].exists()
     assert worker.recent_logs()[0]["status"] == "send_uncertain"
+    assert tts.created_files[0].name in worker.recent_logs()[0]["detail"]
+    assert str(tmp_path) not in worker.recent_logs()[0]["detail"]
 
 
 @pytest.mark.asyncio

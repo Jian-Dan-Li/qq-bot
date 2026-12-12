@@ -434,7 +434,7 @@ def test_unhashable_modes_preserve_valid_accounts(tmp_path, caplog):
     {"top_p": False}, {"top_p": 0.049}, {"temperature": float("nan")},
     {"temperature": 2.1}, {"speed_factor": float("inf")}, {"speed_factor": "1.0"},
     {"fragment_interval": 0}, {"repetition_penalty": 3.01}, {"use_aux_refs": 1},
-    {"top_p": 10**400},
+    {"top_p": 10**400}, {"top_k": 101},
 ])
 def test_reject_invalid_tts_tuning(tmp_path: Path, tuning) -> None:
     store = AccountSettingsStore(tmp_path / "settings.json")
@@ -442,6 +442,28 @@ def test_reject_invalid_tts_tuning(tmp_path: Path, tuning) -> None:
         store.set_tts_tuning(tuning)
     assert store.get_tts_tuning() == {}
     assert not store.path.exists()
+
+
+@pytest.mark.parametrize("persona", ["a" * 2001, "\ud800", 123], ids=["long", "surrogate", "number"])
+def test_load_ignores_invalid_persona_and_dangling_presets(tmp_path, persona):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "persona": persona, "tts_tuning": {"top_k": 100},
+        "persona_presets": {"ok": "valid", "bad": "\ud800"},
+        "group_policies": {
+            "1": {"persona_preset": "missing", "muted": True},
+            "2": {"persona_preset": "bad"},
+            "3": {"persona_preset": "ok", "persona": "custom"},
+            "4": {"persona_preset": "ok"},
+        },
+    }), encoding="utf-8")
+    store = AccountSettingsStore(path, default_persona="fallback")
+    assert store.get_persona() == "fallback"
+    assert store.get_tts_tuning() == {"top_k": 100}
+    store.save_persona_preset("missing", "later")
+    assert AccountSettingsStore(path).get_group_policies() == {
+        "1": {"muted": True}, "3": {"persona": "custom"}, "4": {"persona_preset": "ok"},
+    }
 
 
 def test_tuning_and_presets_persist_atomically(tmp_path: Path, monkeypatch) -> None:

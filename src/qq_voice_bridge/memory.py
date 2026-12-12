@@ -175,9 +175,11 @@ class ConversationMemoryStore:
             return messages, self._revision(key, self._sessions.get(key, []))
 
     def delete_message(
-        self, account_id: str, chat_key: str, index: int, *, expected_revision: str | None = None
+        self, account_id: str, chat_key: str, index: int, *, expected_revision: str
     ) -> bool:
-        """Delete a visible message, optionally guarding against shifted indices."""
+        """Delete only from the snapshot whose indices the caller saw."""
+        if not isinstance(expected_revision, str) or not expected_revision.strip():
+            raise ValueError("请提供有效的会话版本。")
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             raise ValueError("消息索引必须为非负整数。")
         key = self._session_key(account_id, chat_key)
@@ -187,7 +189,7 @@ class ConversationMemoryStore:
             candidate = self._sessions.copy()
             self._prune_expired_locked(candidate, time.time())
             items = list(candidate.get(key, []))
-            if expected_revision is not None and expected_revision != self._revision(key, items):
+            if expected_revision != self._revision(key, items):
                 raise ValueError("会话已变化，请重新展开后再删除。")
             if index >= len(items):
                 return False
@@ -248,6 +250,7 @@ class ConversationMemoryStore:
                         "account_id": acct,
                         "chat_key": chat_key,
                         "messages": len(items),
+                        "revision": self._revision(key, items),
                         "turns": len(items) // 2,
                         "last_timestamp": last.get("timestamp", ""),
                         "last_preview": str(last.get("content", ""))[:50],

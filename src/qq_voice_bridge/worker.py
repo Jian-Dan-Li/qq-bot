@@ -24,7 +24,7 @@ from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSend
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
 from .tts_client import (
-    TTSClientProtocol, TTSError, generation_deadline, infer_voice_emotion, remaining_generation_time,
+    TTSClientProtocol, generation_deadline, infer_voice_emotion, remaining_generation_time,
 )
 
 logger = logging.getLogger(__name__)
@@ -619,16 +619,18 @@ class BridgeWorker:
                 tts_kwargs["emotion"] = emotion
             async with asyncio.timeout(remaining_generation_time(self._config.tts_timeout_sec)):
                 wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
-        except (TTSError, TimeoutError) as exc:
+        except Exception as exc:
+            # Providers may include the upstream body, credentials or local paths in errors.
+            detail = "TTS synthesis timed out" if isinstance(exc, TimeoutError) else "TTS synthesis failed"
             if self._health_stats:
-                self._health_stats.record("tts_failure", str(exc) or "synthesis timed out")
+                self._health_stats.record("tts_failure", detail)
             self._record_log(
                 task,
                 mode=mode,
                 stage="tts",
                 status="timeout" if isinstance(exc, TimeoutError) else "failed",
                 start_ts=start_ts,
-                detail=str(exc),
+                detail=detail,
             )
             return False
 
@@ -841,7 +843,7 @@ class BridgeWorker:
                         task.chat_type, task.target_id, wav_path
                     )
                     self._notify_sent_receipt(task, receipt)
-                except OneBotUncertainSendError as exc:
+                except OneBotUncertainSendError:
                     should_cleanup = False
                     self._record_log(
                         task,
@@ -849,17 +851,17 @@ class BridgeWorker:
                         stage="send_voice",
                         status="send_uncertain",
                         start_ts=start_ts,
-                        detail=f"kept_file={wav_path}; {exc}",
+                        detail=f"kept_file={wav_path.name}; voice receipt uncertain",
                     )
                     return False
-                except OneBotSendError as exc:
+                except OneBotSendError:
                     self._record_log(
                         task,
                         mode=mode,
                         stage="send_voice",
                         status="failed",
                         start_ts=start_ts,
-                        detail=str(exc),
+                        detail="Voice delivery failed",
                     )
                     return False
 
@@ -879,7 +881,7 @@ class BridgeWorker:
             should_cleanup = False
             self._record_log(
                 task, mode=mode, stage="send_voice", status="send_uncertain",
-                start_ts=start_ts, detail=f"kept_file={wav_path}; delivery timed out",
+                start_ts=start_ts, detail=f"kept_file={wav_path.name}; delivery timed out",
             )
             return False
         finally:

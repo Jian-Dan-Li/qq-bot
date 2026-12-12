@@ -9,6 +9,9 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+TTS_TOP_K_MAX = 100
+TTS_SAMPLE_STEPS_MAX = 100
+
 
 def normalize_admin_hostname(host: str) -> str:
     """Return the canonical spelling of a DNS hostname or IP literal."""
@@ -56,12 +59,16 @@ def _parse_csv_tuple(raw: str | None) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _parse_optional_int(raw: str | None, *, minimum: int = 1) -> int | None:
+def _parse_optional_int(
+    raw: str | None, *, minimum: int = 1, maximum: int | None = None,
+) -> int | None:
     if raw is None or not raw.strip():
         return None
     value = int(raw.strip())
     if value < minimum:
         raise ValueError(f"Expected integer >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"Expected integer <= {maximum}, got {value}")
     return value
 
 
@@ -83,13 +90,11 @@ def _parse_optional_float(
     return value
 
 
-def _parse_int(raw: str | None, default: int, *, minimum: int = 1) -> int:
-    if raw is None or not raw.strip():
-        return default
-    value = int(raw.strip())
-    if value < minimum:
-        raise ValueError(f"Expected integer >= {minimum}, got {value}")
-    return value
+def _parse_int(
+    raw: str | None, default: int, *, minimum: int = 1, maximum: int | None = None,
+) -> int:
+    value = _parse_optional_int(raw, minimum=minimum, maximum=maximum)
+    return default if value is None else value
 
 
 def _parse_float(
@@ -99,14 +104,8 @@ def _parse_float(
     minimum: float = 0.0,
     maximum: float | None = None,
 ) -> float:
-    if raw is None or not raw.strip():
-        return default
-    value = float(raw.strip())
-    if value < minimum:
-        raise ValueError(f"Expected float >= {minimum}, got {value}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"Expected float <= {maximum}, got {value}")
-    return value
+    value = _parse_optional_float(raw, minimum=minimum, maximum=maximum)
+    return default if value is None else value
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -243,6 +242,14 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
+        if not math.isfinite(self.tts_timeout_sec) or self.tts_timeout_sec <= 0:
+            raise ValueError("TTS_TIMEOUT_SEC must be finite and positive.")
+        if type(self.tts_sample_steps) is not int or not 1 <= self.tts_sample_steps <= TTS_SAMPLE_STEPS_MAX:
+            raise ValueError(f"TTS_SAMPLE_STEPS must be an integer from 1 to {TTS_SAMPLE_STEPS_MAX}.")
+        if self.tts_top_k is not None and (
+            type(self.tts_top_k) is not int or not 1 <= self.tts_top_k <= TTS_TOP_K_MAX
+        ):
+            raise ValueError(f"TTS_TOP_K must be an integer from 1 to {TTS_TOP_K_MAX}.")
         provider = self.llm_provider.lower()
         if provider not in {"gemini", "openai", "deepseek"}:
             raise ValueError(
@@ -390,14 +397,14 @@ class BridgeConfig:
             tts_ref_text=os.getenv("TTS_REF_TEXT", "").strip(),
             tts_ref_lang=os.getenv("TTS_REF_LANG", "zh").strip() or "zh",
             tts_text_lang=os.getenv("TTS_TEXT_LANG", "zh").strip() or "zh",
-            tts_sample_steps=_parse_int(os.getenv("TTS_SAMPLE_STEPS"), 4, minimum=1),
+            tts_sample_steps=_parse_int(os.getenv("TTS_SAMPLE_STEPS"), 4, maximum=TTS_SAMPLE_STEPS_MAX),
             tts_timeout_sec=_parse_float(os.getenv("TTS_TIMEOUT_SEC"), 60.0, minimum=1.0),
             tts_emotion_refs_file=Path(
                 os.getenv("TTS_EMOTION_REFS_FILE", "./data/voice_refs.json").strip()
                 or "./data/voice_refs.json"
             ),
             tts_aux_ref_audios=_parse_csv_tuple(os.getenv("TTS_AUX_REF_AUDIOS")),
-            tts_top_k=_parse_optional_int(os.getenv("TTS_TOP_K"), minimum=1),
+            tts_top_k=_parse_optional_int(os.getenv("TTS_TOP_K"), maximum=TTS_TOP_K_MAX),
             tts_top_p=_parse_optional_float(os.getenv("TTS_TOP_P"), minimum=0.05, maximum=1.0),
             tts_temperature=_parse_optional_float(
                 os.getenv("TTS_TEMPERATURE"), minimum=0.1, maximum=2.0
