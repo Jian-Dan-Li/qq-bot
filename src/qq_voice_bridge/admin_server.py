@@ -12,9 +12,10 @@ from time import monotonic
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
-from aiohttp import BodyPartReader, MultipartReader, StreamReader, web
-from aiohttp.http_exceptions import BadHttpMessage
+from aiohttp import web
 
+from ._admin_settings import SettingsHandlers
+from ._admin_stickers import StickerHandlers, _MAX_REQUEST_BYTES
 from ._diagnostics import run_diagnostics
 from ._group_policy import is_group_id
 from ._health_stats import HealthStats
@@ -22,10 +23,9 @@ from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
 from .settings import (
-    TTS_RANGES, VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, AccountSettingsStore,
-    validate_tts_tuning,
+    TTS_RANGES, AccountSettingsStore, validate_tts_tuning,
 )
-from .stickers import MAX_STICKER_BYTES, STICKER_CATEGORIES, StickerStore
+from .stickers import StickerStore
 from .tts_client import MAX_WAV_BYTES, PreviewTTSClient, TTSError, tts_tuning_defaults
 from .worker import BridgeWorker
 
@@ -39,6 +39,12 @@ _PACKAGE_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _PACKAGE_DIR / "templates"
 _RELEASE_ID_PATH = _PACKAGE_DIR.parent.parent / ".release_id"
 _ADMIN_ASSET_FILES = {
+    "/assets/admin-nav.js": ("text/javascript", "admin-nav.js"),
+    "/assets/admin-editors.js": ("text/javascript", "admin-editors.js"),
+    "/assets/admin-groups.js": ("text/javascript", "admin-groups.js"),
+    "/assets/admin-memory.js": ("text/javascript", "admin-memory.js"),
+    "/assets/admin-stickers.js": ("text/javascript", "admin-stickers.js"),
+    "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
 }
@@ -47,14 +53,10 @@ _ADMIN_CSP = (
     "media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 )
 _HOST_PATTERN = re.compile(r"(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?", re.ASCII)
-_MAX_REQUEST_BYTES = 20 * 1024 * 1024
 _MAX_DIAGNOSTICS_BYTES = 1024
 _DIAGNOSTICS_READ_TIMEOUT_SECONDS = 2
 _JSON_READ_TIMEOUT_SECONDS = 5
-_UPLOAD_CHUNK_BYTES = 64 * 1024
 _UPLOAD_READ_TIMEOUT_SECONDS = 60
-_MAX_UPLOAD_FILES = 10
-_MAX_CATEGORY_BYTES = 128
 
 _APP_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
 <rect width="64" height="64" rx="14" fill="#5346A8"/>
@@ -120,52 +122,14 @@ def _release_id() -> str:
         return "dev"
 
 
-class _UploadStream:
-    """Count raw multipart bytes, including fields, framing and trailing bytes."""
-
-    def __init__(self, stream: StreamReader) -> None:
-        self._stream = stream
-        self._size = 0
-        self._unread = b""
-
-    def _count(self, data: bytes) -> bytes:
-        self._size += len(data)
-        if self._size > _MAX_REQUEST_BYTES:
-            raise web.HTTPRequestEntityTooLarge(max_size=_MAX_REQUEST_BYTES, actual_size=self._size)
-        return data
-
-    async def read(self, size: int) -> bytes:
-        prefix, self._unread = self._unread[:size], self._unread[size:]
-        remaining = min(size - len(prefix), _MAX_REQUEST_BYTES - self._size + 1)
-        if not remaining:
-            return prefix
-        return prefix + self._count(await self._stream.read(remaining))
-
-    async def readline(self, *, max_line_length: int | None = None) -> bytes:
-        prefix, end, self._unread = self._unread.partition(b"\n")
-        if max_line_length is not None and len(prefix) >= max_line_length:
-            raise ValueError("Multipart line is too long")
-        if end:
-            return prefix + end
-        if max_line_length is None:
-            suffix = await self._stream.readline()
-        else:
-            suffix = await self._stream.readline(max_line_length=max_line_length - len(prefix))
-        line = prefix + self._count(suffix)
-        if max_line_length is not None and len(line) > max_line_length:
-            raise ValueError("Multipart line is too long")
-        return line
-
-    def at_eof(self) -> bool:
-        return not self._unread and self._stream.at_eof()
-
-    def unread_data(self, data: bytes) -> None:
-        # Keep aiohttp's boundary lookahead local so the raw bytes are counted once.
-        self._unread = data + self._unread
-
-
-class AdminServer:
+class AdminServer(SettingsHandlers, StickerHandlers):
     """Loopback-only HTTP server for reply mode, persona, memory, and observability."""
+
+    _read_json_object = staticmethod(_read_json_object)
+
+    @staticmethod
+    def _upload_timeout() -> float:
+        return _UPLOAD_READ_TIMEOUT_SECONDS
 
     def __init__(
         self,
@@ -225,6 +189,7 @@ class AdminServer:
         app.router.add_post("/api/diagnostics", self._handle_diagnostics)
         app.router.add_post("/api/mode", self._handle_set_mode)
         app.router.add_post("/api/group-policy", self._handle_group_policy)
+        app.router.add_post("/api/group-digest/trigger", self._handle_digest_trigger)
         app.router.add_post("/api/persona", self._handle_set_persona)
         app.router.add_post("/api/persona-presets", self._handle_persona_presets)
         app.router.add_post("/api/tts/tuning", self._handle_tts_tuning)
@@ -394,6 +359,22 @@ class AdminServer:
             )
             return web.json_response(results)
 
+    async def _handle_digest_trigger(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await _read_json_object(request, max_bytes=1024)
+        group_id = body.get("group_id")
+        if (body.keys() != {"group_id"} or not is_group_id(group_id)
+                or group_id not in self._config.allowed_group_ids):
+            return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
+        if self._demo_simulate is not None:
+            return web.json_response({"error": "演示模式不可发送。"}, status=409)
+        code, result = await self._worker.daily_digest.trigger(group_id)
+        if code != 200:
+            return web.json_response({"error": result}, status=code)
+        return web.json_response({"group_id": group_id, "status": result})
+
     async def _handle_status(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
@@ -426,6 +407,8 @@ class AdminServer:
             "natural_chat_enabled": self._config.natural_chat_enabled,
             "account_modes": self._settings.snapshot(),
             "allowed_group_ids": sorted(self._config.allowed_group_ids),
+            "allowed_private_qq": sorted(self._config.allowed_private_qq),
+            "digest_status": self._worker.daily_digest.status(self._active_account()),
             "group_policy_defaults": self._settings.get_group_policy_defaults(self._config),
             "group_policies": self._settings.get_group_policies(),
             "llm_provider": self._config.llm_provider,
@@ -442,132 +425,6 @@ class AdminServer:
         if self._demo_messages is not None:
             payload["demo_sent"] = self._demo_messages()
         return web.json_response(payload)
-
-    async def _handle_group_policy(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-
-        body = await _read_json_object(request)
-        group_id = body.get("group_id")
-        if not is_group_id(group_id) or group_id not in self._config.allowed_group_ids:
-            return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
-
-        try:
-            if body.keys() == {"group_id", "reset"} and body["reset"] is True:
-                await asyncio.to_thread(self._settings.reset_group_policy, group_id)
-            elif body.keys() == {"group_id", "policy"}:
-                await asyncio.to_thread(self._settings.set_group_policy, group_id, body["policy"])
-            else:
-                raise ValueError("请提交 policy 对象或 reset: true。")
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-
-        policies = self._settings.get_group_policies()
-        overrides = policies.get(group_id, {})
-        return web.json_response({
-            "group_id": group_id,
-            "overrides": overrides,
-            "effective": asdict(self._settings.resolve_group_policy(group_id, self._config)),
-            "group_policies": policies,
-        })
-
-    async def _handle_set_mode(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-
-        body = await _read_json_object(request)
-
-        account_id = str(body.get("account_id") or "").strip()
-        mode = str(body.get("mode") or "").strip()
-        raw_prob = body.get("occasional_voice_prob")
-        prob: float | None = None
-        if raw_prob is not None:
-            try:
-                prob = float(raw_prob)
-            except (TypeError, ValueError, OverflowError):
-                return web.json_response({"error": "occasional_voice_prob 必须是 0~1 的数字。"}, status=400)
-
-        raw_vlang = body.get("voice_language")
-        vlang = str(raw_vlang).strip() if raw_vlang is not None else None
-
-        session = self._transport.session_state
-        if not session.connected or not session.account_id:
-            return web.json_response(
-                {"error": "当前没有已连接的登录账号，请连接后再修改。"},
-                status=409,
-            )
-        if not account_id or mode not in VALID_MODES:
-            return web.json_response({"error": "请填写 account_id 并选择有效的 mode。"}, status=400)
-        if prob is not None and not 0.0 <= prob <= 1.0:
-            return web.json_response({"error": "occasional_voice_prob 必须是 0~1 的数字。"}, status=400)
-        if vlang is not None and vlang.lower() not in VALID_VOICE_LANGUAGES:
-            return web.json_response({"error": "voice_language 必须为 same 或 ja。"}, status=400)
-
-        try:
-            saved_mode, version = self._settings.set_mode(
-                account_id,
-                mode,
-                active_account_id=session.account_id,
-                occasional_voice_prob=prob,
-                voice_language=vlang,
-            )
-        except AccountMismatchError:
-            return web.json_response({"error": "当前登录账号已变更，请刷新后再保存。"}, status=409)
-
-        return web.json_response(
-            {
-                "account_id": account_id,
-                "mode": saved_mode,
-                "version": version,
-                "occasional_voice_prob": self._settings.get_occasional_voice_prob(),
-                "voice_language": self._settings.get_voice_language(),
-            }
-        )
-
-    async def _handle_set_persona(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-
-        body = await _read_json_object(request)
-
-        persona = str(body.get("persona") or "").strip()
-        if not persona:
-            return web.json_response({"error": "人设提示词不能为空。"}, status=400)
-        if len(persona) > 2000:
-            return web.json_response({"error": "人设提示词长度不能超过 2000 字。"}, status=400)
-        try:
-            persona.encode("utf-8")
-        except UnicodeEncodeError:
-            return web.json_response({"error": "人设提示词包含无效字符。"}, status=400)
-        saved = self._settings.set_persona(persona)
-
-        return web.json_response({"persona": saved})
-
-    async def _handle_persona_presets(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        body = await _read_json_object(request, max_bytes=32 * 1024)
-        action, name = body.get("action"), body.get("name")
-        try:
-            if action == "save" and body.keys() == {"action", "name", "persona"}:
-                await asyncio.to_thread(self._settings.save_persona_preset, name, body["persona"])
-            elif action == "delete" and body.keys() == {"action", "name"}:
-                await asyncio.to_thread(self._settings.delete_persona_preset, name)
-            elif action == "apply" and body.keys() == {"action", "name"}:
-                await asyncio.to_thread(self._settings.apply_persona_preset, name)
-            else:
-                raise ValueError("请指定预设名称和有效操作，保存时需提供人设正文。")
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=400)
-        return web.json_response({
-            "persona_presets": self._settings.get_persona_presets(),
-            "persona": self._settings.get_persona(),
-            "group_policies": self._settings.get_group_policies(),
-        })
 
     async def _handle_tts_tuning(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
@@ -660,74 +517,6 @@ class AdminServer:
             return session.account_id
         return None
 
-    async def _handle_memory_session(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        account = self._active_account()
-        if not account:
-            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
-        chat_key = request.query.get("chat_key", "").strip()
-        if len(request.query) != 1 or not chat_key:
-            return web.json_response({"error": "请指定唯一会话。"}, status=400)
-        messages, revision = self._worker.memory.session_snapshot(account, chat_key)
-        return web.json_response({
-            "account_id": account, "chat_key": chat_key, "revision": revision,
-            "messages": [{"index": index, **asdict(msg)} for index, msg in enumerate(messages)],
-        })
-
-    async def _handle_delete_item(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        body = await _read_json_object(request, max_bytes=4096)
-        revision = body.get("revision")
-        if not isinstance(revision, str) or not revision.strip():
-            return web.json_response({"error": "请提供有效的会话版本。"}, status=400)
-        account = self._active_account()
-        if not account:
-            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
-        chat_key, index = body.get("chat_key"), body.get("index")
-        if (
-            body.keys() - {"chat_key", "index", "revision"}
-            or not isinstance(chat_key, str) or not chat_key.strip()
-            or type(index) is not int or index < 0
-        ):
-            return web.json_response({"error": "请指定有效会话和非负整数索引。"}, status=400)
-        try:
-            removed = self._worker.memory.delete_message(
-                account, chat_key, index, expected_revision=revision
-            )
-        except ValueError as exc:
-            return web.json_response({"error": str(exc)}, status=409)
-        if not removed:
-            return web.json_response({"error": "该消息不存在。"}, status=404)
-        return web.json_response({"deleted": True})
-
-    async def _handle_clear_memory(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-
-        body = await _read_json_object(request)
-
-        account_id = body.get("account_id")
-        chat_key = body.get("chat_key")
-        if type(account_id) is int and account_id > 0:
-            account_id = str(account_id)
-        # The memory store uses a colon to delimit the account from its chat key.
-        valid_account = isinstance(account_id, str) and bool(account_id.strip()) and ":" not in account_id
-        valid_chat = isinstance(chat_key, str) and bool(chat_key.strip())
-        if body.keys() == {"account_id", "chat_key"} and valid_account and valid_chat:
-            cleared = self._worker.memory.clear_chat(account_id, chat_key)
-        elif body.keys() == {"scope", "account_id"} and body["scope"] == "account" and valid_account:
-            cleared = self._worker.memory.clear_all(account_id)
-        elif body.keys() == {"scope", "confirm"} and body["scope"] == "all" and body["confirm"] is True:
-            cleared = self._worker.memory.clear_all()
-        else:
-            return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)
-        return web.json_response({"cleared": cleared})
-
     async def _handle_demo_simulate(self, request: web.Request) -> web.Response:
         assert self._demo_simulate is not None
         auth_err = self._check_auth(request)
@@ -743,153 +532,3 @@ class AdminServer:
 
         result = await self._demo_simulate(text, sender)
         return web.json_response(result)
-
-    async def _handle_set_sticker_settings(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        body = await _read_json_object(request)
-        enabled = body.get("enabled")
-        if "enabled" in body and not isinstance(enabled, bool):
-            return web.json_response({"error": "enabled 必须是 JSON 布尔值。"}, status=400)
-        raw_prob = body.get("prob")
-        prob: float | None = None
-        if raw_prob is not None:
-            try:
-                prob = float(raw_prob)
-                if not 0.0 <= prob <= 1.0:
-                    raise ValueError
-            except (TypeError, ValueError, OverflowError):
-                return web.json_response({"error": "prob 必须是 0~1 的数字。"}, status=400)
-        saved_enabled, saved_prob = self._settings.set_sticker_settings(enabled=enabled, prob=prob)
-        return web.json_response(
-            {"sticker_enabled": saved_enabled, "sticker_prob": saved_prob}
-        )
-
-    async def _handle_upload_stickers(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        if request.content_type != "multipart/form-data":
-            return web.json_response({"error": "请使用 multipart/form-data 上传图片。"}, status=400)
-        if request.content_length is not None and request.content_length > _MAX_REQUEST_BYTES:
-            return self._reject_upload("上传请求不能超过 20 MiB。", 413)
-        if self._upload_slots.locked():
-            return self._reject_upload("同时上传的请求过多，请稍后重试。", 429)
-
-        async with self._upload_slots:
-            try:
-                category, pending_files = await asyncio.wait_for(
-                    self._read_sticker_upload(request), timeout=_UPLOAD_READ_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                pass  # Release the slot before writing the timeout response.
-            except web.HTTPRequestEntityTooLarge as exc:
-                return self._reject_upload(exc.text, 413)
-            except (AssertionError, BadHttpMessage, KeyError, RuntimeError, ValueError):
-                return self._reject_upload("无效的 multipart 上传请求。", 400)
-
-            else:
-                if category not in STICKER_CATEGORIES:
-                    return web.json_response(
-                        {"error": f"无效的表情包分类：{category!r}"}, status=400
-                    )
-                if not pending_files:
-                    return web.json_response({"error": "未收到任何图片文件。"}, status=400)
-                return await asyncio.to_thread(self._save_sticker_upload, category, pending_files)
-
-        # Send the 408 before closing, without lingering to drain the unfinished body.
-        response = self._reject_upload("上传超时，请重试。", 408)
-        transport = request.transport
-        try:
-            await response.prepare(request)
-            await response.write_eof()
-        finally:
-            if transport is not None:
-                transport.close()
-        return response
-
-    @staticmethod
-    def _reject_upload(message: str, status: int) -> web.Response:
-        response = web.json_response({"error": message}, status=status)
-        response.force_close()
-        return response
-
-    @staticmethod
-    async def _read_sticker_upload(request: web.Request) -> tuple[str, list[tuple[str, bytearray]]]:
-        stream = _UploadStream(request.content)
-        reader = MultipartReader(request.headers, stream)
-        category = ""
-        seen_category = False
-        pending_files: list[tuple[str, bytearray]] = []
-        async for part in reader:
-            if not isinstance(part, BodyPartReader):
-                raise ValueError("Nested multipart upload")
-            is_file = part.name == "file" and part.filename is not None
-            if is_file:
-                if len(pending_files) >= _MAX_UPLOAD_FILES:
-                    raise web.HTTPRequestEntityTooLarge(
-                        max_size=_MAX_UPLOAD_FILES, actual_size=len(pending_files) + 1,
-                        text=f"单次最多上传 {_MAX_UPLOAD_FILES} 张图片。",
-                    )
-            elif part.name != "category" or part.filename is not None or seen_category:
-                raise ValueError("Unexpected upload field")
-
-            limit = MAX_STICKER_BYTES if is_file else _MAX_CATEGORY_BYTES
-            data = bytearray()
-            while chunk := await part.read_chunk(_UPLOAD_CHUNK_BYTES):
-                size = len(data) + len(chunk)
-                if size > limit:
-                    raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=size)
-                data.extend(chunk)
-            if is_file:
-                pending_files.append((part.filename, data))
-            else:
-                category = data.decode("utf-8").strip().lower()
-                seen_category = True
-
-        while await stream.read(_UPLOAD_CHUNK_BYTES):
-            pass
-        return category, pending_files
-
-    def _save_sticker_upload(self, category: str, pending_files: list[tuple[str, bytearray]]) -> web.Response:
-        uploaded: list[dict[str, object]] = []
-        errors: list[str] = []
-        for fname, data in pending_files:
-            try:
-                uploaded.append(self._stickers.save_upload(category, fname, data))
-            except ValueError:
-                errors.append("无法接受此表情包，请检查图片格式、大小和图库容量。")
-
-        status = 200 if uploaded else 400
-        return web.json_response(
-            {
-                "uploaded": uploaded,
-                "errors": errors,
-                "stickers": self._stickers.summary(),
-            },
-            status=status,
-        )
-
-    async def _handle_get_sticker_file(self, request: web.Request) -> web.StreamResponse:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        category = request.match_info.get("category", "")
-        filename = request.match_info.get("filename", "")
-        path = await asyncio.to_thread(self._stickers.resolve_file, category, filename)
-        if path is None:
-            return web.json_response({"error": "图片不存在。"}, status=404)
-        return web.FileResponse(path)
-
-    async def _handle_delete_sticker(self, request: web.Request) -> web.Response:
-        auth_err = self._check_auth(request)
-        if auth_err is not None:
-            return auth_err
-        category = request.match_info.get("category", "")
-        filename = request.match_info.get("filename", "")
-        deleted = await asyncio.to_thread(self._stickers.delete, category, filename)
-        if not deleted:
-            return web.json_response({"error": "图片不存在或已删除。"}, status=404)
-        summary = await asyncio.to_thread(self._stickers.summary)
-        return web.json_response({"deleted": True, "stickers": summary})

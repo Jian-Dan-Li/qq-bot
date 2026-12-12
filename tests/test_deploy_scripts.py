@@ -37,6 +37,8 @@ def test_release_source_is_pinned_or_explicitly_dirty() -> None:
     assert "$CommitSha -- @PackagePaths" in powershell
     assert "tar.exe" in powershell and "@PackagePaths" in powershell.split("tar.exe", 1)[1]
     assert "'voice_refs.example.json'" in powershell
+    assert "'AGENTS.md'" in powershell
+    assert "'src', 'tests'" in powershell
     assert "$CommitSha = 'dirty'" in powershell
     assert 'printf \'%s\\n\' "$COMMIT_SHA" > "$CANDIDATE/.commit_sha"' in bash
     assert "finally {" in powershell

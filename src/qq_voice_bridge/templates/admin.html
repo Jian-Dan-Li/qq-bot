@@ -11,6 +11,12 @@
   <title>QQ Voice Bridge 管理台</title>
   <link rel="stylesheet" href="/assets/admin.css">
   <script src="/assets/admin.js" defer></script>
+  <script src="/assets/admin-nav.js" defer></script>
+  <script src="/assets/admin-editors.js" defer></script>
+  <script src="/assets/admin-groups.js" defer></script>
+  <script src="/assets/admin-memory.js" defer></script>
+  <script src="/assets/admin-stickers.js" defer></script>
+  <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
   <div class="shell">
@@ -244,6 +250,34 @@
           <button class="secondary small" type="button" id="groupPolicyReset" disabled>恢复跟随全局</button>
         </div>
         <div class="group-policy-fields" id="groupPolicyFields"></div>
+        <section id="digestPanel" aria-labelledby="digestTitle" hidden>
+          <div class="row digest-heading">
+            <h3 id="digestTitle">定时群聊日报</h3>
+            <label class="row"><input id="digestEnabled" type="checkbox" disabled>每天发送</label>
+          </div>
+          <div class="group-policy-fields digest-fields">
+            <label class="group-policy-field">服务器本地时间
+              <input id="digestTime" type="time" step="60" required disabled>
+            </label>
+            <label class="group-policy-field">投递方式
+              <select id="digestTarget" disabled>
+                <option value="group">发到本群</option>
+                <option value="private">仅私聊给我</option>
+              </select>
+            </label>
+            <label class="group-policy-field" id="digestRecipientRow">私聊接收 QQ
+              <select id="digestRecipient" disabled></select>
+            </label>
+            <label class="group-policy-field">最少有效消息数
+              <input id="digestMin" type="number" min="1" max="500" step="1" required disabled>
+            </label>
+          </div>
+          <p class="meta">汇总近 24 小时可用记录，消息不足时跳过。静音群仅可私聊投递。</p>
+          <div class="group-policy-actions">
+            <button type="button" class="secondary" id="digestTrigger" disabled>立即试发一次日报</button>
+            <span class="meta" role="status" id="digestStatus"></span>
+          </div>
+        </section>
         <div class="group-policy-actions">
           <button type="button" id="groupPolicySave" disabled>保存本群策略</button>
         </div>

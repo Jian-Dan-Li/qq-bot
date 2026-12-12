@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,11 @@ class GroupPolicy:
     summary_enabled: bool
     persona: str = ""
     persona_preset: str = ""
+    digest_enabled: bool = False
+    digest_time: str = "23:00"
+    digest_target: str = "group"
+    digest_private_qq: str = ""
+    digest_min_msgs: int = 15
 
     @classmethod
     def from_config(cls, config: BridgeConfig) -> GroupPolicy:
@@ -44,6 +50,7 @@ class GroupPolicy:
 
 
 _BOOLEAN_FIELDS = {
+    "digest_enabled",
     "muted", "keyword_enabled", "chime_enabled", "repeat_enabled", "poke_enabled", "summary_enabled",
 }
 _COOLDOWN_FIELDS = {
@@ -56,6 +63,22 @@ def is_group_id(value: object) -> bool:
 
 
 def validate_policy_value(field: str, value: Any) -> bool | int | float | str:
+    if field == "digest_time":
+        if isinstance(value, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
+            return value
+        raise ValueError("日报时间必须为 00:00 到 23:59。")
+    if field == "digest_target":
+        if value in ("group", "private"):
+            return value
+        raise ValueError("日报投递方式无效。")
+    if field == "digest_private_qq":
+        if value == "" or is_group_id(value):
+            return value
+        raise ValueError("日报接收 QQ 必须为空或纯数字。")
+    if field == "digest_min_msgs":
+        if type(value) is int and 1 <= value <= 500:
+            return value
+        raise ValueError("日报消息门槛必须是 1 到 500 的整数。")
     if field in {"persona", "persona_preset"}:
         limit = 32 if field == "persona_preset" else 2000
         if not isinstance(value, str) or len(value.strip()) > limit:

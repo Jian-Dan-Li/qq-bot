@@ -90,7 +90,7 @@ async def test_group_policy_admin_api_validates_and_updates_running_handler(conf
         status = await response.json()
         assert status["allowed_group_ids"] == ["88", "99"]
         assert status["group_policies"] == {}
-        assert len(status["group_policy_defaults"]) == 14
+        assert len(status["group_policy_defaults"]) == 19
         assert status["group_policy_defaults"]["persona"] == ""
         assert status["group_policy_defaults"]["chime_enabled"] is True
         assert (await client.post(route, json=payload)).status == 401
@@ -318,13 +318,18 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert head_resp.status == 200
         assert await head_resp.read() == b""
 
-        assert re.findall(r"<script\b[^>]*>", body) == ['<script src="/assets/admin.js" defer>']
+        scripts = ['admin', 'admin-nav', 'admin-editors', 'admin-groups', 'admin-memory', 'admin-stickers', 'admin-status']
+        assert re.findall(r"<script\b[^>]*>", body) == [
+            f'<script src="/assets/{name}.js" defer>' for name in scripts
+        ]
         assert not re.search(r"(?:src|href)=[\"'](?:https?:)?//|\son\w+\s*=", body, re.I)
-        script = await client.get("/assets/admin.js")
-        assert script.status == 200
-        assert script.content_type in {"text/javascript", "application/javascript"}
-        assert script.headers["X-Content-Type-Options"] == "nosniff"
-        js = await script.text()
+        js = ""
+        for name in scripts:
+            script = await client.get(f"/assets/{name}.js")
+            assert script.status == 200
+            assert script.content_type in {"text/javascript", "application/javascript"}
+            assert script.headers["X-Content-Type-Options"] == "nosniff"
+            js += await script.text()
         assert 'readToken("localStorage")' in js and 'readToken("sessionStorage")' in js
         assert 'rememberDevice.addEventListener("change", syncStoredToken)' in js
         assert 'clearTokenBtn.addEventListener("click"' in js
@@ -803,7 +808,7 @@ async def test_internal_failures_return_a_correlatable_redacted_error(
         assert detail in caplog.text
 
 
-@pytest.mark.parametrize("asset", ["admin.html", "admin.css", "admin.js"])
+@pytest.mark.parametrize("asset", ["admin.html", *(name for _, name in admin_server._ADMIN_ASSET_FILES.values())])
 def test_missing_admin_asset_fails_at_initialization(config, monkeypatch, asset) -> None:
     real_read_text = Path.read_text
 
@@ -1146,7 +1151,7 @@ async def test_preview_validation_single_flight_cooldown_and_cleanup(config, mon
     assert len(calls) == 3
 
 
-@pytest.mark.parametrize("route", ["tts/tuning", "tts/preview", "persona-presets", "memory/delete-item", "mode"])
+@pytest.mark.parametrize("route", ["tts/tuning", "tts/preview", "persona-presets", "memory/delete-item", "mode", "group-digest/trigger"])
 async def test_json_timeout_closes_unfinished_request(admin_parts, monkeypatch, route):
     admin, _, _ = admin_parts
     admin._tts = DummyTTS()

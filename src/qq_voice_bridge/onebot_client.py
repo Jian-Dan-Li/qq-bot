@@ -449,7 +449,7 @@ class OneBotWSClient:
                 },
             )
         except (OneBotSendError, OneBotUncertainSendError) as exc:
-            logger.warning("get_group_msg_history(%s, count=%d) failed: %s", gid, safe_count, exc)
+            logger.warning("Group history request failed (%s).", type(exc).__name__)
             return []
         data = resp.get("data")
         if not isinstance(data, dict):

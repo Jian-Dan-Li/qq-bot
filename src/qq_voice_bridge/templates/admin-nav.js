@@ -1,0 +1,101 @@
+const railEl = document.querySelector(".rail");
+const railNav = document.querySelector(".rail-nav");
+const railLinks = Array.from(document.querySelectorAll(".rail-link"));
+const railItems = railLinks
+  .map(link => {
+    const href = typeof link.getAttribute === "function" ? link.getAttribute("href") : link.href;
+    const id = typeof href === "string" && href.startsWith("#") ? href.slice(1) : "";
+    const section = id ? document.getElementById(id) : null;
+    return section ? { link, section, id } : null;
+  })
+  .filter(Boolean);
+
+let activeRailLink = railLinks.find(link => link.classList?.contains?.("active")) || railLinks[0] || null;
+let railClickTimer = null;
+let railScrollRaf = null;
+
+function setActiveRailLink(targetLink, { scrollNav = true, behavior = "smooth" } = {}) {
+  if (!targetLink) return;
+  const changed = activeRailLink !== targetLink;
+  activeRailLink = targetLink;
+  railLinks.forEach(a => a.classList.toggle("active", a === targetLink));
+  if (!changed || !scrollNav || !railNav) return;
+  if (typeof railNav.scrollWidth === "number" && typeof railNav.clientWidth === "number"
+      && railNav.scrollWidth > railNav.clientWidth) {
+    const linkRect = targetLink.getBoundingClientRect();
+    const navRect = railNav.getBoundingClientRect();
+    const center = railNav.scrollLeft + linkRect.left - navRect.left + linkRect.width / 2;
+    const left = Math.min(railNav.scrollWidth - railNav.clientWidth, Math.max(0, center - railNav.clientWidth / 2));
+    if (typeof railNav.scrollTo === "function") {
+      railNav.scrollTo({ left, behavior });
+    } else {
+      railNav.scrollLeft = left;
+    }
+  }
+}
+
+function getRailTriggerOffset() {
+  const railRect = typeof railEl?.getBoundingClientRect === "function" ? railEl.getBoundingClientRect() : null;
+  const isTopBar = railRect && railRect.height > 0 && railRect.height < 140;
+  return (isTopBar ? railRect.height : 68) + 28;
+}
+
+function syncActiveRailFromScroll() {
+  if (!railItems.length || railClickTimer !== null) return;
+
+  const docEl = document.documentElement;
+  const scrollY = typeof window.scrollY === "number" ? window.scrollY : 0;
+  const innerH = typeof window.innerHeight === "number" ? window.innerHeight : 0;
+  const scrollH = typeof docEl?.scrollHeight === "number" ? docEl.scrollHeight : 0;
+
+  if (scrollH > innerH && innerH > 0 && innerH + scrollY >= scrollH - 4) {
+    setActiveRailLink(railItems[railItems.length - 1].link);
+    return;
+  }
+
+  const triggerY = getRailTriggerOffset();
+  let current = railItems[0];
+  for (const item of railItems) {
+    if (typeof item.section.getBoundingClientRect !== "function") continue;
+    const rect = item.section.getBoundingClientRect();
+    if (rect.top <= triggerY) {
+      current = item;
+    } else {
+      break;
+    }
+  }
+  setActiveRailLink(current.link);
+}
+
+function scheduleRailScrollSync() {
+  if (railScrollRaf !== null) return;
+  if (typeof window.requestAnimationFrame === "function") {
+    railScrollRaf = window.requestAnimationFrame(() => {
+      railScrollRaf = null;
+      syncActiveRailFromScroll();
+    });
+  } else {
+    syncActiveRailFromScroll();
+  }
+}
+
+railLinks.forEach(link => {
+  link.addEventListener("click", () => {
+    clearTimeout(railClickTimer);
+    railClickTimer = setTimeout(() => {
+      railClickTimer = null;
+      scheduleRailScrollSync();
+    }, 650);
+    setActiveRailLink(link);
+  });
+});
+
+if (railItems.length) {
+  window.addEventListener("scroll", scheduleRailScrollSync, { passive: true });
+  window.addEventListener("resize", scheduleRailScrollSync, { passive: true });
+  window.addEventListener("hashchange", scheduleRailScrollSync);
+  const workspace = document.querySelector(".workspace");
+  if (workspace && window.ResizeObserver) {
+    new window.ResizeObserver(scheduleRailScrollSync).observe(workspace);
+  }
+}

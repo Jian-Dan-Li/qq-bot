@@ -26,7 +26,7 @@ jobs:
 
       - name: Check admin JavaScript
         run: |
-          node --check src/qq_voice_bridge/templates/admin.js
+          for script in src/qq_voice_bridge/templates/*.js; do node --check "$script"; done
           node tests/test_admin_js.cjs
 
       - name: Install dependencies

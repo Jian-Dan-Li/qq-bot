@@ -17,7 +17,7 @@ $ScriptName = "deploy-$ReleaseId.sh"
 $Bundle = Join-Path ([IO.Path]::GetTempPath()) $BundleName
 $TempScript = Join-Path ([IO.Path]::GetTempPath()) $ScriptName
 $PackagePaths = @(
-    'run.py', 'requirements.txt', 'pytest.ini', 'README.md', '.env.example',
+    'run.py', 'requirements.txt', 'pytest.ini', 'README.md', 'AGENTS.md', '.env.example',
     'voice_refs.example.json', 'deploy-linux.ps1', 'src', 'tests'
 )
 

@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(f"{__package__}.handlers")
 
+# A larger ring is allocated only for opted-in groups. The LLM input is sampled separately.
+DIGEST_BUFFER_SIZE = 4096
+
 _SUMMARY_NATURAL_RE = re.compile(
     r"(?:(?:总结|概括|省流|梳理)(?:一下|下)?(?:最近|刚才|今天|群里|群聊)?(?:(\d{1,3})\s*(?:条|句)|(\d+(?:\.\d+)?)\s*(?:小时|h|H|分钟|分|m|M))?(?:群聊|群里|刚才|最近|今天|聊天|话题|记录|内容|聊了啥|说了啥)?|"
     r"(?:最近|刚才|今天)(?:(\d+(?:\.\d+)?)\s*(?:小时|h|H|分钟|分|m|M))?(?:群里)?(?:聊了啥|说了啥|讨论了啥)|"
@@ -189,9 +192,13 @@ async def _handle_group_message(
         ambient_buf.append(f"[{speaker_tag}]: {plain_text}")
     handler._record_group_speaker(target_id, sender_id, now)
 
-    summary_buf = handler._group_summary_log.setdefault(
-        target_id, deque(maxlen=handler._config.group_summary_buffer_size)
-    )
+    size = handler._config.group_summary_buffer_size
+    if policy.digest_enabled:
+        size = max(size, DIGEST_BUFFER_SIZE)
+    summary_buf = handler._group_summary_log.get(target_id)
+    if summary_buf is None or summary_buf.maxlen != size:
+        summary_buf = deque(summary_buf or (), maxlen=size)
+        handler._group_summary_log[target_id] = summary_buf
     msg_epoch = _extract_event_epoch(event, handler._wall_clock())
     summary_speaker = _sanitize_summary_speaker(event, sender_id)
 
@@ -558,21 +565,33 @@ async def _collect_group_summary_lines(
     count: int,
     window_sec: float | None,
     exclude_msg_id: str = "",
+    digest_epoch: float | None = None,
 ) -> list[str]:
-    now_epoch = handler._wall_clock()
+    now_epoch = handler._wall_clock() if digest_epoch is None else digest_epoch
     cutoff = (now_epoch - window_sec) if window_sec is not None else 0.0
     local_entries = [
         entry for entry in handler._group_summary_log.get(group_id, ())
         if _is_valid_summary_epoch(entry[0]) and (not exclude_msg_id or entry[1] != exclude_msg_id)
     ]
 
-    need_backfill = len(local_entries) < count
-    if window_sec is not None and local_entries and local_entries[0][0] <= cutoff:
-        need_backfill = False
+    def digest_message(ts: float, text: str) -> bool:
+        return (cutoff <= ts <= now_epoch and not text.lstrip().startswith("/")
+                and not _is_summary_noise(text) and not detect_summary_intent(text)[0])
+
+    if digest_epoch is not None:
+        local_entries = [e for e in local_entries if digest_message(e[0], e[3])]
+        # OneBot only returns the most recent 300 messages, including duplicates.
+        fetch_count = min(count, 300)
+        need_backfill = len(local_entries) < fetch_count
+    else:
+        fetch_count = count
+        need_backfill = len(local_entries) < count
+        if window_sec is not None and local_entries and local_entries[0][0] <= cutoff:
+            need_backfill = False
 
     merged: list[tuple[float, str, str, str]] = list(local_entries)
     if need_backfill and handler._fetch_group_history is not None:
-        raw_msgs = await handler._fetch_group_history(group_id, count=count)
+        raw_msgs = await handler._fetch_group_history(group_id, count=fetch_count)
         seen_ids = {e[1] for e in merged if e[1]}
         seen_fallback = {(int(e[0]), e[2], e[3]) for e in merged}
         for item in raw_msgs:
@@ -595,6 +614,11 @@ async def _collect_group_summary_lines(
                     txt = _CQ_TAG_RE.sub("", raw_msg).strip()
             if not txt or _is_summary_noise(txt):
                 continue
+            if digest_epoch is not None:
+                if str(item.get("group_id", group_id)) != group_id:
+                    continue
+                if not _is_valid_summary_epoch(item.get("time")) or not digest_message(item["time"], txt):
+                    continue
             ts = _extract_event_epoch(item, now_epoch)
             if not _is_valid_summary_epoch(ts):
                 continue

@@ -16,7 +16,10 @@ _FAILURES = {
     "worker_failure": "Worker",
     "send_failure": "OneBot",
 }
-_EVENTS = frozenset((*_SOURCES, *_FAILURES, "llm_success", "tts_success", "fallback", "sticker"))
+_EVENTS = frozenset((
+    *_SOURCES, *_FAILURES, "llm_success", "tts_success", "fallback", "sticker",
+    "digest_success", "digest_skipped", "digest_failure",
+))
 
 
 def safe_error_message(detail: str) -> str:

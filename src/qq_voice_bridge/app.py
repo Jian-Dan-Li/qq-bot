@@ -152,6 +152,7 @@ class BridgeApplication:
         self._config = config
         self._settings = AccountSettingsStore(
             config.settings_file,
+            allowed_private_qq=config.allowed_private_qq,
             default_persona=config.bot_persona,
             default_voice_prob=config.occasional_voice_prob,
             default_voice_language=config.voice_language,
@@ -191,6 +192,9 @@ class BridgeApplication:
             health_stats=self._health_stats,
             sticker_store=self._stickers,
         )
+        self._digest = self._worker.daily_digest
+        self._digest.demo_mode = demo_mode
+        self._digest_task: asyncio.Task[None] | None = None
         self._handler_account_id = transport.session_state.account_id
         self._install_handler()
         self._admin = AdminServer(
@@ -217,6 +221,7 @@ class BridgeApplication:
                 self._ws_client.get_group_msg_history if self._ws_client is not None else None
             ),
         )
+        self._digest.handler = self._handler
         self._worker._crowd_checker = self._handler.should_at_in_group
         self._worker._on_bot_message_sent = self._handler.record_bot_message_id
 
@@ -267,12 +272,21 @@ class BridgeApplication:
         elif self._ws_client is not None:
             await self._ws_client.start()
         await self._admin.start()
+        if not self._digest.demo_mode:
+            self._digest_task = asyncio.create_task(self._digest.run(), name="daily-digest")
         self._cleanup_task = asyncio.create_task(
             self._periodic_cleanup_loop(), name="outbox-cleanup"
         )
 
     async def stop(self) -> None:
         try:
+            if self._digest_task is not None:
+                self._digest_task.cancel()
+                try:
+                    await self._digest_task
+                except asyncio.CancelledError:
+                    pass
+                self._digest_task = None
             if self._cleanup_task is not None:
                 self._cleanup_task.cancel()
                 try:

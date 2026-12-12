@@ -85,8 +85,11 @@ class AccountSettingsStore:
         default_voice_language: str = DEFAULT_VOICE_LANGUAGE,
         default_sticker_enabled: bool = True,
         default_sticker_prob: float = 0.25,
+        allowed_private_qq: frozenset[str] | None = None,
     ) -> None:
         self._path = settings_path
+        self._allowed_private_qq = allowed_private_qq
+        self._digest_days: dict[str, str] = {}
         self._lock = threading.RLock()
         self._account_modes: dict[str, ReplyMode] = {}
         self._group_policies: dict[str, dict[str, Any]] = {}
@@ -129,7 +132,7 @@ class AccountSettingsStore:
                 )
                 self._account_modes = {}
                 self._group_policies = {}
-                return True
+                return False
             if not isinstance(raw, dict):
                 self._retry_load = True
                 logger.warning(
@@ -138,7 +141,10 @@ class AccountSettingsStore:
                 )
                 self._account_modes = {}
                 self._group_policies = {}
-                return True
+                return False
+            days = raw.get("digest_days")
+            if isinstance(days, dict):
+                self._digest_days = {k: v for k, v in days.items() if isinstance(v, str)}
             modes = raw.get("account_modes", {})
             parsed: dict[str, ReplyMode] = {}
             if isinstance(modes, dict):
@@ -222,11 +228,20 @@ class AccountSettingsStore:
                 logger.warning("Ignoring invalid group policy entry for %r in %s.", group_id, self._path)
                 continue
             parsed: dict[str, Any] = {}
+            invalid_digest = False
             for field, value in overrides.items():
                 try:
                     parsed[field] = validate_policy_value(field, value)
                 except ValueError as exc:
+                    invalid_digest |= field.startswith("digest_")
                     logger.warning("Ignoring invalid group policy for %r in %s: %s", group_id, self._path, exc)
+            qq = parsed.get("digest_private_qq")
+            if qq and self._allowed_private_qq is not None and qq not in self._allowed_private_qq:
+                # Keep the explicit selection so a removed QQ never falls back to another one.
+                invalid_digest = True
+            if invalid_digest:
+                # Never turn a malformed private destination into a public send.
+                parsed["digest_enabled"] = False
             if parsed.get("persona") or parsed.get("persona_preset") not in self._persona_presets:
                 parsed.pop("persona_preset", None)
             if parsed:
@@ -250,13 +265,35 @@ class AccountSettingsStore:
                 return replace(policy, persona=self._persona_presets.get(policy.persona_preset, ""))
             return policy
 
-    def set_group_policy(self, group_id: str, overrides: dict[str, Any]) -> None:
+    def claim_digest_day(
+        self, account_id: str, group_id: str, day: str, *, trigger_day: str | None = None,
+    ) -> bool:
+        """Reserve before enqueue so a restart cannot replay an uncertain send."""
+        key = f"{account_id}:{group_id}"
+        with self._lock:
+            self._ensure_loaded_locked()
+            # An after-midnight catch-up must not repeat yesterday's report or
+            # allow a second automatic trigger on the same local calendar day.
+            if self._digest_days.get(key, "") >= day:
+                return False
+            days = {**self._digest_days, key: trigger_day or day}
+            self._write_atomic({**self._build_payload(), "digest_days": days})
+            self._digest_days = days
+            return True
+
+    def set_group_policy(
+        self, group_id: str, overrides: dict[str, Any], *, allowed_private_qq: frozenset[str] | None = None,
+    ) -> None:
         """Replace the group's overrides. An empty object restores inheritance."""
         if not is_group_id(group_id):
             raise ValueError("group_id 必须是非空的 ASCII 数字字符串。")
         if not isinstance(overrides, dict):
             raise ValueError("policy 必须是 JSON 对象。")
         validated = {key: validate_policy_value(key, value) for key, value in overrides.items()}
+        recipient = validated.get("digest_private_qq")
+        allowed = self._allowed_private_qq if allowed_private_qq is None else allowed_private_qq
+        if recipient and (not allowed or recipient not in allowed):
+            raise ValueError("请选择私聊白名单中的日报接收 QQ。")
         with self._lock:
             self._ensure_loaded_locked()
             if validated.get("persona_preset"):
@@ -495,6 +532,7 @@ class AccountSettingsStore:
             "persona": self._persona if persona is None else persona,
             **({"tts_tuning": tuning} if tuning else {}),
             **({"persona_presets": presets} if presets else {}),
+            **({"digest_days": self._digest_days} if self._digest_days else {}),
             **({"group_policies": policies} if policies else {}),
         }
 

@@ -317,6 +317,7 @@ h2 i, h2 svg { color: var(--accent); }
 input[type="password"],
 input[type="text"],
 input[type="number"],
+input[type="time"],
 select,
 textarea {
   background: var(--surface-subtle);
@@ -332,6 +333,7 @@ textarea {
 input[type="password"]:focus,
 input[type="text"]:focus,
 input[type="number"]:focus,
+input[type="time"]:focus,
 select:focus,
 textarea:focus {
   border-color: var(--accent);
@@ -798,6 +800,13 @@ code {
   font-size: var(--fs-body);
 }
 .group-policy-field select, .group-policy-field input { width: 100%; min-width: 0; }
+.digest-heading { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 16px; justify-content: space-between; }
+.digest-heading h3 { margin: 0; font-size: var(--fs-heading); }
+.digest-heading label { min-height: 44px; cursor: pointer; }
+#digestEnabled { width: 20px; height: 20px; }
+.digest-fields { border: 0; padding: 0; margin: 6px 0 10px; }
+#digestRecipientRow[hidden] { display: none; }
+#digestStatus { overflow-wrap: anywhere; }
 .sticker-controls { border-top: none; padding-top: 0; margin-bottom: 12px; }
 .sticker-toggle { cursor: pointer; }
 #stickerUploadCategory { min-width: 150px; }

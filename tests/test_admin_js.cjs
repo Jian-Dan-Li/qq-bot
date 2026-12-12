@@ -3,7 +3,15 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const script = fs.readFileSync(path.join(__dirname, "../src/qq_voice_bridge/templates/admin.js"), "utf8");
+const templates = path.join(__dirname, "../src/qq_voice_bridge/templates");
+const html = fs.readFileSync(path.join(templates, "admin.html"), "utf8");
+const scripts = Array.from(html.matchAll(/<script src="\/assets\/([\w-]+\.js)" defer><\/script>/g), m => m[1]);
+assert.deepEqual([...scripts].sort(), fs.readdirSync(templates).filter(name => name.endsWith(".js")).sort());
+function loadScripts(context) {
+  for (const filename of scripts) {
+    vm.runInContext(fs.readFileSync(path.join(templates, filename), "utf8"), context, { filename });
+  }
+}
 const tokenKey = "qq_bridge_admin_token";
 
 function storage(initialValue) {
@@ -70,7 +78,7 @@ async function testAuthenticationLifecycle() {
     clearTimeout: () => {},
     fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
   });
-  vm.runInContext(script, context);
+  loadScripts(context);
   const run = code => vm.runInContext(code, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   run("var renderFullStatus = renderStatus; renderStatus = () => { document.getElementById('accountId').textContent = 'rendered'; }");
@@ -138,7 +146,9 @@ async function testAuthenticationLifecycle() {
       group_policy_defaults: { muted: false, keyword_enabled: true, chime_enabled: true,
         chime_cooldown_sec: 30, chime_prob: 0.25, chime_min_msgs: 3, other_cooldown_sec: 15,
         vip_cooldown_sec: 5, repeat_enabled: true, repeat_cooldown_sec: 60,
-        poke_enabled: true, summary_enabled: true }
+        poke_enabled: true, summary_enabled: true, digest_enabled: false, digest_time: "23:00",
+        digest_target: "group", digest_private_qq: "", digest_min_msgs: 15 },
+      allowed_private_qq: ["123", "456"], session: { connected: true, authorized: true }
     };`);
   const refresh = run("loadStatus(true)");
   requests.shift().resolve({ ok: true, status: 200, json: async () => run("groupStatusFixture") });
@@ -182,6 +192,41 @@ async function testAuthenticationLifecycle() {
   await save;
   assert.equal(badge.textContent, "已自定义");
 
+  const trial = getNode("digestTrigger");
+  const setDigest = (id, value) => {
+    const node = getNode(id);
+    node[id === "digestEnabled" ? "checked" : "value"] = value;
+    node.listeners.input();
+  };
+  assert.equal(getNode("digestTime").value, "23:00");
+  assert.equal(getNode("digestRecipient").disabled, true);
+  setDigest("digestEnabled", true);
+  setDigest("digestTarget", "private");
+  assert.equal(getNode("digestRecipient").disabled, false);
+  assert.deepEqual(getNode("digestRecipient").children.map(item => item.value), ["", "123", "456"]);
+  setDigest("digestRecipient", "456");
+  setDigest("digestTime", "22:30");
+  setDigest("digestMin", "25");
+  assert.ok(trial.disabled);
+  const savingDigest = getNode("groupPolicySave").listeners.click();
+  const saveDigest = requests.shift();
+  const savedPolicy = JSON.parse(saveDigest.options.body).policy;
+  assert.deepEqual(savedPolicy, { ...body.policy, digest_enabled: true, digest_target: "private",
+    digest_time: "22:30", digest_private_qq: "456", digest_min_msgs: 25 });
+  saveDigest.resolve({ ok: true, status: 200, json: async () => ({ group_policies: { "88": savedPolicy } }) });
+  await savingDigest;
+  assert.equal(trial.disabled, false);
+  const triggering = trial.listeners.click();
+  assert.ok(trial.disabled);
+  const trigger = requests.shift();
+  assert.equal(trigger.url, "/api/group-digest/trigger");
+  assert.equal(trigger.options.headers.get("Authorization"), "Bearer token-A");
+  assert.deepEqual(JSON.parse(trigger.options.body), { group_id: "88" });
+  trigger.resolve({ ok: true, status: 200, json: async () => ({ status: "queued" }) });
+  await triggering;
+  assert.match(getNode("digestStatus").textContent, /排队/);
+  run('renderGroupPolicies({ ...groupStatusFixture, digest_status: { "88": { date: "2026-12-10", status: "sent", reason: "已私聊" } } })');
+  assert.match(getNode("digestStatus").textContent, /已私聊/);
   const reset = getNode("groupPolicyReset").listeners.click();
   const pendingReset = requests.shift();
   assert.deepEqual(JSON.parse(pendingReset.options.body), { group_id: "88", reset: true });
@@ -374,9 +419,20 @@ async function testAuthenticationLifecycle() {
   await reopening;
   run("renderFullStatus({ ...fullStatus, memories: [{ ...fullStatus.memories[0], revision: 'late' }] }, false)");
   const lateRefresh = requests.shift();
+  const staleDigest = trial.listeners.click();
+  const pendingDigest = requests.shift();
+  let finishDigest;
+  pendingDigest.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { finishDigest = resolve; }) });
+  await tick();
   localStorage.removeItem(tokenKey);
   listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
   assert.ok(lateRefresh.options.signal.aborted);
+  assert.ok(pendingDigest.options.signal.aborted);
+  finishDigest({ status: "queued" });
+  await staleDigest;
+  assert.equal(getNode("digestStatus").textContent, "");
+  assert.ok(trial.disabled);
+  assert.deepEqual(getNode("digestRecipient").children, []);
   lateRefresh.resolve({ ok: true, status: 200, json: async () => ({
     account_id: "123", chat_key: "private:88", revision: "late", messages: [{ content: "stale" }],
   }) });
@@ -483,7 +539,7 @@ async function testRailScrollSpy() {
     clearTimeout: callback => timers.delete(callback),
     fetch: () => new Promise(() => {}),
   });
-  vm.runInContext(script, context);
+  loadScripts(context);
 
   // Manual scroll down to Stickers section -> rail highlights Stickers and scrolls nav horizontally.
   sections["sec-status"].top = -900;

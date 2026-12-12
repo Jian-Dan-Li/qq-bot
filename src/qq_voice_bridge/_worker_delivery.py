@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncIterator
+
+from .models import CommandTask, ReplyMode
+from .onebot_client import OneBotSendError, OneBotUncertainSendError
+from .tts_client import remaining_generation_time
+
+TEXT_BUSY_MESSAGE = "等一下哦，上一条还没回完，稍后再发我～"
+BUSY_NOTICE_COOLDOWN_SEC = 10.0
+MAX_BUSY_NOTICES = 4
+
+
+class DeliveryTimeout(TimeoutError):
+    """A OneBot delivery exceeded its action timeout."""
+
+
+def _mode_sends_text(mode: ReplyMode) -> bool:
+    return mode in {"text", "both", "text_mostly"}
+
+
+class WorkerDelivery:
+    def _schedule_busy_text_notice(self, task: CommandTask, now: float) -> None:
+        if self._stop_event.is_set() or len(self._busy_notices) >= MAX_BUSY_NOTICES:
+            return
+        cutoff = now - BUSY_NOTICE_COOLDOWN_SEC
+        while self._busy_notice_last_sent:
+            last_sent = next(iter(self._busy_notice_last_sent.values()))
+            if last_sent > cutoff:
+                break
+            self._busy_notice_last_sent.popitem(last=False)
+        key = (task.account_id, task.chat_key)
+        if key in self._busy_notices or key in self._busy_notice_last_sent:
+            return
+        notice = asyncio.create_task(self._send_busy_text_notice(task, now))
+        self._busy_notices[key] = notice
+        notice.add_done_callback(lambda _: self._busy_notices.pop(key, None))
+
+    async def _send_busy_text_notice(self, task: CommandTask, start_ts: float) -> None:
+        async with self._delivery_lock:
+            session = self._transport.session_state
+            if (
+                not session.connected
+                or not session.authorized
+                or session.account_id != task.account_id
+                or session.connection_id != task.connection_id
+            ):
+                return
+            if not _mode_sends_text(self._settings.get_mode(task.account_id)):
+                return
+            try:
+                self._busy_notice_last_sent[(task.account_id, task.chat_key)] = self._delivery_clock()
+                async with asyncio.timeout(self._config.onebot_action_timeout_sec):
+                    await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
+            except Exception as exc:
+                self._record_log(
+                    task,
+                    mode=self._settings.get_mode(task.account_id),
+                    stage="busy_notice",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=str(exc),
+                )
+
+    def _should_attach_voice(self, mode: ReplyMode, task: CommandTask) -> tuple[bool, str]:
+        if mode == "text":
+            return False, "text_only"
+        if mode == "voice":
+            return True, "voice_only"
+        if mode == "both":
+            return True, "always_both"
+        # text_mostly: text always, voice on /say, explicit natural request, or random probability
+        if task.command == "clear":
+            return False, "clear_text_only"
+        if task.command == "say":
+            return True, "say_forced_voice"
+        if task.wants_voice:
+            return True, "user_requested_voice"
+        prob = self._settings.get_occasional_voice_prob()
+        if prob <= 0.0:
+            return False, "prob_zero"
+        roll = self._random()
+        if roll < prob:
+            return True, f"prob_hit({roll:.2f}<{prob:.2f})"
+        return False, f"prob_skip({roll:.2f}>={prob:.2f})"
+
+    async def _synthesize_and_deliver_voice(
+        self,
+        task: CommandTask,
+        reply_text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        extra_detail: str = "",
+        text_lang: str | None = None,
+        emotion: str | None = None,
+    ) -> bool:
+        valid, reason = self._is_task_still_valid(task, mode_version)
+        if not valid:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="pre_tts_check",
+                status="cancelled",
+                start_ts=start_ts,
+                detail=reason,
+            )
+            return False
+
+        try:
+            tts_kwargs: dict[str, object] = {}
+            if text_lang is not None:
+                tts_kwargs["text_lang"] = text_lang
+            if emotion:
+                tts_kwargs["emotion"] = emotion
+            async with asyncio.timeout(remaining_generation_time(self._config.tts_timeout_sec)):
+                wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
+        except Exception as exc:
+            # Providers may include the upstream body, credentials or local paths in errors.
+            detail = "TTS synthesis timed out" if isinstance(exc, TimeoutError) else "TTS synthesis failed"
+            if self._health_stats:
+                self._health_stats.record("tts_failure", detail)
+            self._record_log(
+                task,
+                mode=mode,
+                stage="tts",
+                status="timeout" if isinstance(exc, TimeoutError) else "failed",
+                start_ts=start_ts,
+                detail=detail,
+            )
+            return False
+
+        if self._health_stats:
+            self._health_stats.record("tts_success")
+        return await self._deliver_voice(
+            task, wav_path, mode, mode_version, start_ts, extra_detail=extra_detail
+        )
+
+    def _notify_sent_receipt(
+        self, task: CommandTask, receipt: dict[str, object] | None, text: str = ""
+    ) -> None:
+        if not self._on_bot_message_sent or not isinstance(receipt, dict):
+            return
+        data = receipt.get("data")
+        if isinstance(data, dict) and data.get("message_id") is not None:
+            self._on_bot_message_sent(
+                str(data["message_id"]),
+                text,
+                account_id=task.account_id,
+                chat_type=task.chat_type,
+                target_id=task.target_id,
+            )
+
+    @asynccontextmanager
+    async def _delivery_window(self) -> AsyncIterator[None]:
+        try:
+            async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
+                yield
+        except TimeoutError as exc:
+            raise DeliveryTimeout("delivery timed out") from exc
+
+    async def _deliver_text(
+        self,
+        task: CommandTask,
+        text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        stage: str,
+        extra_detail: str = "",
+    ) -> bool:
+        at_user_id: str | None = None
+        if (
+            task.chat_type == "group"
+            and not task.is_chime_in
+            and task.command not in {"summary", "repeat"}
+            and stage == "send_text"
+            and self._crowd_checker is not None
+            and self._crowd_checker(task.target_id, task.sender_id, task.enqueued_monotonic)
+        ):
+            at_user_id = task.sender_id
+
+        sending = False
+        try:
+            async with self._delivery_window():
+                valid, reason = self._is_task_still_valid(task, mode_version)
+                if not valid:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="pre_send_check",
+                        status="cancelled",
+                        start_ts=start_ts,
+                        detail=reason,
+                    )
+                    return False
+                sending = True
+                if at_user_id is not None:
+                    receipt = await self._transport.send_text(
+                        task.chat_type, task.target_id, text, at_user_id=at_user_id
+                    )
+                else:
+                    receipt = await self._transport.send_text(
+                        task.chat_type, task.target_id, text
+                    )
+                self._notify_sent_receipt(task, receipt, text)
+        except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
+            if isinstance(exc, DeliveryTimeout) and not sending:
+                raise
+            self._record_log(
+                task,
+                mode=mode,
+                stage=stage,
+                status="failed" if isinstance(exc, OneBotSendError) else "send_uncertain",
+                start_ts=start_ts,
+                detail="日报投递失败" if task.command == "digest" else str(exc),
+            )
+            return False
+
+        self._record_reply(task)
+        at_note = ",@sender" if at_user_id else ""
+        detail = f"chars={len(text)}{at_note}" + (f" ({extra_detail})" if extra_detail else "")
+        self._record_log(
+            task,
+            mode=mode,
+            stage=stage,
+            status="ok",
+            start_ts=start_ts,
+            detail=detail,
+        )
+        return True
+
+    def _sticker_cooldown_key_and_sec(self, task: CommandTask) -> tuple[str, float]:
+        is_vip = (task.chat_type == "private") or (
+            task.sender_id in self._config.effective_group_vip_qq()
+        )
+        if is_vip:
+            cd = min(self._config.sticker_cooldown_sec, self._config.group_cooldown_sec)
+            return f"{task.chat_key}:vip", cd
+        return f"{task.chat_key}:other", self._config.sticker_cooldown_sec
+
+    def _can_send_sticker_now(self, task: CommandTask) -> bool:
+        if self._stickers is None or not self._settings.get_sticker_enabled():
+            return False
+        if not hasattr(self._transport, "send_image"):
+            return False
+        if not self._stickers.has_any():
+            return False
+        cd_key, cd = self._sticker_cooldown_key_and_sec(task)
+        if cd > 0:
+            last = self._sticker_last_sent.get(cd_key)
+            if last is not None and (self._delivery_clock() - last) < cd:
+                return False
+        return True
+
+    async def _maybe_deliver_sticker(
+        self,
+        task: CommandTask,
+        categories: tuple[str, ...],
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+    ) -> bool:
+        if not self._can_send_sticker_now(task):
+            return False
+        prob = self._settings.get_sticker_prob()
+        if prob <= 0.0 or self._random() >= prob:
+            return False
+        assert self._stickers is not None
+        picked = self._stickers.pick_from_any(
+            categories, task.chat_key, random_fn=self._random
+        )
+        if picked is None:
+            return False
+        chosen_cat, image_path = picked
+
+        async with self._delivery_window():
+            valid, reason = self._is_task_still_valid(task, mode_version)
+            if not valid:
+                return False
+            try:
+                receipt = await self._transport.send_image(  # type: ignore[attr-defined]
+                    task.chat_type, task.target_id, image_path, as_sticker=True
+                )
+                self._notify_sent_receipt(task, receipt)
+            except (OneBotSendError, OneBotUncertainSendError) as exc:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="send_sticker",
+                    status="failed",
+                    start_ts=start_ts,
+                    detail=f"cat={chosen_cat} err={exc}",
+                )
+                return False
+
+        cd_key, _ = self._sticker_cooldown_key_and_sec(task)
+        self._sticker_last_sent[cd_key] = self._delivery_clock()
+        self._record_log(
+            task,
+            mode=mode,
+            stage="send_sticker",
+            status="ok",
+            start_ts=start_ts,
+            detail=f"cat={chosen_cat} file={image_path.name}",
+        )
+        return True
+
+    async def _deliver_voice(
+        self,
+        task: CommandTask,
+        wav_path: Path,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        extra_detail: str = "",
+    ) -> bool:
+        should_cleanup = True
+        sending = False
+        try:
+            async with self._delivery_window():
+                valid, reason = self._is_task_still_valid(task, mode_version)
+                if not valid:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="pre_send_check",
+                        status="cancelled",
+                        start_ts=start_ts,
+                        detail=reason,
+                    )
+                    return False
+
+                try:
+                    sending = True
+                    receipt = await self._transport.send_voice(
+                        task.chat_type, task.target_id, wav_path
+                    )
+                    self._notify_sent_receipt(task, receipt)
+                except OneBotUncertainSendError:
+                    should_cleanup = False
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="send_voice",
+                        status="send_uncertain",
+                        start_ts=start_ts,
+                        detail=f"kept_file={wav_path.name}; voice receipt uncertain",
+                    )
+                    return False
+                except OneBotSendError:
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="send_voice",
+                        status="failed",
+                        start_ts=start_ts,
+                        detail="Voice delivery failed",
+                    )
+                    return False
+
+            detail = f"file={wav_path.name}" + (f" ({extra_detail})" if extra_detail else "")
+            self._record_log(
+                task,
+                mode=mode,
+                stage="send_voice",
+                status="ok",
+                start_ts=start_ts,
+                detail=detail,
+            )
+            return True
+        except TimeoutError:
+            if not sending:
+                raise
+            should_cleanup = False
+            self._record_log(
+                task, mode=mode, stage="send_voice", status="send_uncertain",
+                start_ts=start_ts, detail=f"kept_file={wav_path.name}; delivery timed out",
+            )
+            return False
+        finally:
+            if should_cleanup:
+                self._tts.cleanup_file(wav_path)
