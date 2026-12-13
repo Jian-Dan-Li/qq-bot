@@ -18,13 +18,16 @@ def read_script(name: str) -> tuple[str, str]:
     return powershell, bash
 
 
-def test_easy_uses_same_release_workflow() -> None:
-    if (ROOT / "deploy-easy.ps1").is_file():
-        easy, bash = read_script("deploy-easy.ps1")
-        linux, linux_bash = read_script("deploy-linux.ps1")
-        assert "$Target = 'easy'" in easy
+def test_local_shortcuts_use_same_release_workflow() -> None:
+    linux, linux_bash = read_script("deploy-linux.ps1")
+    for path in ROOT.glob("deploy-*.ps1"):
+        if path.name == "deploy-linux.ps1" or not path.is_file() or path.is_symlink():
+            continue
+        alias = path.stem.removeprefix("deploy-")
+        local, bash = read_script(path.name)
+        assert f"$Target = '{alias}'" in local
         assert bash == linux_bash
-        assert easy.split("$ErrorActionPreference", 1)[1] == linux.split("$ErrorActionPreference", 1)[1]
+        assert local.split("$ErrorActionPreference", 1)[1] == linux.split("$ErrorActionPreference", 1)[1]
 
 
 def test_release_source_is_pinned_or_explicitly_dirty() -> None:

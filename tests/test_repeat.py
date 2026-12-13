@@ -18,7 +18,7 @@ def _session() -> SessionState:
         connected=True,
         authorized=True,
         account_id="10001",
-        nickname="哈基米",
+        nickname="小星喵",
         connection_id="conn-1",
         reason="ok",
     )

@@ -76,7 +76,7 @@ async def test_deepseek_provider_sends_chat_completions_with_history_and_persona
         reply = await client.generate_reply(
             "用两句话介绍熊猫",
             history=history,
-            persona="你是元气少女哈基米。",
+            persona="你是元气少女小星喵。",
         )
 
     assert reply == "大熊猫是中国特有的珍稀动物，主要以竹子为食。"
@@ -87,7 +87,7 @@ async def test_deepseek_provider_sends_chat_completions_with_history_and_persona
     assert body["model"] == "deepseek-chat"
     assert body["stream"] is False
     assert len(body["messages"]) == 4
-    assert "你是元气少女哈基米。" in body["messages"][0]["content"]
+    assert "你是元气少女小星喵。" in body["messages"][0]["content"]
     assert body["messages"][1]["content"] == "我叫阿明"
     assert body["messages"][2]["content"] == "你好呀阿明！"
     assert body["messages"][3]["content"] == "用两句话介绍熊猫"
@@ -162,7 +162,7 @@ async def test_gemini_429_automatically_falls_back_to_fallback_model() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         stats = HealthStats()
         client = CloudLLMClient(cfg, http_client=http_client, health_stats=stats)
-        reply = await client.generate_reply("哈基米在吗")
+        reply = await client.generate_reply("小星喵在吗")
 
     assert reply == "切到备用模型啦，继续聊吧！"
     snapshot = stats.snapshot()
@@ -254,15 +254,15 @@ async def test_translate_to_japanese_omits_chat_persona_and_passes_kana_verbatim
         llm_provider="gemini",
         llm_model="gemini-3.5-flash-lite",
         gemini_api_key="AIza-test",
-        bot_persona="傲娇猫娘哈基米人设",
+        bot_persona="傲娇猫娘小星喵人设",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = CloudLLMClient(cfg, http_client=http_client)
-        ja = await client.translate_to_japanese("我的灯将净化邪恶！", persona="傲娇猫娘哈基米人设")
+        ja = await client.translate_to_japanese("我的灯将净化邪恶！", persona="傲娇猫娘小星喵人设")
         assert ja == "私の灯火が悪を浄化する！"
         assert len(captured) == 1
         sys_text = captured[0]["systemInstruction"]["parts"][0]["text"]
-        assert "傲娇猫娘哈基米人设" not in sys_text
+        assert "傲娇猫娘小星喵人设" not in sys_text
         assert captured[0]["generationConfig"]["temperature"] == 0.2
 
         # Already Japanese kana -> verbatim without calling LLM

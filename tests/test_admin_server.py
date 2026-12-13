@@ -198,10 +198,10 @@ async def test_admin_auth_mode_save_and_account_conflict(tmp_path: Path) -> None
         resp = await client.post(
             "/api/persona",
             headers={"Authorization": "Bearer secret-token"},
-            json={"persona": "你是温柔的猫娘助手哈基米。"},
+            json={"persona": "你是温柔的猫娘助手小星喵。"},
         )
         assert resp.status == 200
-        assert settings.get_persona() == "你是温柔的猫娘助手哈基米。"
+        assert settings.get_persona() == "你是温柔的猫娘助手小星喵。"
 
         # Clear memory endpoint works
         worker.memory.append_turn("123456789", "private:20002", "你好", "你好呀")

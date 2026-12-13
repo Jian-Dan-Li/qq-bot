@@ -38,6 +38,14 @@ def test_from_env_uses_dataclass_defaults(isolated_environment):
 
     assert BridgeConfig.from_env() == BridgeConfig()
     assert calls == [(None, False)]
+    assert BridgeConfig().bot_trigger_keywords == frozenset({"小星喵"})
+    assert "小星喵" in DEFAULT_PERSONA
+
+
+@pytest.mark.parametrize("value, expected", [("小雨,星星", {"小雨", "星星"}), ("", set())])
+def test_explicit_trigger_replaces_default(monkeypatch, value, expected):
+    monkeypatch.setenv("BOT_TRIGGER_KEYWORDS", value)
+    assert BridgeConfig.from_env().bot_trigger_keywords == expected
 
 
 @pytest.mark.parametrize("as_string", [False, True])

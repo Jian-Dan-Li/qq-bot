@@ -119,8 +119,9 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
     return default
 
 
+DEFAULT_BOT_NAME = "小星喵"
 DEFAULT_PERSONA = (
-    "你叫哈基米，是一个活泼、温柔又有点俏皮的聊天伙伴。"
+    f"你叫{DEFAULT_BOT_NAME}，是一个活泼、温柔又有点俏皮的聊天伙伴。"
     "平时像真实朋友一样在 QQ 里自然聊天，口语化、简短接地气，不要像客服或百科全书。"
 )
 
@@ -147,7 +148,7 @@ class BridgeConfig:
     group_chime_cooldown_sec: float = 300.0
     group_chime_prob: float = 0.12
     group_chime_min_msgs: int = 5
-    bot_trigger_keywords: frozenset[str] = field(default_factory=lambda: frozenset({"哈基米"}))
+    bot_trigger_keywords: frozenset[str] = field(default_factory=lambda: frozenset({DEFAULT_BOT_NAME}))
     poke_enabled: bool = True
     poke_cooldown_sec: float = 15.0
     poke_back_prob: float = 0.35
@@ -322,7 +323,7 @@ class BridgeConfig:
             bot_trigger_keywords=(
                 _parse_id_set(os.getenv("BOT_TRIGGER_KEYWORDS"))
                 if os.getenv("BOT_TRIGGER_KEYWORDS") is not None
-                else frozenset({"哈基米"})
+                else frozenset({DEFAULT_BOT_NAME})
             ),
             poke_enabled=_parse_bool(os.getenv("POKE_ENABLED"), True),
             poke_cooldown_sec=_parse_float(os.getenv("POKE_COOLDOWN_SEC"), 15.0, minimum=0.0),

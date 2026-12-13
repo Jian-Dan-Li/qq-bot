@@ -14,6 +14,9 @@ data/
 
 # Personal server docs & local shortcuts (contain private IP / SSH alias / local paths)
 WINDOWS_SSH_SCP_DEPLOY_GUIDE.md
-deploy-easy.ps1
-open-easy-console.bat
-open-easy-with-local-tts.bat
+/deploy-*.ps1
+!/deploy-linux.ps1
+/open-*-console.bat
+/open-*-with-local-tts.bat
+!/open-remote-console.bat
+!/open-remote-with-local-tts.bat

@@ -110,7 +110,7 @@ async def test_both_mode_sends_text_and_voice_and_keeps_text_if_tts_fails(tmp_pa
     cfg = _cfg(tmp_path)
     settings = AccountSettingsStore(cfg.settings_file)
     settings.set_mode("10001", "both", active_account_id="10001")
-    llm = FakeLLM(reply="我叫哈基米呀！")
+    llm = FakeLLM(reply="我叫小星喵呀！")
     tts = FakeTTS(cfg.outbox_dir)
     transport = FakeTransport()
     stats = HealthStats()
@@ -119,7 +119,7 @@ async def test_both_mode_sends_text_and_voice_and_keeps_text_if_tts_fails(tmp_pa
     await worker.process_one(_task("chat", "你叫什么名字？"))
     assert len(transport.sent_texts) == 1
     assert len(transport.sent_voices) == 1
-    assert transport.sent_texts[0][2] == "我叫哈基米呀！"
+    assert transport.sent_texts[0][2] == "我叫小星喵呀！"
 
     # Even if TTS fails, text reply is still delivered
     tts.fail = True
@@ -165,7 +165,7 @@ async def test_text_mostly_mode_respects_probability_and_voice_intent(tmp_path: 
 async def test_multi_turn_memory_persona_and_clear_command(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     settings = AccountSettingsStore(cfg.settings_file)
-    settings.set_persona("你是傲娇猫娘哈基米。")
+    settings.set_persona("你是傲娇猫娘小星喵。")
     llm = FakeLLM(reply="记住啦，你喜欢喝拿铁。")
     tts = FakeTTS(cfg.outbox_dir)
     transport = FakeTransport()
@@ -173,7 +173,7 @@ async def test_multi_turn_memory_persona_and_clear_command(tmp_path: Path) -> No
 
     await worker.process_one(_task("chat", "我最喜欢喝拿铁"))
     assert llm.calls[0][1] == []
-    assert llm.calls[0][2] == "你是傲娇猫娘哈基米。"
+    assert llm.calls[0][2] == "你是傲娇猫娘小星喵。"
 
     await worker.process_one(_task("chat", "我喜欢喝什么？"))
     assert len(llm.calls[1][1]) == 2
@@ -305,7 +305,7 @@ async def test_bilingual_ja_voice_sends_chinese_text_japanese_tts_and_chinese_me
     transport = FakeTransport()
     worker = BridgeWorker(cfg, settings, llm, tts, transport)
 
-    await worker.process_one(_task("chat", "晚安哈基米"))
+    await worker.process_one(_task("chat", "晚安小星喵"))
 
     assert len(llm.bilingual_calls) == 1
     assert transport.sent_texts[0][2] == "哼，早点睡觉啦笨蛋。"

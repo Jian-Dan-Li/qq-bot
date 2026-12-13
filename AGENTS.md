@@ -4,14 +4,14 @@
 
 ## 1. 环境与部署拓扑
 - **本地开发**：Windows PowerShell，Python 3.12 虚拟环境 `.\.venv\Scripts\python.exe`，Node.js 用于前端 JS 语法与行为测试。
-- **线上托管**：Ubuntu 服务器（本机 SSH 配置别名 `easy`），用户级 systemd 服务 `qq-bot.service`，共享配置与数据目录位于 `$HOME/deployments/qq-bot/shared/`（`.env` 与 `data/`）。
-- **发布方式**：仓库根目录 `.\deploy-easy.ps1`（从干净 `HEAD` 打包、远端独立建 venv 跑全量测试与 `/healthz` 验收，失败自动回滚）。
-- **手机端入口**：管理台仅绑定回环 `127.0.0.1:8787`，线上通过 Tailscale Serve HTTPS 反代并配合 `ADMIN_ALLOWED_HOSTS` 白名单访问。
-- **本地 GPU 语音**：GPT-SoVITS 运行在宿主机 `127.0.0.1:9880`（默认 `v2ProPlus` 全精度配置），线上通过 `open-remote-with-local-tts.bat` 反向 SSH 隧道调用。
+- **线上托管**：可使用 Linux 用户级 systemd 服务。SSH 目标、部署路径和运行配置由操作者在本地指定，不写入仓库。
+- **发布方式**：使用通用部署脚本或本地专用脚本，从干净的 `HEAD` 打包，在远端独立虚拟环境中运行全量测试及 `/healthz` 验收，失败自动回滚。
+- **手机端入口**：管理台仅绑定回环地址。远程访问使用受控的 HTTPS 反向代理和 `ADMIN_ALLOWED_HOSTS` 白名单。
+- **语音服务**：GPT-SoVITS 的模型、精度、语言与参考音按部署环境配置。跨主机调用可使用仅绑定回环地址的 SSH 隧道，连接信息仅保存在本地。
 
 ## 2. 安全与权限红线（最高优先级）
 1. **严禁读取、打印、回显或提交 `.env` 与 `data/`**（含远端 `shared/.env`、`shared/data/`）中的任何凭据、Token、API Key、QQ 账号或聊天内容。如确需检查端口或非敏感键，仅提取目标字段名与非敏感值。
-2. **未经用户明确指令，禁止执行**：`git commit`、`git push`、`.\deploy-easy.ps1`、`.\deploy-linux.ps1`、修改远端 `.env` 或重启 `qq-bot.service`。
+2. **未经用户明确指令，禁止执行**：`git commit`、`git push`、执行任何部署脚本（包括 `.\deploy-linux.ps1` 和本地专用脚本）、修改远端 `.env` 或重启 `qq-bot.service`。
 3. **管理台安全基线**：
    - `ADMIN_HOST` 必须保持回环地址（`127.0.0.1` / `localhost` / `::1`）。
    - 所有管理写接口与敏感读接口必须经过 `_check_auth`（`ADMIN_TOKEN`）和 `_validate_host`（拒绝未授权 Host 与非法的 absolute-form 请求目标），并对 JSON/上传正文施加尺寸与读取超时上限。
@@ -26,6 +26,7 @@
 - **记忆一致性**：单条记忆删除必须强制校验 `revision`（缺失返 `400`，冲突返 `409`），并递增 `clear_generation` 防止并发回复复活已删记录；记忆查询/删除严格按当前活跃账号隔离。
 - **OneBot 与并发隔离**：保持单会话 FIFO 顺序与单会话事件等待配额隔离（防止单一大水群占满全局事件配额）；OneBot 动作发送与回执共享总截止时间，并在 `finally` 无条件清理 `_pending`。
 - **Worker 队列与冷却**：保持三档任务优先级（私聊/VIP > 群直接回复/总结 > 主动插话/`+1` 复读）；队列满时高优可淘汰队尾低优，低优任务拒收/淘汰不向群发忙碌提示；冷却与插话重置仅在 `_enqueue` 成功后提交。
+- **分群策略、人设预设与定时日报**：`GroupPolicy` 支持热持久化与按群专属人设；定时群聊日报（`_daily_digest.py`）仅在到点窗口触发、同日不重复、不消耗 12h 手动总结冷却、不污染多轮记忆，且私聊投递目标严格校验属于 `allowed_private_qq` 白名单；`POST /api/group-digest/trigger` 保持鉴权、单飞与冷却保护。
 - **TTS 合成与试听**：`/api/tts/preview` 保持鉴权、字数上限、防连点冷却与单飞保护；WAV 响应有体积上限，临时文件在 `finally` 中必清理且失败记告警日志。
 - **兼容性**：严禁随意破坏现有类与方法的公共位置参数签名；新增注入依赖优先使用带默认值的 keyword-only 参数。
 

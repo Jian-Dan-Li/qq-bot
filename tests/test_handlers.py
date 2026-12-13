@@ -68,23 +68,23 @@ def policy_handler(tmp_path: Path):
 async def test_group_muting_keyword_summary_and_poke_policy(policy_handler) -> None:
     handler, store, queued, skips, _, _, message, poke = policy_handler
     store.set_group_policy("88", {"muted": True})
-    assert not await message("88", "哈基米今天好", direct=True)
+    assert not await message("88", "小星喵今天好", direct=True)
     assert not await message("88", "/summary")
     assert not await poke("88")
-    assert await message("99", "哈基米今天好")
+    assert await message("99", "小星喵今天好")
     assert await message("99", "/summary")
     assert await poke("99")
     assert [entry[2] for entry in skips] == ["group_muted"] * 3
-    assert handler._group_summary_log["88"][0][3] == "哈基米今天好"
+    assert handler._group_summary_log["88"][0][3] == "小星喵今天好"
 
     store.set_group_policy("88", {"keyword_enabled": False, "summary_enabled": False,
                                   "poke_enabled": False})
-    assert not await message("88", "哈基米今天好")
+    assert not await message("88", "小星喵今天好")
     assert not await message("88", "/summary", direct=True)
     assert not await poke("88")
     assert await poke()
     assert queued[-1].chat_type == "private"
-    assert await message("88", "哈基米今天好", direct=True)
+    assert await message("88", "小星喵今天好", direct=True)
     handler.record_bot_message_id("bot-1", "你好", account_id="10001", chat_type="group",
                                   target_id="88")
     assert await message("88", "继续聊吧", reply="bot-1")
@@ -320,7 +320,7 @@ async def test_group_other_cooldown_and_owner_only_clear() -> None:
             "message_id": 201,
             "message": [
                 {"type": "at", "data": {"qq": "10001"}},
-                {"type": "text", "data": {"text": " 哈基米你好"}},
+                {"type": "text", "data": {"text": " 小星喵你好"}},
             ],
         },
         session,
@@ -393,7 +393,7 @@ async def test_group_ambient_chime_in_and_keyword_trigger() -> None:
         group_chime_cooldown_sec=300.0,
         group_chime_prob=0.5,
         group_chime_min_msgs=3,
-        bot_trigger_keywords=frozenset({"哈基米"}),
+        bot_trigger_keywords=frozenset({"小星喵"}),
     )
     queued: list[CommandTask] = []
 
@@ -442,7 +442,7 @@ async def test_group_ambient_chime_in_and_keyword_trigger() -> None:
     assert len(queued) == 1
 
     # Saying bot's name without @ triggers normal reply (since 60s > 25s other cooldown)
-    assert await handler.handle_event(_grp(307, 30003, "小明", "哈基米你觉得火锅配啥喝"), session)
+    assert await handler.handle_event(_grp(307, 30003, "小明", "小星喵你觉得火锅配啥喝"), session)
     assert len(queued) == 2
     assert queued[1].is_chime_in is False
     assert queued[1].command == "chat"
@@ -764,7 +764,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
         allowed_group_ids=frozenset({"88888"}),
         group_cooldown_sec=0.0,
         group_other_cooldown_sec=0.0,
-        bot_trigger_keywords=frozenset({"哈基米"}),
+        bot_trigger_keywords=frozenset({"小星喵"}),
         vision_enabled=True,
     )
     handler = MessageHandler(cfg, enqueue)
@@ -787,7 +787,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
     )
     assert len(queued) == 0
 
-    # 2. User quotes that pure-image msg (QQ auto-prepends @30003) + keyword "哈基米评价一下这张图"
+    # 2. User quotes that pure-image msg (QQ auto-prepends @30003) + keyword "小星喵评价一下这张图"
     assert await handler.handle_event(
         {
             "post_type": "message",
@@ -799,7 +799,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
             "message": [
                 {"type": "reply", "data": {"id": "601"}},
                 {"type": "at", "data": {"qq": "30003", "name": "数学物理方法爆炸了"}},
-                {"type": "text", "data": {"text": " 哈基米评价一下这张图"}},
+                {"type": "text", "data": {"text": " 小星喵评价一下这张图"}},
             ],
         },
         session,
@@ -807,7 +807,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
     assert len(queued) == 1
     assert queued[0].image_urls == ("https://img.example/map.png",)
     assert "数学物理方法爆炸了" not in queued[0].argument
-    assert "哈基米评价一下这张图" in queued[0].argument
+    assert "小星喵评价一下这张图" in queued[0].argument
 
     # 3. Inline @other_user inside sentence IS preserved (and truncated <= 24 chars), while @bot is stripped
     assert await handler.handle_event(
@@ -819,7 +819,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
             "user_id": 20002,
             "message_id": 603,
             "message": [
-                {"type": "at", "data": {"qq": "10001", "name": "哈基米"}},
+                {"type": "at", "data": {"qq": "10001", "name": "小星喵"}},
                 {"type": "text", "data": {"text": " 你觉得"}},
                 {"type": "at", "data": {"qq": "40004", "name": "超长群名片测试一二三四五六七八九十零一二三四五六七八九"}},
                 {"type": "text", "data": {"text": "这个名字怎么样"}},
@@ -828,7 +828,7 @@ async def test_inline_other_at_kept_while_leading_quote_at_stripped_and_quoted_i
         session,
     )
     assert len(queued) == 2
-    assert "哈基米" not in queued[1].argument
+    assert "小星喵" not in queued[1].argument
     assert "@超长群名片测试" in queued[1].argument
     assert "…" in queued[1].argument
 

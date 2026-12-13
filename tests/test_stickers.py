@@ -285,7 +285,7 @@ async def test_worker_skips_when_empty_and_sends_sticker_with_cooldown(tmp_path:
         sender_id="30003",
         message_id="m1",
         command="chat",
-        argument="哈基米你好",
+        argument="小星喵你好",
     )
 
     # 1. Empty store -> zero sticker prompt overhead, zero images sent

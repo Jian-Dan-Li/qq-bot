@@ -25,7 +25,7 @@ def _session() -> SessionState:
         connected=True,
         authorized=True,
         account_id="10001",
-        nickname="哈基米",
+        nickname="小星喵",
         connection_id="conn-1",
         reason="ok",
     )
@@ -90,7 +90,7 @@ async def test_group_summary_12h_non_vip_cooldown_and_vip_zero_cooldown() -> Non
     async def fake_history(group_id: str, *, count: int = 100) -> list[dict[str, Any]]:
         return [
             _group_event(sender_id="20001", text="今晚去吃火锅吗", msg_id="h1", epoch=now_wall[0] - 600, card="阿明"),
-            _group_event(sender_id="10001", text="机器人自己的话应被过滤", msg_id="h2", epoch=now_wall[0] - 500, card="哈基米"),
+            _group_event(sender_id="10001", text="机器人自己的话应被过滤", msg_id="h2", epoch=now_wall[0] - 500, card="小星喵"),
             _group_event(sender_id="20002", text="好啊七点老地方见", msg_id="h3", epoch=now_wall[0] - 400, card="小红"),
         ]
 
@@ -174,7 +174,7 @@ async def test_llm_summarize_group_chat_is_objective_and_strips_markdown() -> No
         llm_provider="gemini",
         llm_model="gemini-3.5-flash-lite",
         gemini_api_key="AIza-test",
-        bot_persona="傲娇猫娘哈基米人设",
+        bot_persona="傲娇猫娘小星喵人设",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         client = CloudLLMClient(cfg, http_client=http_client)
@@ -187,7 +187,7 @@ async def test_llm_summarize_group_chat_is_objective_and_strips_markdown() -> No
     assert "晚餐安排" in digest
     assert "\n" in digest
     sys_text = captured["systemInstruction"]["parts"][0]["text"]
-    assert "傲娇猫娘哈基米人设" not in sys_text
+    assert "傲娇猫娘小星喵人设" not in sys_text
     assert captured["generationConfig"]["temperature"] == 0.3
 
 
