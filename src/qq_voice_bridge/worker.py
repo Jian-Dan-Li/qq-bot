@@ -27,7 +27,7 @@ from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSend
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
 from .tts_client import (
-    TTSClientProtocol, generation_deadline, infer_voice_emotion, remaining_generation_time,
+    SilentAudioError, TTSClientProtocol, generation_deadline, infer_voice_emotion, remaining_generation_time,
 )
 
 logger = logging.getLogger(__name__)
@@ -497,19 +497,26 @@ class BridgeWorker(WorkerDelivery):
             if reply.voice_emotion:
                 detail_parts.append(f"emo={reply.voice_emotion}")
             detail_tag = ",".join(detail_parts)
-            voice_ok = await self._synthesize_and_deliver_voice(
-                task,
-                reply.voice_text,
-                mode,
-                mode_version,
-                start_ts,
-                extra_detail=detail_tag,
-                text_lang=reply.tts_lang,
-                emotion=reply.voice_emotion,
-            )
-            if voice_ok and not delivered_any:
-                self._record_reply(task)
-                delivered_any = True
+            try:
+                voice_ok = await self._synthesize_and_deliver_voice(
+                    task,
+                    reply.voice_text,
+                    mode,
+                    mode_version,
+                    start_ts,
+                    extra_detail=detail_tag,
+                    text_lang=reply.tts_lang,
+                    emotion=reply.voice_emotion,
+                )
+                if voice_ok and not delivered_any:
+                    self._record_reply(task)
+                    delivered_any = True
+            except SilentAudioError:
+                if not send_text:
+                    delivered_any = await self._deliver_text(
+                        task, reply.text, mode, mode_version, start_ts,
+                        stage="send_text", extra_detail="silent_tts_fallback",
+                    )
         elif delivered_any and reply.sticker_categories:
             target_cats = (
                 (reply.chosen_sticker,)

@@ -189,3 +189,19 @@ def _cfg(tmp_path: Path) -> BridgeConfig:
         settings_file=tmp_path / "modes.json",
         memory_file=tmp_path / "memory.json",
     )
+
+
+def pcm_wav(*durations: int, channels: int = 1, width: int = 2) -> bytes:
+    """8 kHz test signal. Negative durations are quiet, in milliseconds."""
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    zero = bytes([128]) if width == 1 else bytes(width)
+    tone = bytes([192]) if width == 1 else bytes(width - 1) + b"\x40"
+    with wave.open(buf, "wb") as dest:
+        dest.setparams((channels, width, 8000, 0, "NONE", "not compressed"))
+        for ms in durations:
+            frame = zero * (channels - 1) + (tone if ms > 0 else zero)
+            dest.writeframes(frame * (abs(ms) * 8))
+    return buf.getvalue()

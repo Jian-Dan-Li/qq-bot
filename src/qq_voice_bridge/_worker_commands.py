@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from .llm_client import LLMError
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
+from .tts_client import SilentAudioError
 
 if TYPE_CHECKING:
     from .worker import BridgeWorker
@@ -21,20 +22,23 @@ async def handle_clear(
 ) -> None:
     cleared = worker._memory.clear_chat(task.account_id, task.chat_key)
     if mode == "voice":
-        if await worker._synthesize_and_deliver_voice(
-            task, message, mode, mode_version, start_ts
-        ):
-            worker._record_reply(task)
-    else:
-        await worker._deliver_text(
-            task,
-            message,
-            mode,
-            mode_version,
-            start_ts,
-            stage="clear_memory",
-            extra_detail=f"cleared={cleared}",
-        )
+        try:
+            if await worker._synthesize_and_deliver_voice(
+                task, message, mode, mode_version, start_ts
+            ):
+                worker._record_reply(task)
+            return
+        except SilentAudioError:
+            pass
+    await worker._deliver_text(
+        task,
+        message,
+        mode,
+        mode_version,
+        start_ts,
+        stage="clear_memory",
+        extra_detail=f"cleared={cleared}",
+    )
 
 
 async def handle_poke(

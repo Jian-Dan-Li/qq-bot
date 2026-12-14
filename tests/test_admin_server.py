@@ -1032,6 +1032,7 @@ async def test_editor_routes_require_token_and_trusted_host(admin_parts, method,
 async def test_preview_unset_uses_defaults_without_persisting_or_writing_files(config):
     import json
     import httpx
+    from conftest import pcm_wav
     from qq_voice_bridge.tts_client import GPTSoVITSClient
 
     config = replace(config, tts_top_k=6, tts_ref_audio="ref.wav", tts_ref_text="ref")
@@ -1039,7 +1040,7 @@ async def test_preview_unset_uses_defaults_without_persisting_or_writing_files(c
     saved = {"top_k": 10, "speed_factor": 1.3, "temperature": 1.2}
     settings.set_tts_tuning(saved)
     payloads = []
-    audio = b"RIFF" + bytes(4) + b"WAVE" + bytes(40)
+    audio = pcm_wav(100, -3000, 100)
 
     def respond(request):
         payloads.append(json.loads(request.content))
@@ -1057,7 +1058,7 @@ async def test_preview_unset_uses_defaults_without_persisting_or_writing_files(c
                 assert (await client.post(route, headers=AUTH, json={**body, "unset": bad})).status == 400
             body["unset"] = ["top_k", "speed_factor"]
             response = await client.post(route, headers=AUTH, json=body)
-            assert response.status == 200 and await response.read() == audio
+            assert response.status == 200 and await response.read() == pcm_wav(100, -450, 100)
             assert not config.outbox_dir.exists()
             assert settings.get_tts_tuning() == saved
             settings.set_tts_tuning({"temperature": 1.2, "top_p": 0.7})

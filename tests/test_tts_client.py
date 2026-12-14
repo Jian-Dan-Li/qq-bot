@@ -82,7 +82,7 @@ async def test_gpt_sovits_client_switches_emotion_ref_and_falls_back(tmp_path: P
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured_payloads.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(200, content=b"RIFF" + b"\x00" * 4 + b"WAVE" + b"\x00" * 40)
+        return httpx.Response(200, content=WAV_BYTES)
 
     cfg = BridgeConfig(
         outbox_dir=tmp_path / "outbox",
@@ -481,7 +481,7 @@ async def test_tts_tuning_priority_and_hot_updates(tts_config: BridgeConfig, tmp
 
     def synth(request: httpx.Request) -> httpx.Response:
         payloads.append(json.loads(request.content))
-        return httpx.Response(200, content=b"RIFF" + bytes(4) + b"WAVE" + bytes(40))
+        return httpx.Response(200, content=WAV_BYTES)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(synth)) as http:
         client = GPTSoVITSClient(config, http, settings=settings)

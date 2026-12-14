@@ -7,7 +7,7 @@ from typing import AsyncIterator
 
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
-from .tts_client import remaining_generation_time
+from .tts_client import SilentAudioError, remaining_generation_time
 
 TEXT_BUSY_MESSAGE = "等一下哦，上一条还没回完，稍后再发我～"
 BUSY_NOTICE_COOLDOWN_SEC = 10.0
@@ -122,6 +122,8 @@ class WorkerDelivery:
         except Exception as exc:
             # Providers may include the upstream body, credentials or local paths in errors.
             detail = "TTS synthesis timed out" if isinstance(exc, TimeoutError) else "TTS synthesis failed"
+            if isinstance(exc, SilentAudioError):
+                detail = "TTS silent after retry"
             if self._health_stats:
                 self._health_stats.record("tts_failure", detail)
             self._record_log(
@@ -132,6 +134,8 @@ class WorkerDelivery:
                 start_ts=start_ts,
                 detail=detail,
             )
+            if isinstance(exc, SilentAudioError):
+                raise
             return False
 
         if self._health_stats:

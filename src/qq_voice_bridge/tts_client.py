@@ -8,6 +8,7 @@ import os
 import re
 import time
 import uuid
+import wave
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import chain
@@ -18,6 +19,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ._tts_audio import normalize_pauses
 from .config import TTS_SAMPLE_STEPS_MAX, TTS_TOP_K_MAX, BridgeConfig
 from .settings import TTS_RANGES, AccountSettingsStore, validate_tts_tuning
 
@@ -275,6 +277,10 @@ class TTSError(RuntimeError):
     """Raised when local GPT-SoVITS synthesis or WAV validation fails."""
 
 
+class SilentAudioError(TTSError):
+    """Both synthesis attempts produced silence."""
+
+
 class TTSClientProtocol(Protocol):
     async def synthesize(
         self,
@@ -501,23 +507,16 @@ class GPTSoVITSClient:
             client = await self._client()
             timeout = remaining_generation_time(self._config.tts_timeout_sec)
             async with asyncio.timeout(timeout):
-                async with client.stream(
-                    "POST", self._config.tts_url,
-                    headers={"Content-Type": "application/json; charset=utf-8", "Accept-Encoding": "identity"},
-                    json=payload,
-                    timeout=timeout,
-                ) as resp:
-                    if resp.status_code != 200:
-                        raise TTSError(f"GPT-SoVITS HTTP {resp.status_code}")
-                    if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
-                        raise TTSError("Unsupported WAV response encoding.")
-                    if int(resp.headers.get("Content-Length", "0")) > MAX_WAV_BYTES:
-                        raise TTSError("GPT-SoVITS WAV response too large.")
-                    audio_bytes = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        if len(audio_bytes) + len(chunk) > MAX_WAV_BYTES:
-                            raise TTSError("GPT-SoVITS WAV response too large.")
-                        audio_bytes.extend(chunk)
+                for attempt in (1, 2):
+                    raw = await self._request_wav(client, payload, timeout)
+                    try:
+                        result = await asyncio.to_thread(normalize_pauses, raw)
+                    except (wave.Error, EOFError, ValueError, OverflowError):
+                        raise TTSError("GPT-SoVITS returned invalid WAV payload.") from None
+                    if result is not None:
+                        return result
+                    logger.warning("TTS silent WAV attempt=%d/2", attempt)
+                raise SilentAudioError("GPT-SoVITS returned silence twice.")
         except (TimeoutError, httpx.TimeoutException):
             raise TTSError("GPT-SoVITS synthesis timed out") from None
         except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
@@ -525,6 +524,26 @@ class GPTSoVITSClient:
         finally:
             _tts_request.reset(token)
 
+    async def _request_wav(
+        self, client: httpx.AsyncClient, payload: dict[str, object], timeout: float
+    ) -> bytes:
+        async with client.stream(
+            "POST", self._config.tts_url,
+            headers={"Content-Type": "application/json; charset=utf-8", "Accept-Encoding": "identity"},
+            json=payload,
+            timeout=timeout,
+        ) as resp:
+            if resp.status_code != 200:
+                raise TTSError(f"GPT-SoVITS HTTP {resp.status_code}")
+            if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise TTSError("Unsupported WAV response encoding.")
+            if int(resp.headers.get("Content-Length", "0")) > MAX_WAV_BYTES:
+                raise TTSError("GPT-SoVITS WAV response too large.")
+            audio_bytes = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if len(audio_bytes) + len(chunk) > MAX_WAV_BYTES:
+                    raise TTSError("GPT-SoVITS WAV response too large.")
+                audio_bytes.extend(chunk)
         if not is_valid_wav_bytes(audio_bytes):
             raise TTSError(
                 f"GPT-SoVITS returned invalid WAV payload ({len(audio_bytes)} bytes)."
