@@ -1,5 +1,6 @@
 let displayedAccountId = null;
 let lastSavedMode = "text";
+let lastSavedMultiBubble = false;
 let personaDirty = false;
 let selectedStickerFilter = "all";
 let lastStickerSummary = null;
@@ -162,6 +163,7 @@ personaInput.addEventListener("input", () => { personaDirty = true; });
 const probRange = document.getElementById("voiceProbRange");
 const probLabel = document.getElementById("voiceProbLabel");
 const voiceLangSelect = document.getElementById("voiceLangSelect");
+const multiBubbleInput = document.getElementById("multiBubbleInput");
 probRange.addEventListener("input", () => {
   probLabel.textContent = probRange.value + "%";
 });
@@ -239,6 +241,7 @@ function updateActionButtons() {
     document.getElementById(id).disabled = !authenticated;
   }
   document.getElementById("saveModeBtn").disabled = !authenticated || !displayedAccountId;
+  multiBubbleInput.disabled = !authenticated || !displayedAccountId;
   if (typeof updateAgyControls === "function") updateAgyControls();
 }
 
@@ -266,6 +269,7 @@ function showUnauthenticated(message) {
   clearLongMemoryUI();
   displayedAccountId = null;
   lastSavedMode = "text";
+  lastSavedMultiBubble = false;
   lastStickerSummary = null;
   lastStickerKey = "";
   clearStickerPreviews();
@@ -284,6 +288,7 @@ function showUnauthenticated(message) {
   probRange.value = probRange.defaultValue;
   probLabel.textContent = probRange.value + "%";
   voiceLangSelect.selectedIndex = 0;
+  multiBubbleInput.checked = Boolean(multiBubbleInput.defaultChecked);
   const stickerToggle = document.getElementById("stickerEnabledInput");
   stickerToggle.checked = stickerToggle.defaultChecked;
   stickerProbRange.value = stickerProbRange.defaultValue;

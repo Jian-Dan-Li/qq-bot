@@ -178,9 +178,12 @@ class BridgeConfig:
     max_reply_chars: int = 100
     bot_persona: str = DEFAULT_PERSONA
 
-    # Hybrid voice behavior
+    # Hybrid voice & natural delivery behavior
     occasional_voice_prob: float = 0.25
     voice_language: str = "same"
+    multi_bubble_enabled: bool = False
+    multi_bubble_max_parts: int = 3
+    multi_bubble_delay_sec: float = 0.65
 
     # Categorized local sticker/meme replies
     stickers_dir: Path = field(default_factory=lambda: Path("./data/stickers"))
@@ -203,6 +206,7 @@ class BridgeConfig:
     long_memory_file: Path = field(default_factory=lambda: Path("./data/long_memory.db"))
     long_memory_max_facts: int = 200
     long_memory_recall_limit: int = 6
+    long_memory_group_bridge_enabled: bool = True
 
     # Antigravity CLI headless persistent agent sessions (hybrid routing for private / core groups)
     agy_enabled: bool = False
@@ -213,6 +217,7 @@ class BridgeConfig:
     agy_private_enabled: bool = True
     agy_allow_web_search: bool = True
     agy_max_turns_per_session: int = 15
+    agy_max_context_chars: int = 24000
     agy_idle_reset_sec: int = 7200
     agy_timeout_sec: float = 60.0
     agy_warm_pool_size: int = 2
@@ -298,8 +303,18 @@ class BridgeConfig:
             raise ValueError(
                 f"AGY_EFFORT must be one of none/low/medium/high/xhigh/max, got {self.agy_effort!r}"
             )
+        if type(self.multi_bubble_max_parts) is not int or not 2 <= self.multi_bubble_max_parts <= 4:
+            raise ValueError("MULTI_BUBBLE_MAX_PARTS must be an integer from 2 to 4.")
+        if (
+            isinstance(self.multi_bubble_delay_sec, bool)
+            or not math.isfinite(self.multi_bubble_delay_sec)
+            or not 0.0 <= self.multi_bubble_delay_sec <= 3.0
+        ):
+            raise ValueError("MULTI_BUBBLE_DELAY_SEC must be between 0.0 and 3.0.")
         if type(self.agy_max_turns_per_session) is not int or self.agy_max_turns_per_session < 1:
             raise ValueError("AGY_MAX_TURNS_PER_SESSION must be an integer >= 1.")
+        if type(self.agy_max_context_chars) is not int or self.agy_max_context_chars < 2000:
+            raise ValueError("AGY_MAX_CONTEXT_CHARS must be an integer >= 2000.")
         if type(self.agy_warm_pool_size) is not int or self.agy_warm_pool_size < 0:
             raise ValueError("AGY_WARM_POOL_SIZE must be an integer >= 0.")
 
@@ -403,6 +418,13 @@ class BridgeConfig:
                 os.getenv("OCCASIONAL_VOICE_PROB"), 0.25, minimum=0.0, maximum=1.0
             ),
             voice_language=(os.getenv("VOICE_LANGUAGE", "same").strip() or "same").lower(),
+            multi_bubble_enabled=_parse_bool(os.getenv("MULTI_BUBBLE_ENABLED"), False),
+            multi_bubble_max_parts=_parse_int(
+                os.getenv("MULTI_BUBBLE_MAX_PARTS"), 3, minimum=2, maximum=4
+            ),
+            multi_bubble_delay_sec=_parse_float(
+                os.getenv("MULTI_BUBBLE_DELAY_SEC"), 0.65, minimum=0.0, maximum=3.0
+            ),
             stickers_dir=Path(
                 os.getenv("STICKERS_DIR", "./data/stickers").strip() or "./data/stickers"
             ),
@@ -429,6 +451,9 @@ class BridgeConfig:
             ),
             long_memory_max_facts=_parse_int(os.getenv("LONG_MEMORY_MAX_FACTS"), 200, minimum=20),
             long_memory_recall_limit=_parse_int(os.getenv("LONG_MEMORY_RECALL_LIMIT"), 6, minimum=1, maximum=20),
+            long_memory_group_bridge_enabled=_parse_bool(
+                os.getenv("LONG_MEMORY_GROUP_BRIDGE_ENABLED"), True
+            ),
             agy_enabled=_parse_bool(os.getenv("AGY_ENABLED"), False),
             agy_bin_path=os.getenv("AGY_BIN_PATH", "").strip(),
             agy_model=os.getenv("AGY_MODEL", "gemini-4-neon-low").strip() or "gemini-4-neon-low",
@@ -439,6 +464,7 @@ class BridgeConfig:
             agy_private_enabled=_parse_bool(os.getenv("AGY_PRIVATE_ENABLED"), True),
             agy_allow_web_search=_parse_bool(os.getenv("AGY_ALLOW_WEB_SEARCH"), True),
             agy_max_turns_per_session=_parse_int(os.getenv("AGY_MAX_TURNS_PER_SESSION"), 15, minimum=1),
+            agy_max_context_chars=_parse_int(os.getenv("AGY_MAX_CONTEXT_CHARS"), 24000, minimum=2000),
             agy_idle_reset_sec=_parse_int(os.getenv("AGY_IDLE_RESET_SEC"), 7200, minimum=60),
             agy_timeout_sec=_parse_float(os.getenv("AGY_TIMEOUT_SEC"), 60.0, minimum=5.0),
             agy_warm_pool_size=_parse_int(os.getenv("AGY_WARM_POOL_SIZE"), 2, minimum=0, maximum=8),

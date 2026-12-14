@@ -725,12 +725,205 @@ async function testAgyModelHotSwitchAndCircuit() {
   assert.equal(getNode("agyModelSaveBtn").disabled, true);
 }
 
+async function testPhase3MultiBubbleAndLongMemoryCategories() {
+  const requests = [];
+  class Element {
+    constructor(tag) {
+      this.tagName = tag;
+      this.value = "";
+      this.checked = false;
+      this.defaultChecked = false;
+      this.textContent = "";
+      this.children = [];
+      this.classList = {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (this._set.has(c)) this._set.delete(c);
+            else this._set.add(c);
+          } else if (force) this._set.add(c);
+          else this._set.delete(c);
+        },
+        contains(c) { return this._set.has(c); },
+      };
+      this.listeners = {};
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
+  const nodes = new Map();
+  const getNode = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element("div"));
+    return nodes.get(id);
+  };
+  const localStorage = storage("token-P3");
+  const sessionStorage = storage("");
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+    document: {
+      getElementById: getNode,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: tag => new Element(tag),
+    },
+    window: {
+      localStorage, sessionStorage, confirm: () => true,
+      addEventListener: () => {},
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+
+  const statusReq = requests.shift();
+  statusReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      session: { connected: true, authorized: true, account_id: "10001", nickname: "Bot", reason: "ok" },
+      current_mode: "text",
+      multi_bubble_enabled: true,
+      llm_provider: "gemini",
+      llm_model: "gemini-2.5-flash",
+      worker: { busy: false, pending: 0, max_pending: 8 },
+      memories: [],
+      logs: [],
+      allowed_group_ids: ["30001"],
+      allowed_private_qq: ["20001"],
+      group_policies: {},
+      group_policy_defaults: {},
+      long_memory_summary: { total_facts: 1, chats: [{ chat_key: "group:30001", count: 1 }] },
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(getNode("multiBubbleInput").checked, true);
+
+  // Drain auto-triggered GET /api/long-memory and verify badges render
+  const lmReq = requests.shift();
+  assert.equal(lmReq.url, "/api/long-memory");
+  lmReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      facts: [
+        {
+          id: 7,
+          chat_key: "group:30001",
+          content: "群里管加班叫炼丹",
+          source: "manual",
+          scope: "public",
+          category: "slang",
+          updated_at: "2026-12-14T12:00:00Z",
+        },
+      ],
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(getNode("longMemoryList").children.length, 1);
+
+  // Submit mode save sends multi_bubble_enabled
+  getNode("multiBubbleInput").checked = false;
+  const modeSave = getNode("saveModeBtn").listeners.click();
+  const modeReq = requests.shift();
+  assert.equal(modeReq.url, "/api/mode");
+  assert.equal(JSON.parse(modeReq.options.body).multi_bubble_enabled, false);
+  modeReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ account_id: "10001", mode: "text", version: 2, multi_bubble_enabled: false }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const reloadStatusReq = requests.shift();
+  assert.equal(reloadStatusReq.url, "/api/status");
+  reloadStatusReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      session: { connected: true, authorized: true, account_id: "10001", nickname: "Bot", reason: "ok" },
+      current_mode: "text",
+      multi_bubble_enabled: false,
+      llm_provider: "gemini",
+      llm_model: "gemini-2.5-flash",
+      worker: { busy: false, pending: 0, max_pending: 8 },
+      memories: [],
+      logs: [],
+      allowed_group_ids: ["30001"],
+      allowed_private_qq: ["20001"],
+      group_policies: {},
+      group_policy_defaults: {},
+      long_memory_summary: { total_facts: 0, chats: [] },
+    }),
+  });
+  await modeSave;
+  assert.equal(getNode("multiBubbleInput").checked, false);
+
+  // Mode save failure rolls back multiBubbleInput to lastSavedMultiBubble
+  getNode("multiBubbleInput").checked = true;
+  const failedModeSave = getNode("saveModeBtn").listeners.click();
+  const failedModeReq = requests.shift();
+  failedModeReq.resolve({
+    ok: false,
+    status: 500,
+    json: async () => ({ error: "server boom" }),
+  });
+  await failedModeSave;
+  assert.equal(getNode("multiBubbleInput").checked, false);
+
+  // Private chat locks category selector to 'fact' and disables it; group chat unlocks it
+  getNode("longMemoryChatSelect").value = "private:20001";
+  getNode("longMemoryChatSelect").listeners.change();
+  assert.equal(getNode("longMemoryCategorySelect").value, "fact");
+  assert.equal(getNode("longMemoryCategorySelect").disabled, true);
+
+  // Submit long memory add sends selected category for group chat
+  getNode("longMemoryChatSelect").value = "group:30001";
+  getNode("longMemoryChatSelect").listeners.change();
+  assert.equal(getNode("longMemoryCategorySelect").disabled, false);
+  getNode("longMemoryCategorySelect").value = "member";
+  getNode("longMemoryInput").value = "群友#1234爱喝美式";
+  const addLm = getNode("addLongMemoryBtn").listeners.click();
+  const addReq = requests.shift();
+  assert.equal(addReq.url, "/api/long-memory/add");
+  assert.deepEqual(JSON.parse(addReq.options.body), {
+    chat_key: "group:30001",
+    content: "群友#1234爱喝美式",
+    category: "member",
+  });
+  addReq.resolve({ ok: true, status: 200, json: async () => ({ fact: { id: 8 } }) });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  // Drain reload request
+  const reloadLm = requests.shift();
+  assert.equal(reloadLm.url, "/api/long-memory");
+  reloadLm.resolve({ ok: true, status: 200, json: async () => ({ facts: [] }) });
+  await addLm;
+
+  // Logout resets and disables multiBubbleInput & category select cleanly
+  run('showUnauthenticated("bye")');
+  assert.equal(getNode("multiBubbleInput").checked, false);
+  assert.equal(getNode("multiBubbleInput").disabled, true);
+  assert.equal(getNode("longMemoryCategorySelect").value, "fact");
+  assert.equal(getNode("longMemoryCategorySelect").disabled, true);
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
   .then(() => testAuthenticationLifecycle())
   .then(() => testRailScrollSpy())
   .then(() => testAgyModelHotSwitchAndCircuit())
+  .then(() => testPhase3MultiBubbleAndLongMemoryCategories())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

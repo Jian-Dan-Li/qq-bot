@@ -803,7 +803,7 @@ code {
 .digest-heading { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 16px; justify-content: space-between; }
 .digest-heading h3 { margin: 0; font-size: var(--fs-heading); }
 .digest-heading label { min-height: 44px; cursor: pointer; }
-.long-memory-form { display: grid; grid-template-columns: minmax(140px, 180px) minmax(0, 1fr) auto; gap: 8px; margin-top: 10px; align-items: center; }
+.long-memory-form { display: grid; grid-template-columns: minmax(130px, 170px) minmax(96px, 120px) minmax(0, 1fr) auto; gap: 8px; margin-top: 10px; align-items: center; }
 .long-memory-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-height: 42vh; overflow-y: auto; }
 .long-memory-item { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; background: var(--surface-subtle, var(--bg)); display: flex; flex-direction: column; gap: 6px; }
 .long-memory-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }

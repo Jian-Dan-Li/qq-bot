@@ -160,7 +160,34 @@ async def prepare_reply(
                 task.argument,
                 limit=worker._config.long_memory_recall_limit,
             )
-            long_memory_block = LongTermMemoryStore.format_memory_block(recalled)
+            group_highlights = ()
+            if (
+                task.chat_type == "private"
+                and worker._config.long_memory_group_bridge_enabled
+                and task.sender_id in worker._config.allowed_private_qq
+            ):
+                active_bridge_groups = [
+                    gid
+                    for gid in worker._config.allowed_group_ids
+                    if (
+                        (pol := worker._settings.resolve_group_policy(gid, worker._config))
+                        and not pol.muted
+                        and pol.long_memory_enabled
+                    )
+                ]
+                if active_bridge_groups:
+                    group_highlights = tuple(
+                        worker._long_memory.recall_group_highlights_for_owner(
+                            task.account_id,
+                            task.argument,
+                            limit=2,
+                            allowed_group_ids=active_bridge_groups,
+                        )
+                    )
+            long_memory_block = LongTermMemoryStore.format_memory_block(
+                recalled,
+                group_highlights=group_highlights,
+            )
 
         effective_persona = (
             f"{persona}\n\n{long_memory_block}" if long_memory_block else persona

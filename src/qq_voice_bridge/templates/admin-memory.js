@@ -150,11 +150,18 @@ document.getElementById("clearAllMemoryBtn").addEventListener("click", () => {
 
 const longMemoryCountMeta = document.getElementById("longMemoryCountMeta");
 const longMemoryChatSelect = document.getElementById("longMemoryChatSelect");
+const longMemoryCategorySelect = document.getElementById("longMemoryCategorySelect");
 const longMemoryInput = document.getElementById("longMemoryInput");
 const addLongMemoryBtn = document.getElementById("addLongMemoryBtn");
 const refreshLongMemoryBtn = document.getElementById("refreshLongMemoryBtn");
 const longMemoryMsg = document.getElementById("longMemoryMsg");
 const longMemoryList = document.getElementById("longMemoryList");
+const LONG_MEMORY_CATEGORY_LABELS = {
+  fact: "事实",
+  member: "群友印象",
+  slang: "群梗",
+  moment: "群趣事",
+};
 let longMemoryBusy = false;
 let longMemorySummarySig = "";
 let longMemoryChatOptions = [];
@@ -162,9 +169,15 @@ let longMemoryFacts = [];
 
 function updateLongMemoryControls() {
   const ready = Boolean(authenticated && memoryAccount && !longMemoryBusy);
-  const hasChat = Boolean(longMemoryChatSelect.value);
+  const chatKey = String(longMemoryChatSelect.value || "");
+  const hasChat = Boolean(chatKey);
+  const isGroupChat = chatKey.startsWith("group:");
+  if (!isGroupChat) {
+    longMemoryCategorySelect.value = "fact";
+  }
   refreshLongMemoryBtn.disabled = !ready;
   longMemoryChatSelect.disabled = !ready || !longMemoryChatOptions.length;
+  longMemoryCategorySelect.disabled = !ready || !hasChat || !isGroupChat;
   longMemoryInput.disabled = !ready || !hasChat;
   addLongMemoryBtn.disabled = !ready || !hasChat;
   for (const btn of longMemoryList.querySelectorAll ? longMemoryList.querySelectorAll("button") : []) {
@@ -180,6 +193,7 @@ function clearLongMemoryUI() {
   longMemoryCountMeta.textContent = "0 条";
   longMemoryChatSelect.replaceChildren();
   longMemoryChatSelect.value = "";
+  longMemoryCategorySelect.value = "fact";
   longMemoryInput.value = "";
   longMemoryMsg.textContent = "";
   longMemoryList.replaceChildren(element("div", "meta", "暂无长期事实记忆"));
@@ -198,8 +212,14 @@ function renderLongMemoryFacts(facts) {
     const item = element("div", "long-memory-item");
     const head = element("div", "long-memory-head");
     const left = element("div", "row");
+    const scopeLabel = fact.scope === "public" ? "群公开" : "私密";
+    const catLabel = Object.hasOwn(LONG_MEMORY_CATEGORY_LABELS, fact.category)
+      ? LONG_MEMORY_CATEGORY_LABELS[fact.category]
+      : "事实";
     left.append(
       element("code", "", fact.chat_key),
+      element("span", "badge", scopeLabel),
+      element("span", "badge", catLabel),
       element("span", "badge" + (fact.source === "manual" ? " badge-ok" : ""), fact.source === "manual" ? "手动" : "自动"),
       element("span", "meta", shortTime(fact.updated_at)),
     );
@@ -305,9 +325,10 @@ async function addLongMemoryFact() {
   longMemoryMsg.className = "msg";
   longMemoryMsg.textContent = "正在保存长期记忆…";
   try {
+    const category = chatKey.startsWith("group:") ? (longMemoryCategorySelect.value || "fact") : "fact";
     const res = await adminFetch("/api/long-memory/add", {
       method: "POST",
-      body: JSON.stringify({ chat_key: chatKey, content }),
+      body: JSON.stringify({ chat_key: chatKey, content, category }),
     });
     if (generation !== authGeneration) return;
     const body = await res.json();
@@ -369,4 +390,5 @@ refreshLongMemoryBtn.addEventListener("click", () => {
   longMemoryMsg.textContent = "";
   loadLongMemoryFacts();
 });
+longMemoryChatSelect.addEventListener("change", () => updateLongMemoryControls());
 addLongMemoryBtn.addEventListener("click", () => addLongMemoryFact());

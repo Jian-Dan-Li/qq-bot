@@ -75,7 +75,8 @@ def build_spoken_system_prompt(
         cats = ", ".join(sticker_categories)
         sticker_rule = (
             f"\n5. 请在整段回复的最末尾必须附带一个最贴合当前语气的情绪标记 [EMO:分类名]"
-            f"（只能从 {cats} 中选一个，严禁把标记写进句子中间，也不要解释它）。"
+            f"（只能从 {cats} 中选一个，严禁把标记写进句子中间，也不要解释它）；"
+            "若当前只需用一个表情包就能传神接话（如纯接梗、无语、贴贴、晚安等），也可以只输出 [EMO:分类名] 不写文字。"
         )
     return (
         f"{base_persona}\n\n"
@@ -124,6 +125,89 @@ def build_bilingual_ja_system_prompt(
         "3. 群聊消息前面的方括号编号（如 [群友#1234]）仅用于区分不同发言人，不要复述或展开该编号，只针对冒号后面的实际发言内容回复。"
         f"{emo_rule}"
     )
+
+
+_URL_PRESENT_RE = re.compile(r"https?://", re.IGNORECASE)
+_SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n…]+(?:[。！？!?…]+[”’\"」』）)]*)?")
+_MAX_BUBBLE_INPUT_CHARS = 2000
+
+
+def _has_numbered_list_line(text: str) -> bool:
+    """Linear-time O(N) check for numbered list prefixes like '1. ' or '2、'."""
+    for raw_line in text.splitlines():
+        stripped = raw_line.lstrip(" \t")
+        idx = 0
+        while idx < len(stripped) and stripped[idx].isdigit():
+            idx += 1
+        if 1 <= idx <= 3 and idx < len(stripped) and stripped[idx] in ".、)":
+            if idx + 1 < len(stripped) and stripped[idx + 1] in " \t":
+                return True
+            if stripped[idx] == "、" and idx + 1 < len(stripped):
+                return True
+    return False
+
+
+def split_natural_bubbles(
+    text: str,
+    *,
+    max_parts: int = 3,
+    min_total_chars: int = 24,
+    min_part_chars: int = 6,
+) -> list[str]:
+    """Split a natural chat reply into 1..max_parts conversational bubbles safely."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    cap = max(1, min(4, int(max_parts)))
+    if cap == 1 or len(cleaned) < min_total_chars or len(cleaned) > _MAX_BUBBLE_INPUT_CHARS:
+        return [cleaned]
+    if _URL_PRESENT_RE.search(cleaned) or _has_numbered_list_line(cleaned):
+        return [cleaned]
+
+    raw_sentences: list[str] = []
+    for line in cleaned.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        matched = [m.group(0).strip() for m in _SENTENCE_SPLIT_RE.finditer(line) if m.group(0).strip()]
+        if matched:
+            raw_sentences.extend(matched)
+        else:
+            raw_sentences.append(line)
+
+    if len(raw_sentences) <= 1:
+        return [cleaned]
+
+    # Merge tiny trailing/leading fragments so no bubble feels broken.
+    merged: list[str] = []
+    for seg in raw_sentences:
+        if not merged:
+            merged.append(seg)
+            continue
+        if len(seg) < min_part_chars or len(merged[-1]) < min_part_chars:
+            sep = "" if (merged[-1][-1] in "。！？!?…，、；：,;:~～") else " "
+            merged[-1] = f"{merged[-1]}{sep}{seg}"
+        else:
+            merged.append(seg)
+
+    if len(merged) <= 1:
+        return [cleaned]
+
+    # Reduce to at most `cap` balanced bubbles by greedily merging the shortest adjacent pair.
+    while len(merged) > cap:
+        best_idx = 0
+        best_len = len(merged[0]) + len(merged[1])
+        for idx in range(1, len(merged) - 1):
+            pair_len = len(merged[idx]) + len(merged[idx + 1])
+            if pair_len < best_len:
+                best_len = pair_len
+                best_idx = idx
+        left = merged[best_idx]
+        right = merged[best_idx + 1]
+        sep = "" if (left[-1] in "。！？!?…，、；：,;:~～") else " "
+        merged[best_idx : best_idx + 2] = [f"{left}{sep}{right}"]
+
+    return [part for part in merged if part.strip()] or [cleaned]
 
 
 def sanitize_spoken_text(raw: str, max_chars: int) -> str:

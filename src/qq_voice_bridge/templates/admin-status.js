@@ -341,6 +341,8 @@ function renderStatus(data, syncForms) {
     probRange.value = String(pct);
     probLabel.textContent = pct + "%";
     voiceLangSelect.value = data.voice_language || "same";
+    lastSavedMultiBubble = Boolean(data.multi_bubble_enabled);
+    multiBubbleInput.checked = lastSavedMultiBubble;
   }
   if (!personaDirty) {
     personaInput.value = data.persona || "";

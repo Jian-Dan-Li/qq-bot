@@ -7,6 +7,7 @@ from dataclasses import asdict
 from aiohttp import web
 
 from ._group_policy import is_group_id
+from .long_memory import VALID_FACT_CATEGORIES
 from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError
 
 _VALID_CHAT_KEY_RE = re.compile(r"^(?:private|group):[0-9]{1,20}$", re.ASCII)
@@ -69,6 +70,11 @@ class SettingsHandlers:
         raw_vlang = body.get("voice_language")
         vlang = str(raw_vlang).strip() if raw_vlang is not None else None
 
+        raw_multi_bubble = body.get("multi_bubble_enabled")
+        if raw_multi_bubble is not None and not isinstance(raw_multi_bubble, bool):
+            return web.json_response({"error": "multi_bubble_enabled 必须是布尔值。"}, status=400)
+        multi_bubble: bool | None = raw_multi_bubble
+
         session = self._transport.session_state
         if not session.connected or not session.account_id:
             return web.json_response(
@@ -89,6 +95,7 @@ class SettingsHandlers:
                 active_account_id=session.account_id,
                 occasional_voice_prob=prob,
                 voice_language=vlang,
+                multi_bubble_enabled=multi_bubble,
             )
         except AccountMismatchError:
             return web.json_response({"error": "当前登录账号已变更，请刷新后再保存。"}, status=409)
@@ -100,6 +107,7 @@ class SettingsHandlers:
                 "version": version,
                 "occasional_voice_prob": self._settings.get_occasional_voice_prob(),
                 "voice_language": self._settings.get_voice_language(),
+                "multi_bubble_enabled": self._settings.get_multi_bubble_enabled(),
             }
         )
 
@@ -254,12 +262,18 @@ class SettingsHandlers:
         if self._worker.long_memory is None:
             return web.json_response({"error": "长期记忆未初始化。"}, status=503)
         body = await self._read_json_object(request, max_bytes=4096)
-        if body.keys() - {"chat_key", "content"}:
-            return web.json_response({"error": "仅支持 chat_key 与 content 字段。"}, status=400)
+        if body.keys() - {"chat_key", "content", "category"}:
+            return web.json_response({"error": "仅支持 chat_key、content 与 category 字段。"}, status=400)
         chat_key = body.get("chat_key")
         content = body.get("content")
+        raw_cat = body.get("category", "fact")
+        if not isinstance(raw_cat, str) or raw_cat.strip().lower() not in VALID_FACT_CATEGORIES:
+            return web.json_response({"error": "记忆分类必须是 fact、member、slang 或 moment。"}, status=400)
+        category = raw_cat.strip().lower()
         if not _is_valid_chat_key(chat_key):
             return web.json_response({"error": "请选择有效的会话标识（如 private:QQ号 或 group:群号）。"}, status=400)
+        if chat_key.strip().startswith("private:") and category != "fact":
+            return web.json_response({"error": "私聊长期记忆仅支持常规事实（fact）分类。"}, status=400)
         if not isinstance(content, str) or not content.strip() or len(content.strip()) > 160:
             return web.json_response({"error": "记忆内容不能为空且不超过 160 字。"}, status=400)
         fact = await asyncio.to_thread(
@@ -269,6 +283,7 @@ class SettingsHandlers:
             content.strip(),
             importance=0.9,
             source="manual",
+            category=category,
         )
         if fact is None:
             return web.json_response({"error": "记忆内容过短、无效或包含敏感信息，未保存。"}, status=400)

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
+from ._llm_prompts import split_natural_bubbles
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
 from .tts_client import SilentAudioError, remaining_generation_time
@@ -239,6 +240,121 @@ class WorkerDelivery:
         )
         return True
 
+    async def _deliver_text_bubbles(
+        self,
+        task: CommandTask,
+        text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        stage: str,
+        extra_detail: str = "",
+        allow_split: bool = False,
+    ) -> bool:
+        if (
+            not allow_split
+            or stage != "send_text"
+            or task.command not in {"chat", "ask"}
+            or not self._settings.get_multi_bubble_enabled()
+        ):
+            return await self._deliver_text(
+                task,
+                text,
+                mode,
+                mode_version,
+                start_ts,
+                stage=stage,
+                extra_detail=extra_detail,
+            )
+
+        bubbles = split_natural_bubbles(
+            text,
+            max_parts=self._config.multi_bubble_max_parts,
+        )
+        if len(bubbles) <= 1:
+            return await self._deliver_text(
+                task,
+                text,
+                mode,
+                mode_version,
+                start_ts,
+                stage=stage,
+                extra_detail=extra_detail,
+            )
+
+        at_user_id: str | None = None
+        if (
+            task.chat_type == "group"
+            and not task.is_chime_in
+            and self._crowd_checker is not None
+            and self._crowd_checker(task.target_id, task.sender_id, task.enqueued_monotonic)
+        ):
+            at_user_id = task.sender_id
+
+        sent_count = 0
+        total_chars = 0
+        delay_sec = max(0.0, float(self._config.multi_bubble_delay_sec))
+        for idx, bubble in enumerate(bubbles):
+            if idx > 0 and delay_sec > 0.0:
+                await asyncio.sleep(delay_sec)
+            sending = False
+            try:
+                async with self._delivery_window():
+                    valid, reason = self._is_task_still_valid(task, mode_version)
+                    if not valid:
+                        self._record_log(
+                            task,
+                            mode=mode,
+                            stage="pre_send_check",
+                            status="cancelled",
+                            start_ts=start_ts,
+                            detail=f"{reason}; sent_bubbles={sent_count}/{len(bubbles)}",
+                        )
+                        break
+                    sending = True
+                    if idx == 0 and at_user_id is not None:
+                        receipt = await self._transport.send_text(
+                            task.chat_type, task.target_id, bubble, at_user_id=at_user_id
+                        )
+                    else:
+                        receipt = await self._transport.send_text(
+                            task.chat_type, task.target_id, bubble
+                        )
+                    self._notify_sent_receipt(task, receipt, bubble)
+                    sent_count += 1
+                    total_chars += len(bubble)
+            except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
+                if isinstance(exc, DeliveryTimeout) and not sending:
+                    if sent_count > 0:
+                        self._record_reply(task)
+                    raise
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage=stage,
+                    status="failed" if isinstance(exc, OneBotSendError) else "send_uncertain",
+                    start_ts=start_ts,
+                    detail=f"bubble={idx + 1}/{len(bubbles)} {exc}",
+                )
+                break
+
+        if sent_count == 0:
+            return False
+        self._record_reply(task)
+        at_note = ",@sender" if at_user_id else ""
+        bubble_note = f",bubbles={sent_count}/{len(bubbles)}"
+        detail = f"chars={total_chars}{bubble_note}{at_note}" + (f" ({extra_detail})" if extra_detail else "")
+        self._record_log(
+            task,
+            mode=mode,
+            stage=stage,
+            status="ok",
+            start_ts=start_ts,
+            detail=detail,
+        )
+        return True
+
     def _sticker_cooldown_key_and_sec(self, task: CommandTask) -> tuple[str, float]:
         is_vip = (task.chat_type == "private") or (
             task.sender_id in self._config.effective_group_vip_qq()
@@ -269,12 +385,15 @@ class WorkerDelivery:
         mode: ReplyMode,
         mode_version: int,
         start_ts: float,
+        *,
+        force_prob: bool = False,
     ) -> bool:
         if not self._can_send_sticker_now(task):
             return False
-        prob = self._settings.get_sticker_prob()
-        if prob <= 0.0 or self._random() >= prob:
-            return False
+        if not force_prob:
+            prob = self._settings.get_sticker_prob()
+            if prob <= 0.0 or self._random() >= prob:
+                return False
         assert self._stickers is not None
         picked = self._stickers.pick_from_any(
             categories, task.chat_key, random_fn=self._random

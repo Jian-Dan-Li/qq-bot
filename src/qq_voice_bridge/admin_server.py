@@ -414,6 +414,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "current_mode": current_mode,
             "occasional_voice_prob": self._settings.get_occasional_voice_prob(),
             "voice_language": self._settings.get_voice_language(),
+            "multi_bubble_enabled": self._settings.get_multi_bubble_enabled(),
             "sticker_enabled": self._settings.get_sticker_enabled(),
             "sticker_prob": self._settings.get_sticker_prob(),
             "stickers": stickers,

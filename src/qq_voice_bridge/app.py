@@ -163,6 +163,7 @@ class BridgeApplication:
             default_voice_language=config.voice_language,
             default_sticker_enabled=config.sticker_enabled,
             default_sticker_prob=config.sticker_prob,
+            default_multi_bubble_enabled=config.multi_bubble_enabled,
         )
         self._stickers: StickerStore = StickerStore(config.stickers_dir)
         self._health_stats = HealthStats()
@@ -177,6 +178,7 @@ class BridgeApplication:
                 long_memory=self._long_memory,
                 health_stats=self._health_stats,
                 settings=self._settings,
+                summary_generator=self._llm.extract_long_term_facts,
             )
             if config.agy_enabled
             else None

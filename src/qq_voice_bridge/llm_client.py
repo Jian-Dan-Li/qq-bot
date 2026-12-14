@@ -227,6 +227,8 @@ class CloudLLMClient:
         without_tag, sticker = extract_sticker_tag(raw, sticker_categories)
         cleaned = sanitize_spoken_text(without_tag, self._config.max_reply_chars)
         if not cleaned:
+            if sticker and sticker_categories:
+                return "", sticker
             raise LLMError(f"{self._config.llm_provider} returned empty text.")
         return cleaned, sticker
 

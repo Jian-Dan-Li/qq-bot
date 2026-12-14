@@ -26,8 +26,8 @@ from .llm_client import (
 from .long_memory import (
     LongTermMemoryStore,
     build_fact_extraction_prompts,
-    extract_rule_facts,
-    parse_extracted_facts,
+    extract_scoped_rule_facts,
+    parse_extracted_scoped_facts,
 )
 from .memory import ConversationMemoryStore
 from .models import ChatType, CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
@@ -545,11 +545,14 @@ class BridgeWorker(WorkerDelivery):
             return
 
         delivered_any = False
+        sticker_only_turn = bool(
+            send_text and not send_voice and not reply.text and reply.chosen_sticker
+        )
 
         # 2. Deliver text first when mode includes text (text / both / text_mostly)
-        if send_text:
+        if send_text and not sticker_only_turn:
             delivery_start = time.monotonic()
-            text_ok = await self._deliver_text(
+            text_ok = await self._deliver_text_bubbles(
                 task,
                 reply.text,
                 mode,
@@ -557,6 +560,7 @@ class BridgeWorker(WorkerDelivery):
                 start_ts,
                 stage="send_text",
                 extra_detail=f"voice={voice_reason}" if mode == "text_mostly" else "",
+                allow_split=(not send_voice),
             )
             deadline = generation_deadline.get()
             if deadline is not None:
@@ -595,6 +599,27 @@ class BridgeWorker(WorkerDelivery):
                         task, reply.text, mode, mode_version, start_ts,
                         stage="send_text", extra_detail="silent_tts_fallback",
                     )
+        elif sticker_only_turn and reply.chosen_sticker:
+            sticker_ok = await self._maybe_deliver_sticker(
+                task,
+                (reply.chosen_sticker,),
+                mode,
+                mode_version,
+                start_ts,
+                force_prob=True,
+            )
+            if sticker_ok:
+                self._record_reply(task)
+                delivered_any = True
+            else:
+                self._record_log(
+                    task,
+                    mode=mode,
+                    stage="send_sticker",
+                    status="skipped",
+                    start_ts=start_ts,
+                    detail=f"sticker_only_unavailable cat={reply.chosen_sticker}",
+                )
         elif delivered_any and reply.sticker_categories:
             target_cats = (
                 (reply.chosen_sticker,)
@@ -611,11 +636,16 @@ class BridgeWorker(WorkerDelivery):
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
         if delivered_any and reply.memory_user_text:
+            assistant_memory_text = (
+                reply.text
+                if reply.text
+                else f"[表情包:{reply.chosen_sticker}]"
+            )
             self._memory.append_turn(
                 task.account_id,
                 task.chat_key,
                 reply.memory_user_text,
-                reply.text,
+                assistant_memory_text,
                 expected_generation=memory_generation,
             )
             self._maybe_update_long_memory(task, reply.memory_user_text, memory_generation)
@@ -640,8 +670,10 @@ class BridgeWorker(WorkerDelivery):
             return
         if memory_generation != self._memory.get_clear_generation(task.account_id, task.chat_key):
             return
-        # 1. Zero-token rule extraction
-        for fact_text, importance in extract_rule_facts(user_text):
+        # 1. Zero-token rule extraction (scoped: private->owner/fact, group->public/member|slang)
+        for fact_text, importance, category in extract_scoped_rule_facts(
+            user_text, chat_type=task.chat_type, speaker_id=task.sender_id
+        ):
             self._long_memory.add_fact(
                 task.account_id,
                 task.chat_key,
@@ -649,6 +681,7 @@ class BridgeWorker(WorkerDelivery):
                 speaker_id=task.sender_id,
                 importance=importance,
                 source="auto",
+                category=category,
             )
         # 2. Periodic async LLM extraction every 4 turns (non-blocking, bounded)
         scope = (task.account_id, task.chat_key)
@@ -672,6 +705,7 @@ class BridgeWorker(WorkerDelivery):
                     history_snapshot,
                     memory_generation,
                     long_memory_generation,
+                    chat_type=task.chat_type,
                 ),
                 name=f"long-memory-extract:{task.chat_key}",
             )
@@ -686,15 +720,20 @@ class BridgeWorker(WorkerDelivery):
         turns: list,
         expected_generation: tuple[int, int, int],
         expected_long_generation: tuple[int, int, int] | None = None,
+        *,
+        chat_type: str | None = None,
     ) -> None:
         if self._long_memory is None or self._stop_event.is_set():
             return
+        eff_chat_type = chat_type or ("group" if chat_key.startswith("group:") else "private")
         if expected_long_generation is None:
             expected_long_generation = self._long_memory.get_clear_generation(account_id, chat_key)
         existing = [
             f.content for f in self._long_memory.list_facts(account_id, chat_key=chat_key, limit=15)
         ]
-        sys_prompt, user_prompt = build_fact_extraction_prompts(turns, existing)
+        sys_prompt, user_prompt = build_fact_extraction_prompts(
+            turns, existing, chat_type=eff_chat_type
+        )
         if not sys_prompt or not user_prompt:
             return
         try:
@@ -709,7 +748,7 @@ class BridgeWorker(WorkerDelivery):
             return
         if expected_long_generation != self._long_memory.get_clear_generation(account_id, chat_key):
             return
-        for fact_text, importance in parse_extracted_facts(raw):
+        for fact_text, importance, category in parse_extracted_scoped_facts(raw):
             self._long_memory.add_fact(
                 account_id,
                 chat_key,
@@ -717,4 +756,5 @@ class BridgeWorker(WorkerDelivery):
                 speaker_id=speaker_id,
                 importance=importance,
                 source="auto",
+                category=category,
             )

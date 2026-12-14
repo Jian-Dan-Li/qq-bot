@@ -100,6 +100,7 @@ class AccountSettingsStore:
         default_voice_language: str = DEFAULT_VOICE_LANGUAGE,
         default_sticker_enabled: bool = True,
         default_sticker_prob: float = 0.25,
+        default_multi_bubble_enabled: bool = False,
         allowed_private_qq: frozenset[str] | None = None,
     ) -> None:
         self._path = settings_path
@@ -120,6 +121,8 @@ class AccountSettingsStore:
         )
         self._sticker_enabled: bool = default_sticker_enabled
         self._sticker_prob: float = default_sticker_prob
+        self._default_multi_bubble_enabled: bool = bool(default_multi_bubble_enabled)
+        self._multi_bubble_override: bool | None = None
         self._agy_model: str = ""
         self._load()
 
@@ -228,6 +231,12 @@ class AccountSettingsStore:
                 and 0.0 <= saved_stk_prob <= 1.0
             ):
                 self._sticker_prob = round(float(saved_stk_prob), 3)
+
+            saved_multi_bubble = raw.get("multi_bubble_enabled")
+            if isinstance(saved_multi_bubble, bool):
+                self._multi_bubble_override = saved_multi_bubble
+            else:
+                self._multi_bubble_override = None
 
             if "agy_model" in raw:
                 try:
@@ -394,6 +403,12 @@ class AccountSettingsStore:
         with self._lock:
             return self._sticker_prob
 
+    def get_multi_bubble_enabled(self) -> bool:
+        with self._lock:
+            if self._multi_bubble_override is None:
+                return self._default_multi_bubble_enabled
+            return self._multi_bubble_override
+
     def snapshot(self) -> dict[str, ReplyMode]:
         with self._lock:
             return dict(self._account_modes)
@@ -406,6 +421,7 @@ class AccountSettingsStore:
         active_account_id: str | None = None,
         occasional_voice_prob: float | None = None,
         voice_language: str | None = None,
+        multi_bubble_enabled: bool | None = None,
     ) -> tuple[ReplyMode, int]:
         key = str(account_id).strip()
         if not key:
@@ -428,6 +444,9 @@ class AccountSettingsStore:
         else:
             vlang = None
 
+        if multi_bubble_enabled is not None and not isinstance(multi_bubble_enabled, bool):
+            raise ValueError("multi_bubble_enabled must be a boolean.")
+
         with self._lock:
             if active_account_id is not None and str(active_account_id).strip() != key:
                 raise AccountMismatchError(
@@ -443,6 +462,11 @@ class AccountSettingsStore:
             candidate_vlang = (
                 self._voice_language if vlang is None else cast(VoiceLanguage, vlang)
             )
+            candidate_multi_bubble = (
+                self._multi_bubble_override
+                if multi_bubble_enabled is None
+                else multi_bubble_enabled
+            )
 
             # Atomic persistence BEFORE updating in-memory state.
             self._write_atomic(
@@ -450,12 +474,14 @@ class AccountSettingsStore:
                     account_modes=candidate_modes,
                     occasional_voice_prob=candidate_prob,
                     voice_language=candidate_vlang,
+                    multi_bubble_enabled=candidate_multi_bubble,
                 )
             )
 
             self._account_modes = candidate_modes
             self._occasional_voice_prob = candidate_prob
             self._voice_language = candidate_vlang
+            self._multi_bubble_override = candidate_multi_bubble
             new_version = self._mode_versions.get(key, 0) + 1
             self._mode_versions[key] = new_version
             return cast(ReplyMode, mode), new_version
@@ -573,6 +599,7 @@ class AccountSettingsStore:
         voice_language: VoiceLanguage | None = None,
         sticker_enabled: bool | None = None,
         sticker_prob: float | None = None,
+        multi_bubble_enabled: bool | None = None,
         group_policies: dict[str, dict[str, Any]] | None = None,
         tts_tuning: dict[str, Any] | None = None,
         persona_presets: dict[str, str] | None = None,
@@ -582,6 +609,9 @@ class AccountSettingsStore:
             occasional_voice_prob = self._occasional_voice_prob
         eff_enabled = self._sticker_enabled if sticker_enabled is None else sticker_enabled
         eff_prob = self._sticker_prob if sticker_prob is None else sticker_prob
+        eff_multi_bubble = (
+            self._multi_bubble_override if multi_bubble_enabled is None else multi_bubble_enabled
+        )
         policies = self._group_policies if group_policies is None else group_policies
         tuning = self._tts_tuning if tts_tuning is None else tts_tuning
         presets = self._persona_presets if persona_presets is None else persona_presets
@@ -593,6 +623,7 @@ class AccountSettingsStore:
             "sticker_enabled": eff_enabled,
             "sticker_prob": round(eff_prob, 3),
             "persona": self._persona if persona is None else persona,
+            **({"multi_bubble_enabled": eff_multi_bubble} if eff_multi_bubble is not None else {}),
             **({"agy_model": eff_agy_model} if eff_agy_model else {}),
             **({"tts_tuning": tuning} if tuning else {}),
             **({"persona_presets": presets} if presets else {}),

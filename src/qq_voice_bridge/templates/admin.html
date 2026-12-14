@@ -161,6 +161,10 @@
                 <option value="ja">中文文字 + 日语语音</option>
               </select>
             </div>
+            <label class="inline-field">
+              <input type="checkbox" id="multiBubbleInput" />
+              <span>纯文字自动拆多条气泡</span>
+            </label>
           </div>
           <button id="saveModeBtn" type="button">
             <i data-icon="check" class="icon-sm"></i>
@@ -419,6 +423,12 @@
           <p class="meta">跨天跨会话自动检索的客观事实（私聊默认开启，核心小群可在分群策略中开启）。</p>
           <div class="long-memory-form">
             <select id="longMemoryChatSelect" aria-label="长期记忆会话" disabled></select>
+            <select id="longMemoryCategorySelect" aria-label="长期记忆分类" disabled>
+              <option value="fact">常规事实</option>
+              <option value="member">群友印象</option>
+              <option value="slang">群梗黑话</option>
+              <option value="moment">群聊趣事</option>
+            </select>
             <input type="text" id="longMemoryInput" maxlength="160" placeholder="手动添加一条要记住的事实（最多 160 字）" disabled />
             <button class="secondary small" id="addLongMemoryBtn" type="button" disabled>添加记忆</button>
           </div>

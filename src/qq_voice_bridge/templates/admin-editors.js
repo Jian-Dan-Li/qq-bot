@@ -235,6 +235,7 @@ document.getElementById("saveModeBtn").addEventListener("click", async () => {
         mode: desiredMode,
         occasional_voice_prob: prob,
         voice_language: voiceLangSelect.value,
+        multi_bubble_enabled: Boolean(multiBubbleInput.checked),
       }),
     });
     if (generation !== authGeneration) return;
@@ -242,17 +243,20 @@ document.getElementById("saveModeBtn").addEventListener("click", async () => {
     if (generation !== authGeneration) return;
     if (!res.ok) {
       selectModeUI(lastSavedMode);
+      multiBubbleInput.checked = lastSavedMultiBubble;
       msgEl.className = "msg err";
       msgEl.textContent = `保存失败 (${res.status})：${body.error || "未知错误"}`;
       return;
     }
     lastSavedMode = body.mode;
+    lastSavedMultiBubble = Boolean(body.multi_bubble_enabled);
     msgEl.className = "msg ok";
     msgEl.textContent = `已保存账号 ${body.account_id} 为 ${MODE_LABELS[body.mode] || body.mode}（v${body.version}）`;
     await loadStatus(true);
   } catch (err) {
     if (generation !== authGeneration) return;
     selectModeUI(lastSavedMode);
+    multiBubbleInput.checked = lastSavedMultiBubble;
     msgEl.className = "msg err";
     msgEl.textContent = "请求异常：" + err;
   }
