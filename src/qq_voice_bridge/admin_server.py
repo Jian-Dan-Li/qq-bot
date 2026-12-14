@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from dataclasses import asdict
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Awaitable, Callable
@@ -202,6 +203,8 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_post("/api/long-memory/delete", self._handle_delete_long_memory)
         app.router.add_post("/api/long-memory/clear", self._handle_clear_long_memory)
         app.router.add_post("/api/agy/reset-session", self._handle_reset_agy_session)
+        app.router.add_post("/api/agy/model", self._handle_set_agy_model)
+        app.router.add_post("/api/agy/reset-circuit", self._handle_reset_agy_circuit)
         app.router.add_post("/api/stickers/settings", self._handle_set_sticker_settings)
         app.router.add_post("/api/stickers/upload", self._handle_upload_stickers)
         app.router.add_get("/api/stickers/{category}/{filename}", self._handle_get_sticker_file)
@@ -358,8 +361,12 @@ class AdminServer(SettingsHandlers, StickerHandlers):
                 "account_id": state.account_id, "pending_count": self._worker.pending_count,
                 "busy": self._worker.is_busy,
             }
+            diag_config = replace(
+                self._config,
+                agy_model=self._settings.get_agy_model(self._config.agy_model),
+            )
             results = await run_diagnostics(
-                self._config, onebot, include_llm=include_llm, include_tts=include_tts,
+                diag_config, onebot, include_llm=include_llm, include_tts=include_tts,
                 demo_mode=self._demo_simulate is not None,
             )
             return web.json_response(results)
@@ -425,7 +432,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "llm_provider": self._config.llm_provider,
             "llm_model": self._config.llm_model,
             "agy_enabled": self._config.agy_enabled,
-            "agy_model": self._config.agy_model,
+            "agy_model": self._settings.get_agy_model(self._config.agy_model),
+            "agy_model_default": self._config.agy_model,
+            "agy_model_override": self._settings.get_agy_model_override(),
+            "agy_circuit": self._worker.agy_circuit_status(),
             "agy_private_enabled": self._config.agy_private_enabled,
             "agy_allow_web_search": self._config.agy_allow_web_search,
             "long_memory_enabled": self._config.long_memory_enabled,

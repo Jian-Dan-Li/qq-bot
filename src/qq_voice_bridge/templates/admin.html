@@ -170,6 +170,36 @@
         <div class="msg" id="saveMsg"></div>
       </section>
 
+      <section class="card hidden" id="sec-agy" aria-labelledby="agyTitle">
+        <div class="card-head">
+          <h2 id="agyTitle"><i data-icon="cpu" class="icon-md"></i>Antigravity 模型热切换</h2>
+          <span class="badge" id="agyCircuitBadge">运行正常</span>
+        </div>
+        <div class="editor-grid">
+          <label>模型预设
+            <select id="agyModelPreset">
+              <option value="">跟随 .env 默认</option>
+              <option value="gemini-4-hydrogen-medium">gemini-4-hydrogen-medium（兼顾智力与配额）</option>
+              <option value="gemini-4-hydrogen-low">gemini-4-hydrogen-low（极速省额度）</option>
+              <option value="gemini-4-neon-low">gemini-4-neon-low（高智商低思考）</option>
+              <option value="gemini-4-neon-medium">gemini-4-neon-medium（深度思考）</option>
+              <option value="gemini-4-hydrogen-high">gemini-4-hydrogen-high（轻量高思考）</option>
+              <option value="__custom__">自定义模型名...</option>
+            </select>
+          </label>
+          <label>自定义 / 当前模型
+            <input type="text" id="agyModelCustom" maxlength="128" placeholder="例如 gemini-4-hydrogen-medium" />
+          </label>
+        </div>
+        <p class="meta" id="agyModelHint">切换后无需重启服务，下一轮对话自动按新模型开启会话并重置熔断状态。</p>
+        <div class="row">
+          <button type="button" id="agyModelSaveBtn" disabled>保存热切换</button>
+          <button class="secondary" type="button" id="agyModelResetBtn" disabled>恢复默认</button>
+          <button class="secondary small" type="button" id="agyCircuitResetBtn" disabled>解除熔断</button>
+        </div>
+        <div class="msg" id="agyModelMsg" role="status"></div>
+      </section>
+
       <section class="card" id="sec-tts" aria-labelledby="ttsTitle">
         <div class="card-head">
           <h2 id="ttsTitle"><i data-icon="radio" class="icon-md"></i>TTS 试听与调参</h2>

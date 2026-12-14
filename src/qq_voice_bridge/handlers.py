@@ -27,12 +27,14 @@ from ._message_content import (
     _extract_sender_id,
     _extract_sender_name,
     detect_voice_intent,
+    extract_forward_ids,
     extract_message_content,
     extract_message_parts,
     extract_text_and_mentions,
     parse_command,
 )
 from ._poke_notice import POKE_REPLIES, POKE_SPAM_WARNINGS
+from ._rich_message import FetchForwardCallback, resolve_forward_context
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +101,7 @@ class MessageHandler:
         on_skip: SkipLogCallback | None = None,
         fetch_message: FetchMessageCallback | None = None,
         fetch_group_history: FetchGroupHistoryCallback | None = None,
+        fetch_forward_msg: FetchForwardCallback | None = None,
         wall_clock_fn: Callable[[], float] | None = None,
         settings: AccountSettingsStore | None = None,
     ) -> None:
@@ -112,6 +115,7 @@ class MessageHandler:
         self._on_skip = on_skip
         self._fetch_message = fetch_message
         self._fetch_group_history = fetch_group_history
+        self._fetch_forward_msg = fetch_forward_msg
 
         self._chat_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
         self._summary_pending: set[str] = set()
@@ -133,6 +137,7 @@ class MessageHandler:
         self._poke_warned_in_cooldown: dict[str, bool] = {}
         self._poke_back_last_trigger: dict[str, float] = {}
         self._poke_last_reply: dict[str, str] = {}
+        self._group_ban_until: dict[tuple[str, str], float] = {}
 
     def record_bot_message_id(
         self,
@@ -147,10 +152,28 @@ class MessageHandler:
             self, message_id, text, account_id=account_id, chat_type=chat_type, target_id=target_id
         )
 
+    def group_ban_remaining_sec(self, group_id: str, now: float | None = None) -> float:
+        cur = self._clock() if now is None else now
+        max_remaining = 0.0
+        for scope in ("self", "all"):
+            key = (group_id, scope)
+            until = self._group_ban_until.get(key)
+            if until is None:
+                continue
+            remaining = until - cur
+            if remaining <= 0:
+                self._group_ban_until.pop(key, None)
+            elif remaining > max_remaining:
+                max_remaining = remaining
+        return max_remaining
+
+    def is_group_banned(self, group_id: str, now: float | None = None) -> bool:
+        return self.group_ban_remaining_sec(group_id, now) > 0.0
+
     def _group_quote_lookup_allowed(
         self, group_id: str, sender_id: str, text: str, now: float, policy: GroupPolicy
     ) -> bool:
-        if policy.muted:
+        if policy.muted or self.is_group_banned(group_id, now):
             return False
         command = parse_command(text, natural_chat=False)
         if command and command[0] == "summary" and policy.summary_enabled:
@@ -175,6 +198,20 @@ class MessageHandler:
         logger.info("Group muted: group=%s %s", group_id, detail)
         if self._on_skip is not None:
             self._on_skip(account_id, f"group:{group_id}", "group_muted", detail)
+
+    def _record_group_banned(
+        self, account_id: str, group_id: str, sender_id: str, remaining_sec: float
+    ) -> None:
+        detail = f"sender={sender_id} remaining={remaining_sec:.0f}s"
+        logger.info("Group banned backoff: group=%s %s", group_id, detail)
+        if self._on_skip is not None:
+            self._on_skip(account_id, f"group:{group_id}", "group_banned", detail)
+
+    def _record_group_at_all(self, account_id: str, group_id: str, sender_id: str) -> None:
+        detail = f"sender={sender_id}"
+        logger.info("Group @all notice skipped: group=%s %s", group_id, detail)
+        if self._on_skip is not None:
+            self._on_skip(account_id, f"group:{group_id}", "group_at_all", detail)
 
     def _record_group_speaker(self, group_id: str, sender_id: str, now: float) -> None:
         _group_message._record_group_speaker(self, group_id, sender_id, now)
@@ -261,14 +298,28 @@ class MessageHandler:
             max_images=self._config.vision_max_images,
         )
         policy = self._resolve_group_policy(target_id) if chat_type == "group" else None
-        allow_lookup = policy is None or not reply_ids or self._group_quote_lookup_allowed(
-            target_id, sender_id, plain_text, self._clock(), policy
+        now = self._clock()
+        forward_ids = extract_forward_ids(raw_msg_segments)
+        allow_lookup = policy is None or (not reply_ids and not forward_ids) or self._group_quote_lookup_allowed(
+            target_id, sender_id, plain_text, now, policy
         )
         is_reply_to_bot, quoted_sender_id, quoted_context, quoted_image_urls = (
             await _message_content._resolve_quoted(
                 self, reply_ids, account_id, chat_type, target_id, allow_lookup=allow_lookup
             )
         )
+        is_direct_for_forward = (
+            chat_type == "private"
+            or account_id in mentions
+            or is_reply_to_bot
+        )
+        forward_context = ""
+        if forward_ids and is_direct_for_forward and allow_lookup:
+            forward_context = await resolve_forward_context(forward_ids, self._fetch_forward_msg)
+        if forward_context:
+            quoted_context = (
+                f"{quoted_context}\n{forward_context}" if quoted_context else forward_context
+            )
         rich_text, _, _, _ = extract_message_content(
             raw_msg_segments,
             self_id=account_id,
@@ -283,16 +334,20 @@ class MessageHandler:
             ]
         )
 
-        # Cache every incoming message (including pure-image messages!) so later quotes find it in 0ms
-        if message_id and (rich_text or own_image_urls):
+        # Cache every incoming message (including pure-image/forward messages!) so later quotes find it in 0ms
+        cache_preview = rich_text or forward_context
+        if message_id and (cache_preview or own_image_urls):
             key = _message_content._message_cache_key(account_id, chat_type, target_id, message_id)
-            _message_content._cache_seen_message(self, key, sender_id, rich_text, own_image_urls)
+            _message_content._cache_seen_message(self, key, sender_id, cache_preview, own_image_urls)
 
         is_quote_only_mention = bool(
             not rich_text and chat_type == "group" and reply_ids and account_id in mentions
         )
         is_private_image_only = bool(
             not rich_text and chat_type == "private" and combined_images and self._config.vision_enabled
+        )
+        is_private_forward_only = bool(
+            not rich_text and chat_type == "private" and forward_context
         )
         is_group_image_mention = bool(
             not rich_text
@@ -301,9 +356,19 @@ class MessageHandler:
             and combined_images
             and self._config.vision_enabled
         )
+        is_group_forward_mention = bool(
+            not rich_text
+            and chat_type == "group"
+            and (account_id in mentions or is_reply_to_bot)
+            and forward_context
+        )
         if not rich_text and not (
-            is_quote_only_mention or is_private_image_only or is_group_image_mention
-            or (policy is not None and policy.muted)
+            is_quote_only_mention
+            or is_private_image_only
+            or is_private_forward_only
+            or is_group_image_mention
+            or is_group_forward_mention
+            or (policy is not None and (policy.muted or self.is_group_banned(target_id, now)))
         ):
             if chat_type == "group":
                 self._group_repeat_state.pop(target_id, None)
@@ -316,7 +381,10 @@ class MessageHandler:
             if not rich_text:
                 if not self._config.natural_chat_enabled:
                     return False
-                command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
+                if forward_context:
+                    command, argument = ("chat", "请看看我转发的这段聊天记录，自然评价或回应一下。")
+                else:
+                    command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
             else:
                 parsed = parse_command(rich_text, natural_chat=self._config.natural_chat_enabled)
                 if parsed is None:

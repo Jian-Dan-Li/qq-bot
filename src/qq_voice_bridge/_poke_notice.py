@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -11,6 +12,9 @@ if TYPE_CHECKING:
     from .handlers import MessageHandler
 
 logger = logging.getLogger(f"{__package__}.handlers")
+
+DEFAULT_GROUP_BAN_SEC = 12 * 3600.0
+MAX_GROUP_BAN_SEC = 30 * 86400.0
 
 
 POKE_REPLIES: tuple[str, ...] = (
@@ -54,6 +58,66 @@ def _pick_poke_reply(handler: MessageHandler, chat_key: str, pool: tuple[str, ..
     return chosen
 
 
+def _parse_ban_duration_sec(raw: Any) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            return 0.0
+    else:
+        return 0.0
+    if not math.isfinite(val) or val <= 0:
+        return 0.0
+    return min(val, MAX_GROUP_BAN_SEC)
+
+
+def _handle_group_ban_notice(
+    handler: MessageHandler,
+    event: dict[str, Any],
+    session: SessionState,
+) -> bool:
+    account_id = str(session.account_id or "").strip()
+    if not account_id or not session.connection_id:
+        return False
+    event_self_id = str(event.get("self_id", account_id)).strip()
+    if event_self_id and event_self_id != account_id:
+        return False
+
+    group_id = str(event.get("group_id") or "").strip()
+    if not group_id or group_id not in handler._config.allowed_group_ids:
+        return False
+
+    raw_user = event.get("user_id")
+    target_user_id = str(raw_user).strip() if raw_user is not None else ""
+    if target_user_id not in {account_id, "0"}:
+        return False
+
+    scope = "all" if target_user_id == "0" else "self"
+    sub_type = str(event.get("sub_type", "")).strip().lower()
+    duration_sec = _parse_ban_duration_sec(event.get("duration"))
+    is_lift = sub_type == "lift_ban" or (sub_type != "ban" and duration_sec <= 0)
+
+    if is_lift:
+        handler._group_ban_until.pop((group_id, scope), None)
+        logger.info("Group ban lifted: group=%s scope=%s", group_id, scope)
+        return True
+
+    effective_sec = duration_sec if duration_sec > 0 else DEFAULT_GROUP_BAN_SEC
+    handler._group_ban_until[(group_id, scope)] = handler._clock() + effective_sec
+    handler._group_repeat_state.pop(group_id, None)
+    logger.info(
+        "Group ban backoff enabled: group=%s scope=%s duration=%.0fs",
+        group_id,
+        scope,
+        effective_sec,
+    )
+    return True
+
+
 async def _handle_notice_event(
     handler: MessageHandler,
     event: dict[str, Any],
@@ -61,7 +125,10 @@ async def _handle_notice_event(
     *,
     get_reply_pool: Callable[[bool], tuple[str, ...]],
 ) -> bool:
-    if str(event.get("notice_type", "")).strip().lower() != "notify":
+    notice_type = str(event.get("notice_type", "")).strip().lower()
+    if notice_type == "group_ban":
+        return _handle_group_ban_notice(handler, event, session)
+    if notice_type != "notify":
         return False
     if str(event.get("sub_type", "")).strip().lower() != "poke":
         return False
@@ -95,6 +162,10 @@ async def _handle_notice_event(
         policy = handler._resolve_group_policy(group_id)
         if policy.muted:
             handler._record_group_muted(account_id, group_id, sender_id)
+            return False
+        ban_remaining = handler.group_ban_remaining_sec(group_id)
+        if ban_remaining > 0:
+            handler._record_group_banned(account_id, group_id, sender_id, ban_remaining)
             return False
         if not policy.poke_enabled:
             return False

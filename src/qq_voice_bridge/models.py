@@ -7,7 +7,22 @@ from typing import Literal
 ReplyMode = Literal["text", "voice", "both", "text_mostly"]
 VoiceLanguage = Literal["same", "ja"]
 ChatType = Literal["private", "group"]
-CommandName = Literal["chat", "ping", "say", "ask", "clear", "poke", "summary", "repeat", "digest"]
+CommandName = Literal[
+    "chat",
+    "ping",
+    "say",
+    "ask",
+    "clear",
+    "poke",
+    "summary",
+    "repeat",
+    "digest",
+    "role",
+    "silent",
+    "active",
+    "status",
+    "model",
+]
 
 
 def utc_now_iso() -> str:

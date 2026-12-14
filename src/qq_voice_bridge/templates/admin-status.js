@@ -96,6 +96,203 @@ diagnosticsBtn.addEventListener("click", async () => {
   }
 });
 
+const AGY_PRESET_MODELS = new Set([
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-low",
+  "gemini-4-neon-low",
+  "gemini-4-neon-medium",
+  "gemini-4-hydrogen-high",
+]);
+let agyEnabledState = false;
+let agyCircuitOpen = false;
+let agyBusy = false;
+let agyModelDirty = false;
+let agyModelDefault = "";
+let agyModelOverride = "";
+const AGY_DEFAULT_HINT = "切换后无需重启服务，下一轮对话自动按新模型开启会话并重置熔断状态。";
+
+const agyCard = document.getElementById("sec-agy");
+const agyCircuitBadge = document.getElementById("agyCircuitBadge");
+const agyModelPreset = document.getElementById("agyModelPreset");
+const agyModelCustom = document.getElementById("agyModelCustom");
+const agyModelHint = document.getElementById("agyModelHint");
+const agyModelSaveBtn = document.getElementById("agyModelSaveBtn");
+const agyModelResetBtn = document.getElementById("agyModelResetBtn");
+const agyCircuitResetBtn = document.getElementById("agyCircuitResetBtn");
+const agyModelMsg = document.getElementById("agyModelMsg");
+
+function updateAgyControls() {
+  const canEdit = authenticated && agyEnabledState && !agyBusy;
+  agyModelPreset.disabled = !canEdit;
+  agyModelCustom.disabled = !canEdit;
+  agyModelSaveBtn.disabled = !canEdit;
+  agyModelResetBtn.disabled = !canEdit;
+  agyCircuitResetBtn.disabled = !canEdit || !agyCircuitOpen;
+}
+
+function clearAgyControls() {
+  agyEnabledState = false;
+  agyCircuitOpen = false;
+  agyBusy = false;
+  agyModelDirty = false;
+  agyModelDefault = "";
+  agyModelOverride = "";
+  agyCard.classList.add("hidden");
+  agyModelPreset.value = "";
+  agyModelCustom.value = "";
+  agyModelHint.textContent = AGY_DEFAULT_HINT;
+  agyCircuitBadge.className = "badge";
+  agyCircuitBadge.textContent = "运行正常";
+  agyModelMsg.textContent = "";
+  updateAgyControls();
+}
+
+function renderAgyControls(data, syncForms) {
+  agyEnabledState = Boolean(data.agy_enabled);
+  agyCard.classList.toggle("hidden", !agyEnabledState);
+  if (!agyEnabledState) {
+    agyCircuitOpen = false;
+    updateAgyControls();
+    return;
+  }
+  const circuit = data.agy_circuit || {};
+  agyCircuitOpen = Boolean(circuit.open);
+  if (agyCircuitOpen) {
+    const why = circuit.reason === "rate_limited" ? "限流退避" : "连续失败退避";
+    agyCircuitBadge.className = "badge badge-warn";
+    agyCircuitBadge.textContent = `${why} · 剩 ${circuit.remaining_sec || 0}s`;
+  } else {
+    agyCircuitBadge.className = "badge badge-ok";
+    agyCircuitBadge.textContent = "运行正常";
+  }
+
+  agyModelDefault = data.agy_model_default || data.agy_model || "";
+  agyModelOverride = data.agy_model_override || "";
+  const override = agyModelOverride;
+  agyModelHint.textContent = override
+    ? `当前热覆盖：${override}（.env 默认：${agyModelDefault || "-"}），切换后下轮对话生效。`
+    : `当前跟随 .env 默认（${agyModelDefault || "-"}），切换后无需重启即可热生效。`;
+
+  if (syncForms || !agyModelDirty) {
+    if (!override) {
+      agyModelPreset.value = "";
+      agyModelCustom.value = "";
+    } else if (AGY_PRESET_MODELS.has(override)) {
+      agyModelPreset.value = override;
+      agyModelCustom.value = override;
+    } else {
+      agyModelPreset.value = "__custom__";
+      agyModelCustom.value = override;
+    }
+    agyModelDirty = false;
+  }
+  updateAgyControls();
+}
+
+agyModelPreset.addEventListener("change", () => {
+  agyModelDirty = true;
+  if (agyModelPreset.value === "__custom__") {
+    return;
+  }
+  agyModelCustom.value = agyModelPreset.value;
+});
+
+agyModelCustom.addEventListener("input", () => {
+  agyModelDirty = true;
+  const val = agyModelCustom.value.trim();
+  if (!val) {
+    agyModelPreset.value = "";
+  } else if (AGY_PRESET_MODELS.has(val)) {
+    agyModelPreset.value = val;
+  } else {
+    agyModelPreset.value = "__custom__";
+  }
+});
+
+async function submitAgyModel(payload, successLabel) {
+  if (!authenticated || !agyEnabledState || agyBusy) return;
+  const generation = authGeneration;
+  agyBusy = true;
+  updateAgyControls();
+  agyModelMsg.className = "msg";
+  agyModelMsg.textContent = "正在保存模型配置...";
+  try {
+    const res = await adminFetch("/api/agy/model", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (generation !== authGeneration) return;
+    const body = await res.json();
+    if (generation !== authGeneration) return;
+    if (!res.ok) {
+      agyModelMsg.className = "msg err";
+      agyModelMsg.textContent = `保存失败：${body.error || "未知错误"}`;
+      return;
+    }
+    agyModelDirty = false;
+    agyModelMsg.className = "msg ok";
+    agyModelMsg.textContent = `${successLabel}：${body.agy_model || "-"}`;
+    renderAgyControls({ ...body, agy_enabled: true }, true);
+    loadStatus(false);
+  } catch (error) {
+    if (generation !== authGeneration) return;
+    agyModelMsg.className = "msg err";
+    agyModelMsg.textContent = "保存失败，请重试。";
+  } finally {
+    if (generation === authGeneration) {
+      agyBusy = false;
+      updateAgyControls();
+    }
+  }
+}
+
+agyModelSaveBtn.addEventListener("click", () => {
+  const typed = agyModelCustom.value.trim();
+  const selected = agyModelPreset.value === "__custom__" ? typed : (typed || agyModelPreset.value);
+  if (!selected) {
+    return submitAgyModel({ reset: true }, "已恢复默认 AGY 模型");
+  }
+  return submitAgyModel({ model: selected }, "已热切换 AGY 模型");
+});
+
+agyModelResetBtn.addEventListener("click", () => submitAgyModel({ reset: true }, "已恢复默认 AGY 模型"));
+
+agyCircuitResetBtn.addEventListener("click", async () => {
+  if (!authenticated || !agyEnabledState || agyBusy) return;
+  const generation = authGeneration;
+  agyBusy = true;
+  updateAgyControls();
+  agyModelMsg.className = "msg";
+  agyModelMsg.textContent = "正在解除熔断...";
+  try {
+    const res = await adminFetch("/api/agy/reset-circuit", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (generation !== authGeneration) return;
+    const body = await res.json();
+    if (generation !== authGeneration) return;
+    if (!res.ok) {
+      agyModelMsg.className = "msg err";
+      agyModelMsg.textContent = `操作失败：${body.error || "未知错误"}`;
+      return;
+    }
+    agyModelMsg.className = "msg ok";
+    agyModelMsg.textContent = "已解除 AGY 熔断退避。";
+    renderAgyControls({ agy_enabled: true, agy_model_default: agyModelDefault, agy_model_override: agyModelOverride, agy_circuit: body.agy_circuit }, false);
+    loadStatus(false);
+  } catch (error) {
+    if (generation !== authGeneration) return;
+    agyModelMsg.className = "msg err";
+    agyModelMsg.textContent = "操作失败，请重试。";
+  } finally {
+    if (generation === authGeneration) {
+      agyBusy = false;
+      updateAgyControls();
+    }
+  }
+});
+
 function renderStatus(data, syncForms) {
   renderHealth(data.health_stats);
   globalPersona = data.persona || "";
@@ -130,8 +327,10 @@ function renderStatus(data, syncForms) {
     ? (s.nickname ? `${s.account_id} (${s.nickname})` : s.account_id)
     : "未登录";
   const chatLabel = data.natural_chat_enabled ? "自然对话" : "仅指令";
-  const agyLabel = data.agy_enabled ? ` + AGY (${data.agy_model || "agy"})` : "";
+  const circuitTag = data.agy_circuit?.open ? " · 熔断中" : "";
+  const agyLabel = data.agy_enabled ? ` + AGY (${data.agy_model || "agy"}${circuitTag})` : "";
   document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model}${agyLabel} · ${chatLabel}`;
+  renderAgyControls(data, syncForms);
   document.getElementById("queueInfo").textContent =
     `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
 

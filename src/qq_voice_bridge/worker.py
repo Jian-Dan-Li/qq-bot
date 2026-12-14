@@ -159,6 +159,20 @@ class BridgeWorker(WorkerDelivery):
             return self._long_memory.clear_all_agy_sessions(account_id)
         return 0
 
+    def active_agy_model(self) -> str:
+        if self._agy is not None and hasattr(self._agy, "active_model"):
+            return str(self._agy.active_model())
+        return self._settings.get_agy_model(self._config.agy_model)
+
+    def agy_circuit_status(self) -> dict[str, object]:
+        if self._agy is not None and hasattr(self._agy, "circuit_status"):
+            return self._agy.circuit_status()
+        return {"open": False, "remaining_sec": 0, "consecutive_failures": 0, "reason": ""}
+
+    def reset_agy_circuit(self) -> None:
+        if self._agy is not None and hasattr(self._agy, "reset_circuit"):
+            self._agy.reset_circuit()
+
     def recent_logs(self) -> list[dict[str, object]]:
         return [entry.to_dict() for entry in reversed(self._logs)]
 
@@ -201,6 +215,7 @@ class BridgeWorker(WorkerDelivery):
             elif stage in {
                 "send_text", "send_voice", "send_sticker", "clear_memory", "poke_back",
                 "digest_send", "summary_empty", "summary_fallback", "llm_fallback", "busy_notice",
+                "owner_command",
             } and status in {"failed", "send_uncertain"}:
                 self._health_stats.record("send_failure", detail)
         elapsed_ms = int((time.monotonic() - start_ts) * 1000)
@@ -476,6 +491,10 @@ class BridgeWorker(WorkerDelivery):
 
         if task.command == "repeat":
             await _worker_commands.handle_repeat(self, task, mode, mode_version, start_ts)
+            return
+
+        if task.command in {"role", "silent", "active", "status", "model"}:
+            await _worker_commands.handle_owner_command(self, task, mode, mode_version, start_ts)
             return
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.

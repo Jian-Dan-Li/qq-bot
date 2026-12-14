@@ -326,3 +326,42 @@ class SettingsHandlers:
             return web.json_response({"error": "请指定有效会话 chat_key。"}, status=400)
         reset = await self._worker.reset_agy_session(account, chat_key.strip())
         return web.json_response({"reset": reset})
+
+    async def _handle_set_agy_model(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        if not self._config.agy_enabled:
+            return web.json_response({"error": "当前未启用 Antigravity (AGY) 路由。"}, status=409)
+        body = await self._read_json_object(request, max_bytes=1024)
+        try:
+            if body.keys() == {"reset"} and body["reset"] is True:
+                override = await asyncio.to_thread(self._settings.set_agy_model, "")
+            elif body.keys() == {"model"}:
+                raw_model = body["model"]
+                if not isinstance(raw_model, str) or not raw_model.strip():
+                    raise ValueError("模型名不能为空；如需恢复默认请提交 reset: true。")
+                override = await asyncio.to_thread(self._settings.set_agy_model, raw_model)
+            else:
+                raise ValueError("请提交 model 字段或 reset: true。")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        self._worker.reset_agy_circuit()
+        return web.json_response({
+            "agy_model": self._settings.get_agy_model(self._config.agy_model),
+            "agy_model_override": override,
+            "agy_model_default": self._config.agy_model,
+            "agy_circuit": self._worker.agy_circuit_status(),
+        })
+
+    async def _handle_reset_agy_circuit(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        if not self._config.agy_enabled:
+            return web.json_response({"error": "当前未启用 Antigravity (AGY) 路由。"}, status=409)
+        body = await self._read_json_object(request, max_bytes=512)
+        if body:
+            return web.json_response({"error": "此接口不接受多余参数。"}, status=400)
+        self._worker.reset_agy_circuit()
+        return web.json_response({"agy_circuit": self._worker.agy_circuit_status()})

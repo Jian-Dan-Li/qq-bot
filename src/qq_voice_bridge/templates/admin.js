@@ -239,6 +239,7 @@ function updateActionButtons() {
     document.getElementById(id).disabled = !authenticated;
   }
   document.getElementById("saveModeBtn").disabled = !authenticated || !displayedAccountId;
+  if (typeof updateAgyControls === "function") updateAgyControls();
 }
 
 function showUnauthenticated(message) {
@@ -291,6 +292,7 @@ function showUnauthenticated(message) {
   document.getElementById("railStatusDot").className = "status-dot";
   document.getElementById("railStatusText").textContent = "未认证";
   document.getElementById("demoCard").classList.add("hidden");
+  if (typeof clearAgyControls === "function") clearAgyControls();
   updateActionButtons();
   showAuthMessage(message);
 }

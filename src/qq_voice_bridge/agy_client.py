@@ -40,6 +40,13 @@ _MODEL_EFFORT_SUFFIX_RE = re.compile(r"-(?:none|low|medium|high|xhigh|max)$", re
 _VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 _SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RATE_LIMIT_RE = re.compile(
+    r"(?:\b429\b|rate[\s_-]*limit|too many requests|quota|resource[\s_-]*exhausted|exhausted)",
+    flags=re.IGNORECASE,
+)
+DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 180.0
+DEFAULT_FAILURE_THRESHOLD = 3
+DEFAULT_FAILURE_COOLDOWN_SEC = 60.0
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _LOCAL_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\[^\s'\",;)}\]]+|(?<![A-Za-z0-9:/])/(?:home|root|Users|etc|var|tmp|opt|usr|mnt|srv)/[^\s'\",;)}\]]+)"
@@ -224,6 +231,14 @@ class AgyError(RuntimeError):
 
     def __init__(self, message: str, *, secrets: Sequence[str] = ()) -> None:
         super().__init__(_sanitize_agy_error(message, secrets=secrets))
+
+
+class AgyCircuitOpenError(AgyError):
+    """Raised when the Antigravity circuit breaker is temporarily open."""
+
+
+def _is_rate_limit_error(message: str) -> bool:
+    return bool(message and _RATE_LIMIT_RE.search(message))
 
 
 def resolve_agy_binary(configured_path: str = "") -> str:
@@ -434,17 +449,103 @@ class AgyCliClient:
         health_stats: HealthStats | None = None,
         subprocess_factory: SubprocessFactory | None = None,
         clock: Callable[[], float] = time.monotonic,
+        settings: Any | None = None,
+        rate_limit_cooldown_sec: float = DEFAULT_RATE_LIMIT_COOLDOWN_SEC,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        failure_cooldown_sec: float = DEFAULT_FAILURE_COOLDOWN_SEC,
     ) -> None:
         self._config = config
         self._long_memory = long_memory
         self._health_stats = health_stats
         self._spawn = subprocess_factory or asyncio.create_subprocess_exec
         self._clock = clock
+        self._settings = settings
+        self._rate_limit_cooldown_sec = max(5.0, float(rate_limit_cooldown_sec))
+        self._failure_threshold = max(1, int(failure_threshold))
+        self._failure_cooldown_sec = max(5.0, float(failure_cooldown_sec))
+        self._circuit_open_until: float = 0.0
+        self._circuit_reason: str = ""
+        self._consecutive_failures: int = 0
+        self._circuit_needs_probe: bool = False
+        self._circuit_probing: bool = False
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._warm_pool: dict[str, _WarmEntry] = {}
         self._pool_lock = asyncio.Lock()
         self._sandbox_ready = False
         self._active_turns: dict[str, asyncio.Event] = {}
+
+    def active_model(self) -> str:
+        default_model = self._config.agy_model.strip() or "gemini-4-neon-low"
+        if self._settings is not None and hasattr(self._settings, "get_agy_model"):
+            resolved = str(self._settings.get_agy_model(default_model) or "").strip()
+            if resolved:
+                return resolved
+        return default_model
+
+    def circuit_status(self) -> dict[str, Any]:
+        now = self._clock()
+        remaining = max(0.0, self._circuit_open_until - now)
+        is_open = remaining > 0.0
+        if not is_open and self._circuit_open_until > 0.0:
+            self._circuit_open_until = 0.0
+            self._circuit_reason = ""
+        return {
+            "open": is_open,
+            "probing": self._circuit_probing,
+            "remaining_sec": int(round(remaining)) if is_open else 0,
+            "consecutive_failures": self._consecutive_failures,
+            "reason": self._circuit_reason if is_open else "",
+        }
+
+    def reset_circuit(self) -> None:
+        self._circuit_open_until = 0.0
+        self._circuit_reason = ""
+        self._consecutive_failures = 0
+        self._circuit_needs_probe = False
+        self._circuit_probing = False
+
+    def _acquire_circuit_slot(self) -> bool:
+        """Check circuit breaker atomically; returns True if caller owns the single half-open probe."""
+        status = self.circuit_status()
+        if status["open"]:
+            raise AgyCircuitOpenError(
+                f"Antigravity circuit breaker is open ({status['reason']}, {status['remaining_sec']}s remaining)."
+            )
+        if self._circuit_probing:
+            raise AgyCircuitOpenError("Antigravity circuit breaker is probing recovery.")
+        if self._circuit_needs_probe:
+            self._circuit_probing = True
+            return True
+        return False
+
+    def _record_circuit_success(self) -> None:
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+        self._circuit_reason = ""
+        self._circuit_needs_probe = False
+        self._circuit_probing = False
+
+    def _record_circuit_failure(self, err_text: str, *, is_probe: bool = False) -> None:
+        now = self._clock()
+        self._consecutive_failures += 1
+        if _is_rate_limit_error(err_text):
+            self._circuit_open_until = max(self._circuit_open_until, now + self._rate_limit_cooldown_sec)
+            self._circuit_reason = "rate_limited"
+            self._circuit_needs_probe = True
+            logger.warning(
+                "Antigravity rate limit detected; opening circuit breaker for %.0fs.",
+                self._rate_limit_cooldown_sec,
+            )
+            return
+        if is_probe or self._consecutive_failures >= self._failure_threshold:
+            self._circuit_open_until = max(self._circuit_open_until, now + self._failure_cooldown_sec)
+            self._circuit_reason = "consecutive_failures"
+            self._circuit_needs_probe = True
+            logger.warning(
+                "Antigravity failed %d consecutive times; opening circuit breaker for %.0fs.",
+                self._consecutive_failures,
+                self._failure_cooldown_sec,
+            )
 
     def _get_session_lock(self, session_key: str) -> asyncio.Lock:
         lock = self._session_locks.get(session_key)
@@ -811,74 +912,86 @@ class AgyCliClient:
         long_memory_block: str = "",
         images: Sequence[ImageAttachment] | None = None,
     ) -> str:
-        binary = self._binary_path()
-        sandbox_root = self._ensure_sandbox()
-        model = self._config.agy_model.strip() or "gemini-4-neon-low"
-        effort = self._config.agy_effort.strip()
-        p_hash = _persona_hash(persona)
-        session_key = f"{account_id.strip()}:{chat_key.strip()}"
-        lock = self._get_session_lock(session_key)
+        is_probe = self._acquire_circuit_slot()
+        try:
+            binary = self._binary_path()
+            sandbox_root = self._ensure_sandbox()
+            model = self.active_model()
+            effort = self._config.agy_effort.strip()
+            p_hash = _persona_hash(persona)
+            session_key = f"{account_id.strip()}:{chat_key.strip()}"
+            lock = self._get_session_lock(session_key)
 
-        async with lock:
-            existing = (
-                self._long_memory.get_agy_session(account_id, chat_key)
-                if self._long_memory is not None
-                else None
-            )
-            now_wall = time.time()
-            should_rotate = False
-            if existing is not None:
-                if (
-                    existing.model != model
-                    or (existing.persona_hash and existing.persona_hash != p_hash)
-                    or existing.turn_count >= self._config.agy_max_turns_per_session
-                    or (now_wall - existing.updated_ts) >= self._config.agy_idle_reset_sec
-                ):
-                    should_rotate = True
-            if should_rotate:
-                async with self._pool_lock:
-                    await self._evict_warm_locked(session_key)
-                if self._long_memory is not None:
-                    self._long_memory.clear_agy_session(account_id, chat_key)
-                existing = None
-
-            conv_id = existing.conversation_id if existing is not None else None
-            is_fresh = not conv_id
-            staged_images = self._stage_turn_images(sandbox_root, images)
-            invalidated = self._active_turns[session_key] = asyncio.Event()
-            try:
-                prompt_text = self._compose_turn_prompt(
-                    is_fresh_session=is_fresh,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    history=history,
-                    long_memory_block=long_memory_block,
-                    staged_images=staged_images,
+            async with lock:
+                existing = (
+                    self._long_memory.get_agy_session(account_id, chat_key)
+                    if self._long_memory is not None
+                    else None
                 )
-                timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
-                use_warm = self._config.agy_warm_pool_size > 0
-                raw_reply = ""
-                new_conv_id = conv_id or ""
-                if use_warm:
-                    try:
-                        raw_reply, new_conv_id = await self._run_warm_turn(
-                            session_key,
-                            prompt_text,
-                            conversation_id=conv_id,
-                            sandbox_root=sandbox_root,
-                            binary=binary,
-                            model=model,
-                            effort=effort,
-                            timeout_sec=timeout_sec,
-                        )
-                    except AgyError as exc:
-                        if invalidated.is_set():
-                            raise AgyError("Session was reset.") from exc
-                        logger.warning(
-                            "Warm agy turn failed for %s (%s); retrying oneshot.",
-                            chat_key,
-                            sanitize_error_detail(str(exc)),
-                        )
+                now_wall = time.time()
+                should_rotate = False
+                if existing is not None:
+                    if (
+                        existing.model != model
+                        or (existing.persona_hash and existing.persona_hash != p_hash)
+                        or existing.turn_count >= self._config.agy_max_turns_per_session
+                        or (now_wall - existing.updated_ts) >= self._config.agy_idle_reset_sec
+                    ):
+                        should_rotate = True
+                if should_rotate:
+                    async with self._pool_lock:
+                        await self._evict_warm_locked(session_key)
+                    if self._long_memory is not None:
+                        self._long_memory.clear_agy_session(account_id, chat_key)
+                    existing = None
+
+                conv_id = existing.conversation_id if existing is not None else None
+                is_fresh = not conv_id
+                staged_images = self._stage_turn_images(sandbox_root, images)
+                invalidated = self._active_turns[session_key] = asyncio.Event()
+                try:
+                    prompt_text = self._compose_turn_prompt(
+                        is_fresh_session=is_fresh,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        history=history,
+                        long_memory_block=long_memory_block,
+                        staged_images=staged_images,
+                    )
+                    timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
+                    use_warm = self._config.agy_warm_pool_size > 0
+                    raw_reply = ""
+                    new_conv_id = conv_id or ""
+                    if use_warm:
+                        try:
+                            raw_reply, new_conv_id = await self._run_warm_turn(
+                                session_key,
+                                prompt_text,
+                                conversation_id=conv_id,
+                                sandbox_root=sandbox_root,
+                                binary=binary,
+                                model=model,
+                                effort=effort,
+                                timeout_sec=timeout_sec,
+                            )
+                        except AgyError as exc:
+                            if invalidated.is_set():
+                                raise AgyError("Session was reset.") from exc
+                            logger.warning(
+                                "Warm agy turn failed for %s (%s); retrying oneshot.",
+                                chat_key,
+                                sanitize_error_detail(str(exc)),
+                            )
+                            raw_reply, new_conv_id = await self._run_oneshot_turn(
+                                prompt_text,
+                                conversation_id=conv_id,
+                                sandbox_root=sandbox_root,
+                                binary=binary,
+                                model=model,
+                                effort=effort,
+                                timeout_sec=timeout_sec,
+                            )
+                    else:
                         raw_reply, new_conv_id = await self._run_oneshot_turn(
                             prompt_text,
                             conversation_id=conv_id,
@@ -888,38 +1001,38 @@ class AgyCliClient:
                             effort=effort,
                             timeout_sec=timeout_sec,
                         )
-                else:
-                    raw_reply, new_conv_id = await self._run_oneshot_turn(
-                        prompt_text,
-                        conversation_id=conv_id,
-                        sandbox_root=sandbox_root,
-                        binary=binary,
-                        model=model,
-                        effort=effort,
-                        timeout_sec=timeout_sec,
-                    )
 
-                if invalidated.is_set():
-                    raise AgyError("Session was reset.")
-                if self._long_memory is not None and new_conv_id:
-                    next_turns = (existing.turn_count + 1) if (existing and existing.conversation_id == new_conv_id) else 1
-                    self._long_memory.save_agy_session(
-                        account_id,
-                        chat_key,
-                        new_conv_id,
-                        model,
-                        next_turns,
-                        persona_hash=p_hash,
-                        updated_ts=time.time(),
-                    )
-                if self._health_stats is not None:
-                    self._health_stats.record("llm_success")
-                return raw_reply
-            except TimeoutError as exc:
-                raise AgyError("Antigravity CLI request timed out.") from exc
-            finally:
-                self._active_turns.pop(session_key, None)
-                self._cleanup_staged_images(staged_images)
+                    if invalidated.is_set():
+                        raise AgyError("Session was reset.")
+                    if self._long_memory is not None and new_conv_id:
+                        next_turns = (existing.turn_count + 1) if (existing and existing.conversation_id == new_conv_id) else 1
+                        self._long_memory.save_agy_session(
+                            account_id,
+                            chat_key,
+                            new_conv_id,
+                            model,
+                            next_turns,
+                            persona_hash=p_hash,
+                            updated_ts=time.time(),
+                        )
+                    if self._health_stats is not None:
+                        self._health_stats.record("llm_success")
+                    self._record_circuit_success()
+                    return raw_reply
+                except TimeoutError as exc:
+                    if not invalidated.is_set():
+                        self._record_circuit_failure("timeout", is_probe=is_probe)
+                    raise AgyError("Antigravity CLI request timed out.") from exc
+                except AgyError as exc:
+                    if not invalidated.is_set():
+                        self._record_circuit_failure(str(exc), is_probe=is_probe)
+                    raise
+                finally:
+                    self._active_turns.pop(session_key, None)
+                    self._cleanup_staged_images(staged_images)
+        finally:
+            if is_probe:
+                self._circuit_probing = False
 
     async def generate_reply_with_sticker(
         self,

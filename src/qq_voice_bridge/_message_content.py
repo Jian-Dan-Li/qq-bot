@@ -6,6 +6,12 @@ import re
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Sequence
 
+from ._rich_message import (
+    extract_forward_ids,
+    parse_json_card,
+    parse_music_segment,
+    parse_xml_card,
+)
 from .models import ChatType, CommandName
 
 if TYPE_CHECKING:
@@ -22,6 +28,7 @@ _VOICE_REQUEST_RE = re.compile(
 )
 _CLEAR_MEMORY_PHRASES: frozenset[str] = frozenset({"清空记忆", "重置记忆", "清除记忆"})
 MAX_AT_NAME_CHARS = 24
+MAX_RICH_CARDS_PER_MSG = 3
 _CQ_TAG_RE = re.compile(r"\[CQ:[^\]]+\]")
 
 
@@ -48,6 +55,7 @@ def _extract_message_content(
     reply_ids: dict[str, None] = {}
     image_urls: list[str] = []
     seen_real_text = False
+    rich_card_count = 0
     clean_self = str(self_id or "").strip()
     clean_strip_qq = str(strip_leading_at_qq or "").strip()
 
@@ -66,19 +74,44 @@ def _extract_message_content(
                     seen_real_text = True
         elif seg_type == "at":
             qq = str(data.get("qq", "")).strip()
-            if qq:
-                mentions.add(qq)
+            qq_norm = "all" if qq.lower() == "all" else qq
+            if qq_norm:
+                mentions.add(qq_norm)
             if not include_other_at_names:
                 continue
-            if not qq or (clean_self and qq == clean_self):
+            if not qq_norm or qq_norm == "all" or (clean_self and qq_norm == clean_self):
                 continue
-            if not seen_real_text and clean_strip_qq and qq == clean_strip_qq:
+            if not seen_real_text and clean_strip_qq and qq_norm == clean_strip_qq:
                 continue
             raw_name = str(data.get("name") or "").strip().lstrip("@").strip()
             if raw_name:
                 if len(raw_name) > MAX_AT_NAME_CHARS:
                     raw_name = raw_name[:MAX_AT_NAME_CHARS].rstrip() + "…"
                 text_parts.append(f" @{raw_name} ")
+        elif seg_type == "json":
+            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
+                continue
+            rich_card_count += 1
+            card = parse_json_card(data)
+            if card.text:
+                text_parts.append(f" {card.text} ")
+                seen_real_text = True
+        elif seg_type == "xml":
+            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
+                continue
+            rich_card_count += 1
+            card = parse_xml_card(data)
+            if card.text:
+                text_parts.append(f" {card.text} ")
+                seen_real_text = True
+        elif seg_type == "music":
+            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
+                continue
+            rich_card_count += 1
+            music_text = parse_music_segment(data)
+            if music_text:
+                text_parts.append(f" {music_text} ")
+                seen_real_text = True
         elif seg_type == "reply":
             rid = str(data.get("id", "")).strip()
             if rid:
@@ -165,6 +198,16 @@ def parse_command(
             return ("ask", arg)
         if cmd in {"/summary", "/总结"}:
             return ("summary", arg)
+        if cmd in {"/role", "/人设"}:
+            return ("role", arg)
+        if cmd in {"/silent", "/静音"} and not arg:
+            return ("silent", "")
+        if cmd in {"/active", "/恢复"} and not arg:
+            return ("active", "")
+        if cmd in {"/status", "/状态"} and not arg:
+            return ("status", "")
+        if cmd in {"/model", "/模型"}:
+            return ("model", arg)
         return None
 
     if stripped in _CLEAR_MEMORY_PHRASES:
@@ -219,6 +262,8 @@ def _extract_plain_text_from_msg_obj(
         raw = msg_obj.get("raw_message")
         if isinstance(raw, str) and raw.strip():
             text = _CQ_TAG_RE.sub("", raw).strip()
+    if not text and extract_forward_ids(msg_obj.get("message")):
+        text = "[转发消息]"
     if len(text) > 200:
         text = text[:200].rstrip() + "…"
     return sender_id, text, tuple(imgs)

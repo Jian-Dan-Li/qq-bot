@@ -583,11 +583,154 @@ async function testRailScrollSpy() {
   assert.equal(timers.size, 0);
 }
 
+async function testAgyModelHotSwitchAndCircuit() {
+  const requests = [];
+  const nodes = new Map();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: name => set.add(name),
+      toggle: (name, force) => (force === undefined ? (set.has(name) ? set.delete(name) : set.add(name)) : (force ? set.add(name) : set.delete(name))),
+      contains: name => set.has(name),
+    };
+  };
+  const getNode = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      value: "",
+      textContent: "",
+      disabled: false,
+      checked: false,
+      defaultValue: "",
+      defaultChecked: false,
+      listeners: {},
+      children: [],
+      replaceChildren(...children) { this.children = children; },
+      append(...children) { this.children.push(...children); },
+      classList: makeClassList(),
+      addEventListener(type, listener) { this.listeners[type] = listener; },
+    });
+    return nodes.get(id);
+  };
+  class Element {
+    constructor() {
+      this.value = "";
+      this.children = [];
+      this.classList = makeClassList();
+      this.listeners = {};
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
+  const localStorage = storage("tok-agy");
+  const sessionStorage = storage("");
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+    document: {
+      getElementById: getNode,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: () => new Element(),
+    },
+    window: { localStorage, sessionStorage, confirm: () => true, addEventListener: () => {} },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+
+  // Initial status fetch with AGY enabled + circuit open
+  const initReq = requests.shift();
+  assert.equal(initReq.url, "/api/status");
+  initReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      session: { connected: true, authorized: true, account_id: "10001", nickname: "Bot", reason: "ok" },
+      llm_provider: "gemini",
+      llm_model: "gemini-2.5-flash",
+      agy_enabled: true,
+      agy_model: "gemini-4-neon-low",
+      agy_model_default: "gemini-4-neon-low",
+      agy_model_override: "",
+      agy_circuit: { open: true, remaining_sec: 120, consecutive_failures: 1, reason: "rate_limited" },
+      worker: { busy: false, pending: 0, max_pending: 8 },
+      memories: [],
+      logs: [],
+      allowed_group_ids: [],
+      group_policies: {},
+      group_policy_defaults: {},
+      allowed_private_qq: [],
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(getNode("sec-agy").classList.contains("hidden"), false);
+  assert.match(getNode("agyCircuitBadge").textContent, /限流退避/);
+  assert.equal(getNode("agyCircuitResetBtn").disabled, false);
+  assert.match(getNode("llmInfo").textContent, /熔断中/);
+
+  // Unsaved draft in input must NOT pollute agyModelHint when resetting circuit
+  getNode("agyModelCustom").value = "unsaved-draft-model";
+  getNode("agyModelCustom").listeners.input();
+  const rcPromise = getNode("agyCircuitResetBtn").listeners.click();
+  const rcReq = requests.shift();
+  assert.equal(rcReq.url, "/api/agy/reset-circuit");
+  rcReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      agy_circuit: { open: false, remaining_sec: 0, consecutive_failures: 0, reason: "" },
+    }),
+  });
+  await rcPromise;
+  assert.equal(getNode("agyModelHint").textContent.includes("unsaved-draft-model"), false);
+  // Drain status reload queued by reset-circuit
+  requests.shift();
+
+  // Switch model via preset select and click save
+  getNode("agyModelPreset").value = "gemini-4-hydrogen-medium";
+  getNode("agyModelPreset").listeners.change();
+  assert.equal(getNode("agyModelCustom").value, "gemini-4-hydrogen-medium");
+  const savePromise = getNode("agyModelSaveBtn").listeners.click();
+  const modelReq = requests.shift();
+  assert.equal(modelReq.url, "/api/agy/model");
+  assert.deepEqual(JSON.parse(modelReq.options.body), { model: "gemini-4-hydrogen-medium" });
+  modelReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      agy_model: "gemini-4-hydrogen-medium",
+      agy_model_override: "gemini-4-hydrogen-medium",
+      agy_model_default: "gemini-4-neon-low",
+      agy_circuit: { open: false, remaining_sec: 0, consecutive_failures: 0, reason: "" },
+    }),
+  });
+  await savePromise;
+  assert.match(getNode("agyModelMsg").textContent, /gemini-4-hydrogen-medium/);
+  assert.equal(getNode("agyCircuitResetBtn").disabled, true);
+
+  // Logout clears AGY panel & hint text cleanly
+  run('showUnauthenticated("logged out")');
+  assert.equal(getNode("sec-agy").classList.contains("hidden"), true);
+  assert.equal(getNode("agyModelCustom").value, "");
+  assert.equal(getNode("agyModelHint").textContent.includes("gemini-4-"), false);
+  assert.equal(getNode("agyModelSaveBtn").disabled, true);
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
   .then(() => testAuthenticationLifecycle())
   .then(() => testRailScrollSpy())
+  .then(() => testAgyModelHotSwitchAndCircuit())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 from dataclasses import asdict, replace
@@ -20,6 +21,20 @@ VALID_MODES: frozenset[str] = frozenset({"text", "voice", "both", "text_mostly"}
 VALID_VOICE_LANGUAGES: frozenset[str] = frozenset({"same", "ja"})
 DEFAULT_MODE: ReplyMode = "text"
 DEFAULT_VOICE_LANGUAGE: VoiceLanguage = "same"
+_SAFE_AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+def validate_agy_model(model: Any) -> str:
+    if model is None:
+        return ""
+    if not isinstance(model, str):
+        raise ValueError("AGY 模型名必须是字符串。")
+    cleaned = model.strip()
+    if not cleaned:
+        return ""
+    if not _SAFE_AGY_MODEL_RE.fullmatch(cleaned):
+        raise ValueError("AGY 模型名格式无效（仅支持字母、数字及 . _ : / -，且最长 128 字符）。")
+    return cleaned
 
 
 TTS_RANGES = {
@@ -105,6 +120,7 @@ class AccountSettingsStore:
         )
         self._sticker_enabled: bool = default_sticker_enabled
         self._sticker_prob: float = default_sticker_prob
+        self._agy_model: str = ""
         self._load()
 
     @property
@@ -212,6 +228,15 @@ class AccountSettingsStore:
                 and 0.0 <= saved_stk_prob <= 1.0
             ):
                 self._sticker_prob = round(float(saved_stk_prob), 3)
+
+            if "agy_model" in raw:
+                try:
+                    self._agy_model = validate_agy_model(raw.get("agy_model"))
+                except ValueError:
+                    logger.warning("Ignoring invalid persisted agy_model in %s.", self._path)
+                    self._agy_model = ""
+            else:
+                self._agy_model = ""
             return True
 
     def _ensure_loaded_locked(self) -> None:
@@ -308,6 +333,26 @@ class AccountSettingsStore:
                 return
             self._write_atomic(self._build_payload(group_policies=candidate))
             self._group_policies = candidate
+
+    def patch_group_policy(
+        self,
+        group_id: str,
+        updates: dict[str, Any],
+        *,
+        unset: tuple[str, ...] = (),
+        allowed_private_qq: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically patch selected fields of a group's policy without overwriting other fields."""
+        if not is_group_id(group_id):
+            raise ValueError("group_id 必须是非空的 ASCII 数字字符串。")
+        with self._lock:
+            self._ensure_loaded_locked()
+            merged = dict(self._group_policies.get(group_id, {}))
+            for key in unset:
+                merged.pop(key, None)
+            merged.update(updates)
+            self.set_group_policy(group_id, merged, allowed_private_qq=allowed_private_qq)
+            return dict(self._group_policies.get(group_id, {}))
 
     def reset_group_policy(self, group_id: str) -> None:
         self.set_group_policy(group_id, {})
@@ -503,6 +548,22 @@ class AccountSettingsStore:
             self._sticker_prob = new_prob
             return new_enabled, new_prob
 
+    def get_agy_model_override(self) -> str:
+        with self._lock:
+            return self._agy_model
+
+    def get_agy_model(self, default: str = "") -> str:
+        with self._lock:
+            return self._agy_model or default.strip()
+
+    def set_agy_model(self, model: str) -> str:
+        cleaned = validate_agy_model(model)
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._write_atomic(self._build_payload(agy_model=cleaned))
+            self._agy_model = cleaned
+            return cleaned
+
     def _build_payload(
         self,
         *,
@@ -515,6 +576,7 @@ class AccountSettingsStore:
         group_policies: dict[str, dict[str, Any]] | None = None,
         tts_tuning: dict[str, Any] | None = None,
         persona_presets: dict[str, str] | None = None,
+        agy_model: str | None = None,
     ) -> dict[str, Any]:
         if occasional_voice_prob is None:
             occasional_voice_prob = self._occasional_voice_prob
@@ -523,6 +585,7 @@ class AccountSettingsStore:
         policies = self._group_policies if group_policies is None else group_policies
         tuning = self._tts_tuning if tts_tuning is None else tts_tuning
         presets = self._persona_presets if persona_presets is None else persona_presets
+        eff_agy_model = self._agy_model if agy_model is None else agy_model
         return {
             "account_modes": self._account_modes if account_modes is None else account_modes,
             "occasional_voice_prob": round(occasional_voice_prob, 3),
@@ -530,6 +593,7 @@ class AccountSettingsStore:
             "sticker_enabled": eff_enabled,
             "sticker_prob": round(eff_prob, 3),
             "persona": self._persona if persona is None else persona,
+            **({"agy_model": eff_agy_model} if eff_agy_model else {}),
             **({"tts_tuning": tuning} if tuning else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),

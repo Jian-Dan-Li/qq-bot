@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Protocol
 import aiohttp
 
 from .config import BridgeConfig
+from ._rich_message import MAX_FORWARD_NODES_VISITED, sanitize_forward_id
 from .handlers import _event_chat_key
 from .models import ChatType, SessionState
 
@@ -458,3 +459,24 @@ class OneBotWSClient:
         if not isinstance(messages, list):
             return []
         return [m for m in messages if isinstance(m, dict)]
+
+    async def get_forward_msg(self, forward_id: str) -> list[dict[str, Any]]:
+        fid = sanitize_forward_id(forward_id)
+        if not fid:
+            return []
+        try:
+            resp = await self.call_action("get_forward_msg", {"id": fid})
+        except (OneBotSendError, OneBotUncertainSendError) as exc:
+            logger.debug("get_forward_msg(%s) failed (%s).", fid[:32], type(exc).__name__)
+            return []
+        data = resp.get("data")
+        if isinstance(data, list):
+            return [m for m in data[:MAX_FORWARD_NODES_VISITED] if isinstance(m, dict)]
+        if not isinstance(data, dict):
+            return []
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            messages = data.get("message")
+        if not isinstance(messages, list):
+            return []
+        return [m for m in messages[:MAX_FORWARD_NODES_VISITED] if isinstance(m, dict)]

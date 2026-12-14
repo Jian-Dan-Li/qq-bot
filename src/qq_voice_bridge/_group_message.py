@@ -18,6 +18,7 @@ from ._message_content import (
     extract_message_content,
     parse_command,
 )
+from ._rich_message import FORWARD_CONTEXT_HEADER
 from .models import CommandTask, SessionState
 from .tts_client import parse_say_emotion_prefix
 
@@ -39,6 +40,7 @@ _SUMMARY_SCOPE_TIME_RE = re.compile(
 )
 _SUMMARY_SCOPE_COUNT_RE = re.compile(r"^\s*(\d{1,4})\s*(?:条|句|条消息)?\s*$")
 _SUMMARY_NOISE_RE = re.compile(r"^[\s\W_]+$")
+OWNER_ONLY_COMMANDS: frozenset[str] = frozenset({"role", "silent", "active", "status", "model"})
 
 
 def _contains_trigger_keyword(text: str, keywords: frozenset[str]) -> bool:
@@ -128,7 +130,9 @@ def _is_summary_noise(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
-    if stripped.startswith(("/总结", "/summary", "/ping", "/clear", "/reset")):
+    if stripped.startswith(
+        ("/总结", "/summary", "/ping", "/clear", "/reset", "/role", "/人设", "/silent", "/静音", "/active", "/恢复", "/status", "/状态", "/model", "/模型")
+    ):
         return True
     if len(stripped) <= 1 and _SUMMARY_NOISE_RE.match(stripped):
         return True
@@ -186,6 +190,35 @@ async def _handle_group_message(
     policy: GroupPolicy,
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
+    is_owner = sender_id in handler._config.allowed_private_qq
+    ban_remaining = handler.group_ban_remaining_sec(target_id, now)
+
+    # Owner-only zero-cost quick commands work even when group is muted (unless QQ-banned).
+    owner_slash = parse_command(rich_text, natural_chat=False) if rich_text else None
+    if owner_slash is not None and owner_slash[0] in OWNER_ONLY_COMMANDS:
+        if ban_remaining > 0:
+            handler._group_repeat_state.pop(target_id, None)
+            handler._record_group_banned(account_id, target_id, sender_id, ban_remaining)
+            return False
+        if not is_owner:
+            logger.info("Non-owner group member %s ignored for owner command /%s.", sender_id, owner_slash[0])
+            return False
+        handler._group_repeat_state.pop(target_id, None)
+        task = CommandTask(
+            request_id=uuid.uuid4().hex[:10],
+            account_id=account_id,
+            connection_id=cast(str, session.connection_id),
+            chat_type="group",
+            target_id=target_id,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            message_id=message_id,
+            command=owner_slash[0],
+            argument=owner_slash[1],
+            enqueued_monotonic=now,
+        )
+        return await handler._enqueue(task)
+
     ambient_buf = handler._group_ambient.setdefault(target_id, deque(maxlen=8))
     speaker_tag = _format_group_speaker_tag(sender_id)
     if plain_text:
@@ -204,8 +237,11 @@ async def _handle_group_message(
 
     is_mentioned = account_id in mentions
     is_direct = is_mentioned or is_reply_to_bot
+    is_at_all_only = ("all" in mentions) and not is_direct
     is_keyword_hit = (
         not policy.muted
+        and ban_remaining <= 0
+        and not is_at_all_only
         and policy.keyword_enabled
         and not is_direct
         and bool(rich_text)
@@ -216,7 +252,13 @@ async def _handle_group_message(
 
     # Check explicit /总结 or /summary (works with or without @bot) and natural summary requests
     summary_arg: str | None = None
-    if not policy.muted and policy.summary_enabled and rich_text:
+    if (
+        not policy.muted
+        and ban_remaining <= 0
+        and not is_at_all_only
+        and policy.summary_enabled
+        and rich_text
+    ):
         slash_parsed = parse_command(rich_text, natural_chat=False)
         if slash_parsed is not None and slash_parsed[0] == "summary":
             summary_arg = slash_parsed[1]
@@ -235,6 +277,16 @@ async def _handle_group_message(
     if policy.muted:
         handler._group_repeat_state.pop(target_id, None)
         handler._record_group_muted(account_id, target_id, sender_id)
+        return False
+
+    if ban_remaining > 0:
+        handler._group_repeat_state.pop(target_id, None)
+        handler._record_group_banned(account_id, target_id, sender_id, ban_remaining)
+        return False
+
+    if is_at_all_only:
+        handler._group_repeat_state.pop(target_id, None)
+        handler._record_group_at_all(account_id, target_id, sender_id)
         return False
 
     if summary_arg is not None:
@@ -333,7 +385,10 @@ async def _handle_group_message(
             if combined_images and handler._config.vision_enabled:
                 command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
             elif quoted_context:
-                command, argument = ("chat", "请看我引用的上面这条消息，直接自然回应一下。")
+                if quoted_context.startswith(FORWARD_CONTEXT_HEADER):
+                    command, argument = ("chat", "请看看我转发的这段聊天记录，直接自然回应一下。")
+                else:
+                    command, argument = ("chat", "请看我引用的上面这条消息，直接自然回应一下。")
             else:
                 return False
         else:
