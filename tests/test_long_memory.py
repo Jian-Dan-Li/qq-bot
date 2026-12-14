@@ -169,3 +169,23 @@ def test_long_memory_clear_generation_advances(tmp_path: Path) -> None:
         assert g4 != g3
     finally:
         store.close()
+
+
+def test_long_memory_lazy_init_does_not_create_dir_on_reads(tmp_path: Path) -> None:
+    target_dir = tmp_path / "lazy_data"
+    store = LongTermMemoryStore(target_dir / "long_memory.db")
+    try:
+        assert not target_dir.exists()
+        assert store.summary("10001") == {"total_facts": 0, "chats": [], "agy_sessions": []}
+        assert store.list_facts("10001") == []
+        assert store.recall_facts("10001", "private:20001", "火锅") == []
+        assert store.get_agy_session("10001", "private:20001") is None
+        assert store.clear_chat_facts("10001", "private:20001") == 0
+        assert not target_dir.exists()
+
+        # First write lazily initializes the database
+        fact = store.add_fact("10001", "private:20001", "平时喜欢喝拿铁")
+        assert fact is not None
+        assert (target_dir / "long_memory.db").is_file()
+    finally:
+        store.close()

@@ -93,8 +93,15 @@ class BridgeWorker(WorkerDelivery):
         else:
             default_lm = Path("./data/long_memory.db")
             lm_path = config.long_memory_file
-            if lm_path == default_lm and config.memory_file.parent != Path("./data"):
-                lm_path = config.memory_file.parent / "long_memory.db"
+            if lm_path == default_lm:
+                mem_path = getattr(self._memory, "_path", None)
+                settings_path = getattr(self._settings, "_path", None)
+                if isinstance(mem_path, Path) and mem_path.parent != Path("./data"):
+                    lm_path = mem_path.parent / "long_memory.db"
+                elif isinstance(settings_path, Path) and settings_path.parent != Path("./data"):
+                    lm_path = settings_path.parent / "long_memory.db"
+                elif config.memory_file.parent != Path("./data"):
+                    lm_path = config.memory_file.parent / "long_memory.db"
             self._long_memory = LongTermMemoryStore(
                 lm_path,
                 max_facts_per_chat=config.long_memory_max_facts,

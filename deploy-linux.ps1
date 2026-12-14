@@ -141,8 +141,10 @@ else
   # GNU chmod preserves a directory's setgid bit unless explicitly cleared.
   chmod -- 00750 "${media_dirs[@]}"
 fi
-ln -s -- "$SHARED/.env" "$CANDIDATE/.env"
-ln -s -- "$SHARED/data" "$CANDIDATE/data"
+[[ ! -e "$CANDIDATE/.env" && ! -L "$CANDIDATE/.env" ]] || die "Unexpected .env in candidate release."
+[[ ! -e "$CANDIDATE/data" && ! -L "$CANDIDATE/data" ]] || die "Unexpected data path in candidate release."
+ln -sT -- "$SHARED/.env" "$CANDIDATE/.env"
+ln -sT -- "$SHARED/data" "$CANDIDATE/data"
 
 check_health() {
   "$PYTHON" - "$SHARED/.env" "$RELEASE_ID" <<'PY_HEALTH'

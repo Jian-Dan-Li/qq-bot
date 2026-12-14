@@ -267,7 +267,19 @@ class LongTermMemoryStore:
         self._global_clear_gen = 0
         self._account_clear_gen: dict[str, int] = {}
         self._chat_clear_gen: dict[tuple[str, str], int] = {}
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
         self._init_db()
+
+    def _has_db(self) -> bool:
+        if self._initialized:
+            return True
+        if not self._path.exists():
+            return False
+        self._init_db()
+        return True
 
     @property
     def db_path(self) -> Path:
@@ -439,8 +451,9 @@ class LongTermMemoryStore:
         norm_hash = _fact_hash(cleaned)
         token_str = " ".join(tokenize_cjk_terms(cleaned))
 
-        with self._lock, self._open_conn() as conn:
-            with conn:
+        with self._lock:
+            self._ensure_initialized()
+            with self._open_conn() as conn, conn:
                 existing = conn.execute(
                     "SELECT id, importance, source FROM facts WHERE account_id = ? AND chat_key = ? AND norm_hash = ?",
                     (acct, chat, norm_hash),
@@ -501,7 +514,15 @@ class LongTermMemoryStore:
             return []
 
         query_tokens = tokenize_cjk_terms(query_text)[:24]
-        with self._lock, self._open_conn() as conn:
+        with self._lock:
+            if not self._has_db():
+                return []
+            return self._recall_facts_locked(acct, chat, query_tokens, cap)
+
+    def _recall_facts_locked(
+        self, acct: str, chat: str, query_tokens: list[str], cap: int
+    ) -> list[LongTermFact]:
+        with self._open_conn() as conn:
             scored: dict[int, tuple[float, sqlite3.Row]] = {}
 
             # 1. Lexical retrieval via FTS5 (or Python overlap fallback)
@@ -620,28 +641,31 @@ class LongTermMemoryStore:
         if not acct:
             return []
         cap = max(1, min(500, int(limit)))
-        with self._lock, self._open_conn() as conn:
-            if chat_key and chat_key.strip():
-                rows = conn.execute(
-                    """
-                    SELECT * FROM facts
-                    WHERE account_id = ? AND chat_key = ?
-                    ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (acct, chat_key.strip(), cap),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM facts
-                    WHERE account_id = ?
-                    ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
-                    LIMIT ?
-                    """,
-                    (acct, cap),
-                ).fetchall()
-            return [self._row_to_fact(r) for r in rows]
+        with self._lock:
+            if not self._has_db():
+                return []
+            with self._open_conn() as conn:
+                if chat_key and chat_key.strip():
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM facts
+                        WHERE account_id = ? AND chat_key = ?
+                        ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (acct, chat_key.strip(), cap),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM facts
+                        WHERE account_id = ?
+                        ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (acct, cap),
+                    ).fetchall()
+                return [self._row_to_fact(r) for r in rows]
 
     def get_clear_generation(self, account_id: str, chat_key: str) -> tuple[int, int, int]:
         acct = account_id.strip()
@@ -657,8 +681,10 @@ class LongTermMemoryStore:
         acct = account_id.strip()
         if not acct or type(fact_id) is not int or fact_id <= 0:
             return False
-        with self._lock, self._open_conn() as conn:
-            with conn:
+        with self._lock:
+            if not self._has_db():
+                return False
+            with self._open_conn() as conn, conn:
                 row = conn.execute(
                     "SELECT chat_key FROM facts WHERE id = ? AND account_id = ?",
                     (fact_id, acct),
@@ -682,10 +708,12 @@ class LongTermMemoryStore:
         chat = chat_key.strip()
         if not acct or not chat:
             return 0
-        with self._lock, self._open_conn() as conn:
-            with conn:
-                key = (acct, chat)
-                self._chat_clear_gen[key] = self._chat_clear_gen.get(key, 0) + 1
+        with self._lock:
+            key = (acct, chat)
+            self._chat_clear_gen[key] = self._chat_clear_gen.get(key, 0) + 1
+            if not self._has_db():
+                return 0
+            with self._open_conn() as conn, conn:
                 rows = conn.execute(
                     "SELECT id FROM facts WHERE account_id = ? AND chat_key = ?",
                     (acct, chat),
@@ -701,11 +729,13 @@ class LongTermMemoryStore:
                 return len(ids)
 
     def clear_all_facts(self, account_id: str | None = None) -> int:
-        with self._lock, self._open_conn() as conn:
-            with conn:
-                if account_id is not None:
-                    acct = account_id.strip()
-                    self._account_clear_gen[acct] = self._account_clear_gen.get(acct, 0) + 1
+        with self._lock:
+            if account_id is not None:
+                acct = account_id.strip()
+                self._account_clear_gen[acct] = self._account_clear_gen.get(acct, 0) + 1
+                if not self._has_db():
+                    return 0
+                with self._open_conn() as conn, conn:
                     rows = conn.execute("SELECT id FROM facts WHERE account_id = ?", (acct,)).fetchall()
                     ids = [int(r["id"]) for r in rows]
                     if not ids:
@@ -713,7 +743,10 @@ class LongTermMemoryStore:
                     conn.execute("DELETE FROM facts WHERE account_id = ?", (acct,))
                     self._delete_fts_rows_locked(conn, ids)
                     return len(ids)
-                self._global_clear_gen += 1
+            self._global_clear_gen += 1
+            if not self._has_db():
+                return 0
+            with self._open_conn() as conn, conn:
                 count = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
                 conn.execute("DELETE FROM facts")
                 if self._fts_enabled:
@@ -721,45 +754,48 @@ class LongTermMemoryStore:
                 return count
 
     def summary(self, account_id: str | None = None) -> dict[str, Any]:
-        with self._lock, self._open_conn() as conn:
-            if account_id:
-                acct = account_id.strip()
-                rows = conn.execute(
-                    """
-                    SELECT chat_key, COUNT(*) AS count, MAX(updated_at) AS last_updated
-                    FROM facts WHERE account_id = ?
-                    GROUP BY chat_key ORDER BY last_updated DESC
-                    """,
-                    (acct,),
-                ).fetchall()
-                agy_rows = conn.execute(
-                    """
-                    SELECT chat_key, model, turn_count, updated_ts
-                    FROM agy_sessions WHERE account_id = ?
-                    ORDER BY updated_ts DESC
-                    """,
-                    (acct,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT account_id, chat_key, COUNT(*) AS count, MAX(updated_at) AS last_updated
-                    FROM facts GROUP BY account_id, chat_key ORDER BY last_updated DESC
-                    """
-                ).fetchall()
-                agy_rows = conn.execute(
-                    """
-                    SELECT account_id, chat_key, model, turn_count, updated_ts
-                    FROM agy_sessions ORDER BY updated_ts DESC
-                    """
-                ).fetchall()
-            chats = [dict(r) for r in rows]
-            agy_sessions = [dict(r) for r in agy_rows]
-            return {
-                "total_facts": sum(int(item["count"]) for item in chats),
-                "chats": chats,
-                "agy_sessions": agy_sessions,
-            }
+        with self._lock:
+            if not self._has_db():
+                return {"total_facts": 0, "chats": [], "agy_sessions": []}
+            with self._open_conn() as conn:
+                if account_id:
+                    acct = account_id.strip()
+                    rows = conn.execute(
+                        """
+                        SELECT chat_key, COUNT(*) AS count, MAX(updated_at) AS last_updated
+                        FROM facts WHERE account_id = ?
+                        GROUP BY chat_key ORDER BY last_updated DESC
+                        """,
+                        (acct,),
+                    ).fetchall()
+                    agy_rows = conn.execute(
+                        """
+                        SELECT chat_key, model, turn_count, updated_ts
+                        FROM agy_sessions WHERE account_id = ?
+                        ORDER BY updated_ts DESC
+                        """,
+                        (acct,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT account_id, chat_key, COUNT(*) AS count, MAX(updated_at) AS last_updated
+                        FROM facts GROUP BY account_id, chat_key ORDER BY last_updated DESC
+                        """
+                    ).fetchall()
+                    agy_rows = conn.execute(
+                        """
+                        SELECT account_id, chat_key, model, turn_count, updated_ts
+                        FROM agy_sessions ORDER BY updated_ts DESC
+                        """
+                    ).fetchall()
+                chats = [dict(r) for r in rows]
+                agy_sessions = [dict(r) for r in agy_rows]
+                return {
+                    "total_facts": sum(int(item["count"]) for item in chats),
+                    "chats": chats,
+                    "agy_sessions": agy_sessions,
+                }
 
     # --- Antigravity persistent conversation tracking ---
 
@@ -768,22 +804,25 @@ class LongTermMemoryStore:
         chat = chat_key.strip()
         if not acct or not chat:
             return None
-        with self._lock, self._open_conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM agy_sessions WHERE account_id = ? AND chat_key = ?",
-                (acct, chat),
-            ).fetchone()
-            if row is None:
+        with self._lock:
+            if not self._has_db():
                 return None
-            return AgySessionRecord(
-                account_id=str(row["account_id"]),
-                chat_key=str(row["chat_key"]),
-                conversation_id=str(row["conversation_id"]),
-                model=str(row["model"]),
-                turn_count=int(row["turn_count"]),
-                updated_ts=float(row["updated_ts"]),
-                persona_hash=str(row["persona_hash"]),
-            )
+            with self._open_conn() as conn:
+                row = conn.execute(
+                    "SELECT * FROM agy_sessions WHERE account_id = ? AND chat_key = ?",
+                    (acct, chat),
+                ).fetchone()
+                if row is None:
+                    return None
+                return AgySessionRecord(
+                    account_id=str(row["account_id"]),
+                    chat_key=str(row["chat_key"]),
+                    conversation_id=str(row["conversation_id"]),
+                    model=str(row["model"]),
+                    turn_count=int(row["turn_count"]),
+                    updated_ts=float(row["updated_ts"]),
+                    persona_hash=str(row["persona_hash"]),
+                )
 
     def save_agy_session(
         self,
@@ -802,8 +841,9 @@ class LongTermMemoryStore:
         if not acct or not chat or not conv:
             return
         ts = time.time() if updated_ts is None else float(updated_ts)
-        with self._lock, self._open_conn() as conn:
-            with conn:
+        with self._lock:
+            self._ensure_initialized()
+            with self._open_conn() as conn, conn:
                 conn.execute(
                     """
                     INSERT INTO agy_sessions(
@@ -824,8 +864,10 @@ class LongTermMemoryStore:
         chat = chat_key.strip()
         if not acct or not chat:
             return False
-        with self._lock, self._open_conn() as conn:
-            with conn:
+        with self._lock:
+            if not self._has_db():
+                return False
+            with self._open_conn() as conn, conn:
                 cur = conn.execute(
                     "DELETE FROM agy_sessions WHERE account_id = ? AND chat_key = ?",
                     (acct, chat),
@@ -833,8 +875,10 @@ class LongTermMemoryStore:
                 return cur.rowcount > 0
 
     def clear_all_agy_sessions(self, account_id: str | None = None) -> int:
-        with self._lock, self._open_conn() as conn:
-            with conn:
+        with self._lock:
+            if not self._has_db():
+                return 0
+            with self._open_conn() as conn, conn:
                 if account_id is not None:
                     cur = conn.execute(
                         "DELETE FROM agy_sessions WHERE account_id = ?",
