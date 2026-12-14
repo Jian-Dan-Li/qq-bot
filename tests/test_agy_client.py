@@ -137,11 +137,21 @@ def test_sandbox_guard_hook_fail_closed_and_web_search_policy(tmp_path: Path) ->
         )
         return json.loads(proc.stdout)
 
-    # Allowed: search_web when enabled
-    assert _run_hook({"tool_name": "search_web", "tool_input": {"query": "weather"}})["decision"] == "allow"
+    # Allowed: search_web when enabled (up to 2 calls per turn, 3rd denied; new turn resets budget)
+    turn1_search = {"tool_name": "search_web", "conversationId": "c1", "lastUserInput": "today tech news"}
+    assert _run_hook(turn1_search)["decision"] == "allow"
+    assert _run_hook(turn1_search)["decision"] == "allow"
+    over_limit = _run_hook(turn1_search)
+    assert over_limit["decision"] == "deny"
+    assert "Do NOT call any more tools" in over_limit["reason"]
+    turn2_search = {"tool_name": "search_web", "conversationId": "c1", "lastUserInput": "tomorrow weather"}
+    assert _run_hook(turn2_search)["decision"] == "allow"
     # Denied: search_web when disabled
     assert _run_hook({"tool_name": "search_web"}, allow_web=False)["decision"] == "deny"
-    # Denied: shell, file write, subagent, arbitrary file read
+    # Denied: swarm, shell, file write, subagent, arbitrary file read
+    swarm_res = _run_hook({"tool_name": "swarm", "tool_input": {"action": "add", "name": "gta7"}})
+    assert swarm_res["decision"] == "deny"
+    assert "Do NOT attempt any other tools" in swarm_res["reason"]
     assert _run_hook({"tool_name": "run_command", "tool_input": {"CommandLine": "id"}})["decision"] == "deny"
     assert _run_hook({"tool_name": "write_to_file", "tool_input": {"Path": "x.txt"}})["decision"] == "deny"
     assert _run_hook({"tool_name": "invoke_subagent", "tool_input": {"TypeName": "self"}})["decision"] == "deny"
