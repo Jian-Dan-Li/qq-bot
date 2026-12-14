@@ -227,6 +227,7 @@ async def test_agy_client_warm_session_rotation_and_oneshot_fallback(tmp_path: P
         assert "--input-format" in spawned[0][0]
         assert re.search(r"tmp_media[\\/][0-9a-f]{32}[\\/]img_1", warm1._writes[0]["message"]["content"])
         assert "--model=gemini-4-neon-low" in spawned[0][0]
+        assert "--settings" not in spawned[0][0]
         assert "--effort" not in spawned[0][0]  # model already has -low suffix
         # Staged images must be cleaned up
         assert list((tmp_path / "sandbox" / "tmp_media").rglob("*")) == []

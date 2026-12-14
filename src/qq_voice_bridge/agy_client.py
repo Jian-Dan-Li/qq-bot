@@ -315,14 +315,11 @@ def ensure_agy_sandbox(sandbox_dir: Path, *, allow_web_search: bool = True) -> P
     )
     (root / "AGENTS.md").write_text(_SANDBOX_AGENTS_MD, encoding="utf-8")
 
-    # Session-scoped settings passed via --settings (never persisted globally).
-    session_settings: dict[str, Any] = {
-        "allowWebSearch": bool(allow_web_search),
-    }
-    (root / "session_settings.json").write_text(
-        json.dumps(session_settings, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # Remove legacy session_settings.json if present (web search is enforced by PreToolUse guard_hook.py).
+    try:
+        (root / "session_settings.json").unlink(missing_ok=True)
+    except OSError:
+        pass
     return root
 
 
@@ -448,9 +445,6 @@ class AgyCliClient:
             if not _SAFE_CONV_ID_RE.fullmatch(conversation_id):
                 raise AgyError("Invalid Antigravity conversation identifier.")
             args.append(f"--conversation={conversation_id}")
-        settings_file = sandbox_root / "session_settings.json"
-        if settings_file.is_file():
-            args.extend(["--settings", str(settings_file)])
         return args
 
     async def _terminate_proc(self, proc: asyncio.subprocess.Process) -> None:
