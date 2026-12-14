@@ -90,7 +90,9 @@ async def test_group_policy_admin_api_validates_and_updates_running_handler(conf
         status = await response.json()
         assert status["allowed_group_ids"] == ["88", "99"]
         assert status["group_policies"] == {}
-        assert len(status["group_policy_defaults"]) == 19
+        assert len(status["group_policy_defaults"]) == 21
+        assert status["group_policy_defaults"]["llm_route"] == "default"
+        assert status["group_policy_defaults"]["long_memory_enabled"] is False
         assert status["group_policy_defaults"]["persona"] == ""
         assert status["group_policy_defaults"]["chime_enabled"] is True
         assert (await client.post(route, json=payload)).status == 401

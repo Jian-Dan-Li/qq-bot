@@ -197,6 +197,11 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_get("/api/memory/session", self._handle_memory_session)
         app.router.add_post("/api/memory/delete-item", self._handle_delete_item)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
+        app.router.add_get("/api/long-memory", self._handle_list_long_memory)
+        app.router.add_post("/api/long-memory/add", self._handle_add_long_memory)
+        app.router.add_post("/api/long-memory/delete", self._handle_delete_long_memory)
+        app.router.add_post("/api/long-memory/clear", self._handle_clear_long_memory)
+        app.router.add_post("/api/agy/reset-session", self._handle_reset_agy_session)
         app.router.add_post("/api/stickers/settings", self._handle_set_sticker_settings)
         app.router.add_post("/api/stickers/upload", self._handle_upload_stickers)
         app.router.add_get("/api/stickers/{category}/{filename}", self._handle_get_sticker_file)
@@ -381,6 +386,12 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             return auth_err
 
         stickers = await asyncio.to_thread(self._stickers.summary)
+        active_account = self._active_account()
+        long_memory_summary = (
+            await asyncio.to_thread(self._worker.long_memory.summary, active_account)
+            if (self._worker.long_memory is not None and active_account)
+            else {"total_facts": 0, "chats": [], "agy_sessions": []}
+        )
         session: SessionState = self._transport.session_state
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
         payload: dict[str, Any] = {
@@ -413,6 +424,12 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "group_policies": self._settings.get_group_policies(),
             "llm_provider": self._config.llm_provider,
             "llm_model": self._config.llm_model,
+            "agy_enabled": self._config.agy_enabled,
+            "agy_model": self._config.agy_model,
+            "agy_private_enabled": self._config.agy_private_enabled,
+            "agy_allow_web_search": self._config.agy_allow_web_search,
+            "long_memory_enabled": self._config.long_memory_enabled,
+            "long_memory_summary": long_memory_summary,
             "worker": {
                 "busy": self._worker.is_busy,
                 "pending": self._worker.pending_count,

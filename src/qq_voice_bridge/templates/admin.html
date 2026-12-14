@@ -378,6 +378,25 @@
           </table>
         </div>
         <div class="msg" id="memoryMsg" role="status"></div>
+        <div class="long-memory-panel" id="longMemoryPanel">
+          <div class="row digest-heading">
+            <h3>长期事实记忆</h3>
+            <div class="row">
+              <span class="meta" id="longMemoryCountMeta">0 条</span>
+              <button class="secondary small" id="refreshLongMemoryBtn" type="button" disabled>刷新列表</button>
+            </div>
+          </div>
+          <p class="meta">跨天跨会话自动检索的客观事实（私聊默认开启，核心小群可在分群策略中开启）。</p>
+          <div class="long-memory-form">
+            <select id="longMemoryChatSelect" aria-label="长期记忆会话" disabled></select>
+            <input type="text" id="longMemoryInput" maxlength="160" placeholder="手动添加一条要记住的事实（最多 160 字）" disabled />
+            <button class="secondary small" id="addLongMemoryBtn" type="button" disabled>添加记忆</button>
+          </div>
+          <div class="msg" id="longMemoryMsg" role="status"></div>
+          <div class="long-memory-list" id="longMemoryList">
+            <div class="meta">暂无长期事实记忆</div>
+          </div>
+        </div>
       </section>
     </main>
 

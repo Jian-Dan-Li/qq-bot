@@ -12,9 +12,11 @@ from typing import Any
 
 from ._health_stats import HealthStats
 from .admin_server import AdminServer
+from .agy_client import AgyCliClient
 from .config import BridgeConfig
 from .handlers import MessageHandler
 from .llm_client import CloudLLMClient
+from .long_memory import LongTermMemoryStore
 from .models import ChatType, SessionState, utc_now_iso
 from .onebot_client import OneBotTransport, OneBotWSClient
 from .settings import AccountSettingsStore
@@ -145,6 +147,9 @@ class BridgeApplication:
                 outbox_dir=demo_root / "outbox",
                 settings_file=demo_root / "account_modes.json",
                 memory_file=demo_root / "memory.json",
+                long_memory_file=demo_root / "long_memory.db",
+                agy_enabled=False,
+                agy_sandbox_dir=demo_root / "agy-sandbox",
                 stickers_dir=demo_root / "stickers",
                 tts_emotion_refs_file=demo_root / "voice_refs.json",
             )
@@ -162,6 +167,19 @@ class BridgeApplication:
         self._stickers: StickerStore = StickerStore(config.stickers_dir)
         self._health_stats = HealthStats()
         self._llm = CloudLLMClient(config, health_stats=self._health_stats)
+        self._long_memory = LongTermMemoryStore(
+            config.long_memory_file,
+            max_facts_per_chat=config.long_memory_max_facts,
+        )
+        self._agy: AgyCliClient | None = (
+            AgyCliClient(
+                config,
+                long_memory=self._long_memory,
+                health_stats=self._health_stats,
+            )
+            if config.agy_enabled
+            else None
+        )
         self._tts: GPTSoVITSClient = GPTSoVITSClient(config, settings=self._settings)
         self._demo_transport: DemoOneBotTransport | None = None
         self._ws_client: OneBotWSClient | None = None
@@ -191,6 +209,8 @@ class BridgeApplication:
             transport=transport,
             health_stats=self._health_stats,
             sticker_store=self._stickers,
+            long_memory=self._long_memory,
+            agy_client=self._agy,
         )
         self._digest = self._worker.daily_digest
         self._digest.demo_mode = demo_mode
@@ -300,6 +320,9 @@ class BridgeApplication:
             if self._demo_transport is not None:
                 await self._demo_transport.stop()
             await self._worker.stop()
+            if self._agy is not None:
+                await self._agy.close()
+            self._long_memory.close()
             await self._llm.close()
             await self._tts.close()
         finally:

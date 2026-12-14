@@ -146,7 +146,8 @@ async function testAuthenticationLifecycle() {
       group_policy_defaults: { muted: false, keyword_enabled: true, chime_enabled: true,
         chime_cooldown_sec: 30, chime_prob: 0.25, chime_min_msgs: 3, other_cooldown_sec: 15,
         vip_cooldown_sec: 5, repeat_enabled: true, repeat_cooldown_sec: 60,
-        poke_enabled: true, summary_enabled: true, digest_enabled: false, digest_time: "23:00",
+        poke_enabled: true, summary_enabled: true, llm_route: "default", long_memory_enabled: false,
+        digest_enabled: false, digest_time: "23:00",
         digest_target: "group", digest_private_qq: "", digest_min_msgs: 15 },
       allowed_private_qq: ["123", "456"], session: { connected: true, authorized: true }
     };`);
@@ -165,7 +166,8 @@ async function testAuthenticationLifecycle() {
   assert.equal(field("muted").value, "true");
   selector.value = "88";
   selector.listeners.change();
-  assert.equal(getNode("groupPolicyFields").children.length, 14);
+  assert.equal(getNode("groupPolicyFields").children.length, 16);
+  assert.deepEqual(field("llm_route").children.map(option => option.value), ["", "default", "agy"]);
   run('renderPresets({"陪伴": "温柔"})');
   field("persona_preset").value = "陪伴";
   field("persona_preset").listeners.input();

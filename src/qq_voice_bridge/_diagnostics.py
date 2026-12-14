@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ._health_stats import safe_error_message
+from .agy_client import probe_agy_health
 from .config import BridgeConfig
 from .llm_client import CloudLLMClient
 from .tts_client import GPTSoVITSClient
@@ -118,16 +119,23 @@ def _storage(config):
     return {"status": "ok" if healthy else "error", "directories": directories}
 
 
+async def _agy(config, enabled):
+    if not enabled:
+        return {"status": "skipped"}
+    return await probe_agy_health(config)
+
+
 async def run_diagnostics(
     config: BridgeConfig, onebot: dict, *, include_llm: bool, include_tts: bool, demo_mode: bool = False,
 ) -> dict:
-    primary, fallback, tts, storage = await asyncio.gather(
+    primary, fallback, agy, tts, storage = await asyncio.gather(
         _model(config, config.llm_model, include_llm and not demo_mode),
         _model(config, config.llm_fallback_model, include_llm and not demo_mode),
+        _agy(config, include_llm and not demo_mode),
         _tts(config, include_tts and not demo_mode),
         _timed(lambda: _local_check(_storage, config), _STORAGE_TIMEOUT_SECONDS),
     )
     if demo_mode:
-        for probe in (primary, fallback, tts):
+        for probe in (primary, fallback, agy, tts):
             probe["reason"] = "demo_mode"
-    return dict(onebot=onebot, primary=primary, fallback=fallback, tts=tts, storage=storage)
+    return dict(onebot=onebot, primary=primary, fallback=fallback, agy=agy, tts=tts, storage=storage)

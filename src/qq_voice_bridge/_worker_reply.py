@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from logging import Logger
 from typing import TYPE_CHECKING, Awaitable, Callable, Sequence
 
+from .agy_client import AgyError
 from .llm_client import LLMError
+from .long_memory import LongTermMemoryStore
 from .models import CommandTask, ImageAttachment
 
 if TYPE_CHECKING:
@@ -42,9 +44,26 @@ async def prepare_reply(
     voice_emotion: str | None = task.voice_emotion or None
     chosen_sticker: str | None = None
     persona = worker._settings.get_persona()
+    group_policy = None
     if task.chat_type == "group":
-        policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
-        persona = policy.persona or persona
+        group_policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+        persona = group_policy.persona or persona
+    use_long_memory = (
+        worker._long_memory is not None
+        and (
+            (task.chat_type == "private" and worker._config.long_memory_enabled)
+            or (task.chat_type == "group" and group_policy is not None and group_policy.long_memory_enabled)
+        )
+    )
+    use_agy = (
+        is_llm_turn
+        and worker._config.agy_enabled
+        and worker._agy is not None
+        and (
+            (task.chat_type == "private" and worker._config.agy_private_enabled)
+            or (task.chat_type == "group" and group_policy is not None and group_policy.llm_route == "agy")
+        )
+    )
     avail_emotions: list[str] = (
         worker._tts.available_emotions()  # type: ignore[attr-defined]
         if (send_voice and hasattr(worker._tts, "available_emotions"))
@@ -115,7 +134,7 @@ async def prepare_reply(
         if (
             task.image_urls
             and worker._config.vision_enabled
-            and worker._config.llm_provider.lower() == "gemini"
+            and (worker._config.llm_provider.lower() == "gemini" or use_agy)
         ):
             if worker._image_downloader is not None:
                 vision_images = await worker._image_downloader(task.image_urls)
@@ -133,54 +152,116 @@ async def prepare_reply(
                     "请坦白说明没看清这张图，不要瞎编图片内容。）"
                 )
 
-        try:
-            if use_ja_voice and hasattr(worker._llm, "generate_bilingual_ja_reply"):
-                bi_kwargs: dict[str, object] = {
-                    "history": history,
-                    "persona": persona,
-                }
-                if vision_images:
-                    bi_kwargs["images"] = vision_images
-                if len(avail_emotions) > 1:
-                    bi_kwargs["voice_emotions"] = avail_emotions
-                bilingual = await worker._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
-                    llm_prompt,
-                    **bi_kwargs,
+        long_memory_block = ""
+        if use_long_memory and worker._long_memory is not None:
+            recalled = worker._long_memory.recall_facts(
+                task.account_id,
+                task.chat_key,
+                task.argument,
+                limit=worker._config.long_memory_recall_limit,
+            )
+            long_memory_block = LongTermMemoryStore.format_memory_block(recalled)
+
+        effective_persona = (
+            f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
+        )
+
+        answered_by_agy = False
+        if use_agy and worker._agy is not None:
+            try:
+                if use_ja_voice:
+                    bilingual = await worker._agy.generate_bilingual_ja_reply(
+                        llm_prompt,
+                        account_id=task.account_id,
+                        chat_key=task.chat_key,
+                        history=history,
+                        persona=persona,
+                        voice_emotions=avail_emotions if len(avail_emotions) > 1 else None,
+                        images=vision_images or None,
+                        long_memory_block=long_memory_block,
+                    )
+                    reply_text = bilingual.text
+                    voice_text = bilingual.voice_text
+                    if bilingual.emotion:
+                        voice_emotion = bilingual.emotion
+                    elif avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                else:
+                    reply_text, chosen_sticker = await worker._agy.generate_reply_with_sticker(
+                        llm_prompt,
+                        account_id=task.account_id,
+                        chat_key=task.chat_key,
+                        history=history,
+                        persona=persona,
+                        sticker_categories=avail_stickers or None,
+                        images=vision_images or None,
+                        long_memory_block=long_memory_block,
+                    )
+                    voice_text = reply_text
+                    if send_voice and not voice_emotion and avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                answered_by_agy = True
+            except AgyError as exc:
+                get_logger().warning(
+                    "Antigravity route failed for %s (%s); falling back to cloud LLM.",
+                    task.chat_key,
+                    exc,
                 )
-                reply_text = bilingual.text
-                voice_text = bilingual.voice_text
-                if bilingual.emotion:
-                    voice_emotion = bilingual.emotion
-                elif avail_emotions:
-                    voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-            elif (avail_stickers or vision_images) and hasattr(
-                worker._llm, "generate_reply_with_sticker"
-            ):
-                kwargs: dict[str, object] = {
-                    "history": history,
-                    "persona": persona,
-                    "sticker_categories": avail_stickers or None,
-                }
-                if vision_images:
-                    kwargs["images"] = vision_images
-                reply_text, chosen_sticker = await worker._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
-                    llm_prompt,
-                    **kwargs,
-                )
-                voice_text = reply_text
-                if send_voice and not voice_emotion and avail_emotions:
-                    voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-            else:
-                reply_text = await worker._llm.generate_reply(
-                    llm_prompt,
-                    history=history,
-                    persona=persona,
-                )
-                voice_text = reply_text
-                if send_voice and not voice_emotion and avail_emotions:
-                    voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-        except LLMError as exc:
-            return exc
+                if worker._health_stats is not None:
+                    worker._health_stats.record("fallback")
+
+        if not answered_by_agy:
+            cloud_vision_images = (
+                vision_images if worker._config.llm_provider.lower() == "gemini" else []
+            )
+            try:
+                if use_ja_voice and hasattr(worker._llm, "generate_bilingual_ja_reply"):
+                    bi_kwargs: dict[str, object] = {
+                        "history": history,
+                        "persona": effective_persona,
+                    }
+                    if cloud_vision_images:
+                        bi_kwargs["images"] = cloud_vision_images
+                    if len(avail_emotions) > 1:
+                        bi_kwargs["voice_emotions"] = avail_emotions
+                    bilingual = await worker._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
+                        llm_prompt,
+                        **bi_kwargs,
+                    )
+                    reply_text = bilingual.text
+                    voice_text = bilingual.voice_text
+                    if bilingual.emotion:
+                        voice_emotion = bilingual.emotion
+                    elif avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                elif (avail_stickers or cloud_vision_images) and hasattr(
+                    worker._llm, "generate_reply_with_sticker"
+                ):
+                    kwargs: dict[str, object] = {
+                        "history": history,
+                        "persona": effective_persona,
+                        "sticker_categories": avail_stickers or None,
+                    }
+                    if cloud_vision_images:
+                        kwargs["images"] = cloud_vision_images
+                    reply_text, chosen_sticker = await worker._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
+                        llm_prompt,
+                        **kwargs,
+                    )
+                    voice_text = reply_text
+                    if send_voice and not voice_emotion and avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                else:
+                    reply_text = await worker._llm.generate_reply(
+                        llm_prompt,
+                        history=history,
+                        persona=effective_persona,
+                    )
+                    voice_text = reply_text
+                    if send_voice and not voice_emotion and avail_emotions:
+                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+            except LLMError as exc:
+                return exc
 
     return _PreparedReply(
         text=reply_text,

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import asdict
 
 from aiohttp import web
 
 from ._group_policy import is_group_id
 from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError
+
+_VALID_CHAT_KEY_RE = re.compile(r"^(?:private|group):[0-9]{1,20}$", re.ASCII)
+
+
+def _is_valid_chat_key(value: object) -> bool:
+    return isinstance(value, str) and bool(_VALID_CHAT_KEY_RE.fullmatch(value.strip()))
 
 
 class SettingsHandlers:
@@ -199,10 +206,123 @@ class SettingsHandlers:
         valid_chat = isinstance(chat_key, str) and bool(chat_key.strip())
         if body.keys() == {"account_id", "chat_key"} and valid_account and valid_chat:
             cleared = self._worker.memory.clear_chat(account_id, chat_key)
+            await self._worker.reset_agy_session(account_id, chat_key)
         elif body.keys() == {"scope", "account_id"} and body["scope"] == "account" and valid_account:
             cleared = self._worker.memory.clear_all(account_id)
+            await self._worker.reset_all_agy_sessions(account_id)
         elif body.keys() == {"scope", "confirm"} and body["scope"] == "all" and body["confirm"] is True:
             cleared = self._worker.memory.clear_all()
+            await self._worker.reset_all_agy_sessions()
         else:
             return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)
         return web.json_response({"cleared": cleared})
+
+    async def _handle_list_long_memory(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        if self._worker.long_memory is None:
+            return web.json_response({"account_id": account, "facts": []})
+        if set(request.query.keys()) - {"chat_key"}:
+            return web.json_response({"error": "包含不支持的查询参数。"}, status=400)
+        chat_key_raw = request.query.get("chat_key", "").strip()
+        if chat_key_raw and not _is_valid_chat_key(chat_key_raw):
+            return web.json_response({"error": "会话标识 chat_key 无效。"}, status=400)
+        chat_key = chat_key_raw or None
+        facts = await asyncio.to_thread(
+            self._worker.long_memory.list_facts,
+            account,
+            chat_key=chat_key,
+            limit=120,
+        )
+        return web.json_response({
+            "account_id": account,
+            "chat_key": chat_key or "",
+            "facts": [fact.to_dict() for fact in facts],
+        })
+
+    async def _handle_add_long_memory(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        if self._worker.long_memory is None:
+            return web.json_response({"error": "长期记忆未初始化。"}, status=503)
+        body = await self._read_json_object(request, max_bytes=4096)
+        if body.keys() - {"chat_key", "content"}:
+            return web.json_response({"error": "仅支持 chat_key 与 content 字段。"}, status=400)
+        chat_key = body.get("chat_key")
+        content = body.get("content")
+        if not _is_valid_chat_key(chat_key):
+            return web.json_response({"error": "请选择有效的会话标识（如 private:QQ号 或 group:群号）。"}, status=400)
+        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 160:
+            return web.json_response({"error": "记忆内容不能为空且不超过 160 字。"}, status=400)
+        fact = await asyncio.to_thread(
+            self._worker.long_memory.add_fact,
+            account,
+            chat_key.strip(),
+            content.strip(),
+            importance=0.9,
+            source="manual",
+        )
+        if fact is None:
+            return web.json_response({"error": "记忆内容过短、无效或包含敏感信息，未保存。"}, status=400)
+        return web.json_response({"fact": fact.to_dict()})
+
+    async def _handle_delete_long_memory(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        if self._worker.long_memory is None:
+            return web.json_response({"error": "长期记忆未初始化。"}, status=503)
+        body = await self._read_json_object(request, max_bytes=1024)
+        fact_id = body.get("id")
+        if body.keys() != {"id"} or type(fact_id) is not int or fact_id <= 0:
+            return web.json_response({"error": "请提供有效的正整数记忆 ID。"}, status=400)
+        removed = await asyncio.to_thread(self._worker.long_memory.delete_fact, account, fact_id)
+        if not removed:
+            return web.json_response({"error": "该长期记忆不存在。"}, status=404)
+        return web.json_response({"deleted": True})
+
+    async def _handle_clear_long_memory(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        if self._worker.long_memory is None:
+            return web.json_response({"cleared": 0})
+        body = await self._read_json_object(request, max_bytes=1024)
+        chat_key = body.get("chat_key")
+        if body.keys() == {"chat_key"} and _is_valid_chat_key(chat_key):
+            cleared = await asyncio.to_thread(
+                self._worker.long_memory.clear_chat_facts, account, chat_key.strip()
+            )
+        elif body.keys() == {"scope", "confirm"} and body["scope"] == "account" and body["confirm"] is True:
+            cleared = await asyncio.to_thread(self._worker.long_memory.clear_all_facts, account)
+        else:
+            return web.json_response({"error": "请明确指定要清空的会话或确认清空当前账号长期记忆。"}, status=400)
+        return web.json_response({"cleared": cleared})
+
+    async def _handle_reset_agy_session(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        account = self._active_account()
+        if not account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
+        body = await self._read_json_object(request, max_bytes=1024)
+        chat_key = body.get("chat_key")
+        if body.keys() != {"chat_key"} or not _is_valid_chat_key(chat_key):
+            return web.json_response({"error": "请指定有效会话 chat_key。"}, status=400)
+        reset = await self._worker.reset_agy_session(account, chat_key.strip())
+        return web.json_response({"reset": reset})

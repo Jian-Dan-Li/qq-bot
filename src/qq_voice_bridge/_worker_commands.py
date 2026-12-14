@@ -21,6 +21,7 @@ async def handle_clear(
     message: str,
 ) -> None:
     cleared = worker._memory.clear_chat(task.account_id, task.chat_key)
+    await worker.reset_agy_session(task.account_id, task.chat_key)
     if mode == "voice":
         try:
             if await worker._synthesize_and_deliver_voice(

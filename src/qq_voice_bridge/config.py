@@ -198,6 +198,26 @@ class BridgeConfig:
     memory_max_turns: int = 10
     memory_ttl_sec: int = 7200
 
+    # Long-term SQLite factual memory (private chats + opted-in core groups)
+    long_memory_enabled: bool = True
+    long_memory_file: Path = field(default_factory=lambda: Path("./data/long_memory.db"))
+    long_memory_max_facts: int = 200
+    long_memory_recall_limit: int = 6
+
+    # Antigravity CLI headless persistent agent sessions (hybrid routing for private / core groups)
+    agy_enabled: bool = False
+    agy_bin_path: str = ""
+    agy_model: str = "gemini-4-neon-low"
+    agy_effort: str = ""
+    agy_sandbox_dir: Path = field(default_factory=lambda: Path("./data/agy-sandbox"))
+    agy_private_enabled: bool = True
+    agy_allow_web_search: bool = True
+    agy_max_turns_per_session: int = 15
+    agy_idle_reset_sec: int = 7200
+    agy_timeout_sec: float = 60.0
+    agy_warm_pool_size: int = 2
+    agy_warm_idle_sec: int = 900
+
     # GPT-SoVITS (/tts: v2ProPlus / v5dev / v5turbo)
     tts_url: str = "http://127.0.0.1:9880/tts"
     tts_ref_audio: str = ""
@@ -272,6 +292,16 @@ class BridgeConfig:
             raise ValueError(
                 f"VOICE_LANGUAGE must be 'same' or 'ja', got {self.voice_language!r}"
             )
+        if not math.isfinite(self.agy_timeout_sec) or self.agy_timeout_sec <= 0:
+            raise ValueError("AGY_TIMEOUT_SEC must be finite and positive.")
+        if self.agy_effort and self.agy_effort.lower() not in {"none", "low", "medium", "high", "xhigh", "max"}:
+            raise ValueError(
+                f"AGY_EFFORT must be one of none/low/medium/high/xhigh/max, got {self.agy_effort!r}"
+            )
+        if type(self.agy_max_turns_per_session) is not int or self.agy_max_turns_per_session < 1:
+            raise ValueError("AGY_MAX_TURNS_PER_SESSION must be an integer >= 1.")
+        if type(self.agy_warm_pool_size) is not int or self.agy_warm_pool_size < 0:
+            raise ValueError("AGY_WARM_POOL_SIZE must be an integer >= 0.")
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> BridgeConfig:
@@ -393,6 +423,26 @@ class BridgeConfig:
             ),
             memory_max_turns=_parse_int(os.getenv("MEMORY_MAX_TURNS"), 10, minimum=1),
             memory_ttl_sec=_parse_int(os.getenv("MEMORY_TTL_SEC"), 7200, minimum=60),
+            long_memory_enabled=_parse_bool(os.getenv("LONG_MEMORY_ENABLED"), True),
+            long_memory_file=Path(
+                os.getenv("LONG_MEMORY_FILE", "./data/long_memory.db").strip() or "./data/long_memory.db"
+            ),
+            long_memory_max_facts=_parse_int(os.getenv("LONG_MEMORY_MAX_FACTS"), 200, minimum=20),
+            long_memory_recall_limit=_parse_int(os.getenv("LONG_MEMORY_RECALL_LIMIT"), 6, minimum=1, maximum=20),
+            agy_enabled=_parse_bool(os.getenv("AGY_ENABLED"), False),
+            agy_bin_path=os.getenv("AGY_BIN_PATH", "").strip(),
+            agy_model=os.getenv("AGY_MODEL", "gemini-4-neon-low").strip() or "gemini-4-neon-low",
+            agy_effort=os.getenv("AGY_EFFORT", "").strip().lower(),
+            agy_sandbox_dir=Path(
+                os.getenv("AGY_SANDBOX_DIR", "./data/agy-sandbox").strip() or "./data/agy-sandbox"
+            ),
+            agy_private_enabled=_parse_bool(os.getenv("AGY_PRIVATE_ENABLED"), True),
+            agy_allow_web_search=_parse_bool(os.getenv("AGY_ALLOW_WEB_SEARCH"), True),
+            agy_max_turns_per_session=_parse_int(os.getenv("AGY_MAX_TURNS_PER_SESSION"), 15, minimum=1),
+            agy_idle_reset_sec=_parse_int(os.getenv("AGY_IDLE_RESET_SEC"), 7200, minimum=60),
+            agy_timeout_sec=_parse_float(os.getenv("AGY_TIMEOUT_SEC"), 60.0, minimum=5.0),
+            agy_warm_pool_size=_parse_int(os.getenv("AGY_WARM_POOL_SIZE"), 2, minimum=0, maximum=8),
+            agy_warm_idle_sec=_parse_int(os.getenv("AGY_WARM_IDLE_SEC"), 900, minimum=60),
             tts_url=os.getenv("TTS_URL", "http://127.0.0.1:9880/tts").strip(),
             tts_ref_audio=os.getenv("TTS_REF_AUDIO", "").strip(),
             tts_ref_text=os.getenv("TTS_REF_TEXT", "").strip(),

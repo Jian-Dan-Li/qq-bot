@@ -98,8 +98,10 @@ async function refreshMemory(view, index) {
 
 function updateMemoryButtons() {
   for (const button of document.querySelectorAll("#sec-memory button")) {
+    if (button.closest && button.closest("#longMemoryPanel")) continue;
     button.disabled = !authenticated || Boolean(memoryRequest);
   }
+  if (typeof updateLongMemoryControls === "function") updateLongMemoryControls();
 }
 
 async function clearMemory(scope, target) {
@@ -145,3 +147,226 @@ async function clearMemory(scope, target) {
 document.getElementById("clearAllMemoryBtn").addEventListener("click", () => {
   if (window.confirm("确认清空所有账号的对话记忆？")) clearMemory({ scope: "all", confirm: true }, "所有账号");
 });
+
+const longMemoryCountMeta = document.getElementById("longMemoryCountMeta");
+const longMemoryChatSelect = document.getElementById("longMemoryChatSelect");
+const longMemoryInput = document.getElementById("longMemoryInput");
+const addLongMemoryBtn = document.getElementById("addLongMemoryBtn");
+const refreshLongMemoryBtn = document.getElementById("refreshLongMemoryBtn");
+const longMemoryMsg = document.getElementById("longMemoryMsg");
+const longMemoryList = document.getElementById("longMemoryList");
+let longMemoryBusy = false;
+let longMemorySummarySig = "";
+let longMemoryChatOptions = [];
+let longMemoryFacts = [];
+
+function updateLongMemoryControls() {
+  const ready = Boolean(authenticated && memoryAccount && !longMemoryBusy);
+  const hasChat = Boolean(longMemoryChatSelect.value);
+  refreshLongMemoryBtn.disabled = !ready;
+  longMemoryChatSelect.disabled = !ready || !longMemoryChatOptions.length;
+  longMemoryInput.disabled = !ready || !hasChat;
+  addLongMemoryBtn.disabled = !ready || !hasChat;
+  for (const btn of longMemoryList.querySelectorAll ? longMemoryList.querySelectorAll("button") : []) {
+    btn.disabled = !ready;
+  }
+}
+
+function clearLongMemoryUI() {
+  longMemoryBusy = false;
+  longMemorySummarySig = "";
+  longMemoryChatOptions = [];
+  longMemoryFacts = [];
+  longMemoryCountMeta.textContent = "0 条";
+  longMemoryChatSelect.replaceChildren();
+  longMemoryChatSelect.value = "";
+  longMemoryInput.value = "";
+  longMemoryMsg.textContent = "";
+  longMemoryList.replaceChildren(element("div", "meta", "暂无长期事实记忆"));
+  updateLongMemoryControls();
+}
+
+function renderLongMemoryFacts(facts) {
+  longMemoryFacts = Array.isArray(facts) ? facts : [];
+  longMemoryCountMeta.textContent = `${longMemoryFacts.length} 条`;
+  if (!longMemoryFacts.length) {
+    longMemoryList.replaceChildren(element("div", "meta", "暂无长期事实记忆"));
+    updateLongMemoryControls();
+    return;
+  }
+  const nodes = longMemoryFacts.map(fact => {
+    const item = element("div", "long-memory-item");
+    const head = element("div", "long-memory-head");
+    const left = element("div", "row");
+    left.append(
+      element("code", "", fact.chat_key),
+      element("span", "badge" + (fact.source === "manual" ? " badge-ok" : ""), fact.source === "manual" ? "手动" : "自动"),
+      element("span", "meta", shortTime(fact.updated_at)),
+    );
+    const delBtn = actionButton("danger small", "删除", () => deleteLongMemoryFact(fact.id));
+    head.append(left, delBtn);
+    item.append(head, element("p", "memory-content", fact.content));
+    return item;
+  });
+  longMemoryList.replaceChildren(...nodes);
+  updateLongMemoryControls();
+  scheduleRailScrollSync();
+}
+
+function renderLongMemorySummary(data, forceLoad = false) {
+  const summary = data.long_memory_summary || { total_facts: 0, chats: [] };
+  const keys = [];
+  const seen = new Set();
+  const pushKey = key => {
+    if (typeof key === "string" && key && !seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  };
+  for (const id of data.allowed_private_qq || []) pushKey(`private:${id}`);
+  for (const id of data.allowed_group_ids || []) pushKey(`group:${id}`);
+  for (const item of summary.chats || []) pushKey(item.chat_key);
+
+  if (JSON.stringify(keys) !== JSON.stringify(longMemoryChatOptions)) {
+    const prev = longMemoryChatSelect.value;
+    longMemoryChatOptions = keys;
+    longMemoryChatSelect.replaceChildren(
+      ...keys.map(key => {
+        const opt = element("option", "", key);
+        opt.value = key;
+        return opt;
+      })
+    );
+    longMemoryChatSelect.value = keys.includes(prev) ? prev : (keys[0] || "");
+  }
+  const sig = `${memoryAccount || ""}|${JSON.stringify(summary)}`;
+  if (!memoryAccount) {
+    longMemoryCountMeta.textContent = "0 条";
+    longMemoryList.replaceChildren(element("div", "meta", "在线授权后可查看长期事实记忆"));
+    updateLongMemoryControls();
+    return;
+  }
+  const totalFacts = Number(summary.total_facts || 0);
+  if (totalFacts === 0) {
+    longMemorySummarySig = sig;
+    renderLongMemoryFacts([]);
+    return;
+  }
+  if (forceLoad || sig !== longMemorySummarySig) {
+    longMemorySummarySig = sig;
+    loadLongMemoryFacts();
+  } else {
+    updateLongMemoryControls();
+  }
+}
+
+async function loadLongMemoryFacts() {
+  if (!authenticated || !memoryAccount || longMemoryBusy) return;
+  const generation = authGeneration;
+  longMemoryBusy = true;
+  updateLongMemoryControls();
+  try {
+    const res = await adminFetch("/api/long-memory");
+    if (generation !== authGeneration) return;
+    const body = await res.json();
+    if (generation !== authGeneration) return;
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    renderLongMemoryFacts(body.facts || []);
+  } catch (error) {
+    if (generation === authGeneration && error.name !== "AbortError") {
+      longMemoryMsg.className = "msg err";
+      longMemoryMsg.textContent = `加载长期记忆失败：${error.message || "请重试"}`;
+    }
+  } finally {
+    if (generation === authGeneration) {
+      longMemoryBusy = false;
+      updateLongMemoryControls();
+    }
+  }
+}
+
+async function addLongMemoryFact() {
+  if (!authenticated || !memoryAccount || longMemoryBusy) return;
+  const chatKey = longMemoryChatSelect.value;
+  const content = longMemoryInput.value.trim();
+  if (!chatKey) {
+    longMemoryMsg.className = "msg err";
+    longMemoryMsg.textContent = "请先选择会话。";
+    return;
+  }
+  if (!content) {
+    longMemoryMsg.className = "msg err";
+    longMemoryMsg.textContent = "请输入要记住的内容。";
+    return;
+  }
+  const generation = authGeneration;
+  longMemoryBusy = true;
+  updateLongMemoryControls();
+  longMemoryMsg.className = "msg";
+  longMemoryMsg.textContent = "正在保存长期记忆…";
+  try {
+    const res = await adminFetch("/api/long-memory/add", {
+      method: "POST",
+      body: JSON.stringify({ chat_key: chatKey, content }),
+    });
+    if (generation !== authGeneration) return;
+    const body = await res.json();
+    if (generation !== authGeneration) return;
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    longMemoryInput.value = "";
+    longMemoryMsg.className = "msg ok";
+    longMemoryMsg.textContent = "已保存到长期事实记忆。";
+    longMemoryBusy = false;
+    await loadLongMemoryFacts();
+  } catch (error) {
+    if (generation === authGeneration && error.name !== "AbortError") {
+      longMemoryMsg.className = "msg err";
+      longMemoryMsg.textContent = `保存失败：${error.message || "请重试"}`;
+    }
+  } finally {
+    if (generation === authGeneration) {
+      longMemoryBusy = false;
+      updateLongMemoryControls();
+    }
+  }
+}
+
+async function deleteLongMemoryFact(id) {
+  if (!authenticated || !memoryAccount || longMemoryBusy) return;
+  if (!window.confirm("确认删除这条长期事实记忆？")) return;
+  const generation = authGeneration;
+  longMemoryBusy = true;
+  updateLongMemoryControls();
+  longMemoryMsg.className = "msg";
+  longMemoryMsg.textContent = "正在删除…";
+  try {
+    const res = await adminFetch("/api/long-memory/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+    if (generation !== authGeneration) return;
+    const body = await res.json();
+    if (generation !== authGeneration) return;
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    longMemoryMsg.className = "msg ok";
+    longMemoryMsg.textContent = "已删除该条长期记忆。";
+    longMemoryBusy = false;
+    await loadLongMemoryFacts();
+  } catch (error) {
+    if (generation === authGeneration && error.name !== "AbortError") {
+      longMemoryMsg.className = "msg err";
+      longMemoryMsg.textContent = `删除失败：${error.message || "请重试"}`;
+    }
+  } finally {
+    if (generation === authGeneration) {
+      longMemoryBusy = false;
+      updateLongMemoryControls();
+    }
+  }
+}
+
+refreshLongMemoryBtn.addEventListener("click", () => {
+  longMemoryMsg.textContent = "";
+  loadLongMemoryFacts();
+});
+addLongMemoryBtn.addEventListener("click", () => addLongMemoryFact());

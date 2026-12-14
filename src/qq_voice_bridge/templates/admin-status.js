@@ -69,7 +69,7 @@ diagnosticsBtn.addEventListener("click", async () => {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const results = await res.json();
     if (generation !== authGeneration || controller.signal.aborted) return;
-    const services = { onebot: "OneBot", primary: "主模型", fallback: "备用模型", tts: "TTS", storage: "存储" };
+    const services = { onebot: "OneBot", primary: "主模型", fallback: "备用模型", agy: "Antigravity", tts: "TTS", storage: "存储" };
     const states = { ok: ["ok", "正常"], error: ["err", "异常"], skipped: ["warn", "跳过"], unconfigured: ["warn", "未配置"] };
     const badges = Object.entries(services).map(([key, label]) => {
       const result = results[key];
@@ -130,7 +130,8 @@ function renderStatus(data, syncForms) {
     ? (s.nickname ? `${s.account_id} (${s.nickname})` : s.account_id)
     : "未登录";
   const chatLabel = data.natural_chat_enabled ? "自然对话" : "仅指令";
-  document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model} · ${chatLabel}`;
+  const agyLabel = data.agy_enabled ? ` + AGY (${data.agy_model || "agy"})` : "";
+  document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model}${agyLabel} · ${chatLabel}`;
   document.getElementById("queueInfo").textContent =
     `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
 
@@ -172,6 +173,7 @@ function renderStatus(data, syncForms) {
   if (expandedMemory && expandedMemory.summary !== memorySummary(expandedMemory)) {
     refreshMemory(expandedMemory);
   }
+  renderLongMemorySummary(data, syncForms);
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;

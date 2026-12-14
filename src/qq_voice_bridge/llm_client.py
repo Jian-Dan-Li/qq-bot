@@ -302,6 +302,21 @@ class CloudLLMClient:
             raise LLMError("Group summary returned empty text.")
         return cleaned
 
+    async def extract_long_term_facts(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        """Run a lightweight non-conversational completion for background fact extraction."""
+        if not system_prompt.strip() or not user_prompt.strip():
+            return "[]"
+        return await self._generate_with_fallback(
+            system_prompt,
+            [],
+            user_prompt,
+            temperature=0.2,
+        )
+
     async def _call_gemini(
         self,
         api_key: str,

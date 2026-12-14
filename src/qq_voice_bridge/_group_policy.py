@@ -30,6 +30,8 @@ class GroupPolicy:
     digest_target: str = "group"
     digest_private_qq: str = ""
     digest_min_msgs: int = 15
+    llm_route: str = "default"
+    long_memory_enabled: bool = False
 
     @classmethod
     def from_config(cls, config: BridgeConfig) -> GroupPolicy:
@@ -50,7 +52,7 @@ class GroupPolicy:
 
 
 _BOOLEAN_FIELDS = {
-    "digest_enabled",
+    "digest_enabled", "long_memory_enabled",
     "muted", "keyword_enabled", "chime_enabled", "repeat_enabled", "poke_enabled", "summary_enabled",
 }
 _COOLDOWN_FIELDS = {
@@ -63,6 +65,10 @@ def is_group_id(value: object) -> bool:
 
 
 def validate_policy_value(field: str, value: Any) -> bool | int | float | str:
+    if field == "llm_route":
+        if value in ("default", "agy"):
+            return value
+        raise ValueError("模型路由必须为 default 或 agy。")
     if field == "digest_time":
         if isinstance(value, str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
             return value

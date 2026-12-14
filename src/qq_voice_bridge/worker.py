@@ -5,9 +5,11 @@ import logging
 import random
 import time
 from collections import OrderedDict, deque
+from pathlib import Path
 from typing import Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
+from .agy_client import AgyCliClient
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
     BUSY_NOTICE_COOLDOWN_SEC, MAX_BUSY_NOTICES, TEXT_BUSY_MESSAGE, DeliveryTimeout,
@@ -20,6 +22,12 @@ from .llm_client import (
     LLMProviderProtocol,
     download_images_for_vision,
     sanitize_error_detail,
+)
+from .long_memory import (
+    LongTermMemoryStore,
+    build_fact_extraction_prompts,
+    extract_rule_facts,
+    parse_extracted_facts,
 )
 from .memory import ConversationMemoryStore
 from .models import ChatType, CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
@@ -64,6 +72,8 @@ class BridgeWorker(WorkerDelivery):
         sticker_store: StickerStore | None = None,
         image_downloader: Callable[[Sequence[str]], Awaitable[list[ImageAttachment]]] | None = None,
         vision_allowed_hosts: Collection[str] | None = None,
+        long_memory: LongTermMemoryStore | None = None,
+        agy_client: AgyCliClient | None = None,
     ) -> None:
         self._health_stats = health_stats
         self._config = config
@@ -77,6 +87,21 @@ class BridgeWorker(WorkerDelivery):
             max_turns=config.memory_max_turns,
             ttl_sec=config.memory_ttl_sec,
         )
+        self._owns_long_memory = long_memory is None
+        if long_memory is not None:
+            self._long_memory: LongTermMemoryStore | None = long_memory
+        else:
+            default_lm = Path("./data/long_memory.db")
+            lm_path = config.long_memory_file
+            if lm_path == default_lm and config.memory_file.parent != Path("./data"):
+                lm_path = config.memory_file.parent / "long_memory.db"
+            self._long_memory = LongTermMemoryStore(
+                lm_path,
+                max_facts_per_chat=config.long_memory_max_facts,
+            )
+        self._agy: AgyCliClient | None = agy_client
+        self._extract_counters: dict[tuple[str, str], int] = {}
+        self._extract_tasks: set[asyncio.Task[None]] = set()
         self._random = random_fn or random.random
         self._crowd_checker = crowd_checker
         self._on_bot_message_sent = on_bot_message_sent
@@ -108,6 +133,24 @@ class BridgeWorker(WorkerDelivery):
     @property
     def memory(self) -> ConversationMemoryStore:
         return self._memory
+
+    @property
+    def long_memory(self) -> LongTermMemoryStore | None:
+        return self._long_memory
+
+    async def reset_agy_session(self, account_id: str, chat_key: str) -> bool:
+        if self._agy is not None:
+            return await self._agy.reset_session(account_id, chat_key)
+        if self._long_memory is not None:
+            return self._long_memory.clear_agy_session(account_id, chat_key)
+        return False
+
+    async def reset_all_agy_sessions(self, account_id: str | None = None) -> int:
+        if self._agy is not None:
+            return await self._agy.reset_all_sessions(account_id)
+        if self._long_memory is not None:
+            return self._long_memory.clear_all_agy_sessions(account_id)
+        return 0
 
     def recent_logs(self) -> list[dict[str, object]]:
         return [entry.to_dict() for entry in reversed(self._logs)]
@@ -219,6 +262,13 @@ class BridgeWorker(WorkerDelivery):
             notice.cancel()
         if notices:
             await asyncio.gather(*notices, return_exceptions=True)
+        extract_tasks = tuple(self._extract_tasks)
+        for extract_task in extract_tasks:
+            extract_task.cancel()
+        if extract_tasks:
+            await asyncio.gather(*extract_tasks, return_exceptions=True)
+        if self._owns_long_memory and self._long_memory is not None:
+            self._long_memory.close()
 
     async def on_session_change(self, old_state: SessionState, new_state: SessionState) -> None:
         """Drop pending tasks from previous connections or accounts when switching/disconnecting."""
@@ -366,6 +416,8 @@ class BridgeWorker(WorkerDelivery):
             return
         start_ts = time.monotonic()
         budget = max(self._config.llm_timeout_sec, self._config.tts_timeout_sec)
+        if self._config.agy_enabled and self._agy is not None:
+            budget = max(budget, self._config.agy_timeout_sec + self._config.llm_timeout_sec)
         token = generation_deadline.set(start_ts + budget)
         try:
             await self._process_one(task, start_ts, budget)
@@ -539,4 +591,104 @@ class BridgeWorker(WorkerDelivery):
                 reply.memory_user_text,
                 reply.text,
                 expected_generation=memory_generation,
+            )
+            self._maybe_update_long_memory(task, reply.memory_user_text, memory_generation)
+
+    def _is_long_memory_active(self, task: CommandTask) -> bool:
+        if self._long_memory is None:
+            return False
+        if task.chat_type == "private":
+            return self._config.long_memory_enabled
+        if task.chat_type == "group":
+            policy = self._settings.resolve_group_policy(task.target_id, self._config)
+            return policy.long_memory_enabled
+        return False
+
+    def _maybe_update_long_memory(
+        self,
+        task: CommandTask,
+        user_text: str,
+        memory_generation: tuple[int, int, int],
+    ) -> None:
+        if self._long_memory is None or not self._is_long_memory_active(task):
+            return
+        if memory_generation != self._memory.get_clear_generation(task.account_id, task.chat_key):
+            return
+        # 1. Zero-token rule extraction
+        for fact_text, importance in extract_rule_facts(user_text):
+            self._long_memory.add_fact(
+                task.account_id,
+                task.chat_key,
+                fact_text,
+                speaker_id=task.sender_id,
+                importance=importance,
+                source="auto",
+            )
+        # 2. Periodic async LLM extraction every 4 turns (non-blocking, bounded)
+        scope = (task.account_id, task.chat_key)
+        count = self._extract_counters.get(scope, 0) + 1
+        self._extract_counters[scope] = count
+        if (
+            count % 4 == 0
+            and not self._stop_event.is_set()
+            and hasattr(self._llm, "extract_long_term_facts")
+            and len(self._extract_tasks) < 4
+        ):
+            history_snapshot = self._memory.get_history(task.account_id, task.chat_key)[-8:]
+            long_memory_generation = self._long_memory.get_clear_generation(
+                task.account_id, task.chat_key
+            )
+            bg_task = asyncio.create_task(
+                self._extract_facts_background(
+                    task.account_id,
+                    task.chat_key,
+                    task.sender_id,
+                    history_snapshot,
+                    memory_generation,
+                    long_memory_generation,
+                ),
+                name=f"long-memory-extract:{task.chat_key}",
+            )
+            self._extract_tasks.add(bg_task)
+            bg_task.add_done_callback(self._extract_tasks.discard)
+
+    async def _extract_facts_background(
+        self,
+        account_id: str,
+        chat_key: str,
+        speaker_id: str,
+        turns: list,
+        expected_generation: tuple[int, int, int],
+        expected_long_generation: tuple[int, int, int] | None = None,
+    ) -> None:
+        if self._long_memory is None or self._stop_event.is_set():
+            return
+        if expected_long_generation is None:
+            expected_long_generation = self._long_memory.get_clear_generation(account_id, chat_key)
+        existing = [
+            f.content for f in self._long_memory.list_facts(account_id, chat_key=chat_key, limit=15)
+        ]
+        sys_prompt, user_prompt = build_fact_extraction_prompts(turns, existing)
+        if not sys_prompt or not user_prompt:
+            return
+        try:
+            async with asyncio.timeout(min(self._config.llm_timeout_sec, 15.0)):
+                raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.debug("Background long-memory extraction skipped for %s: %s", chat_key, sanitize_error_detail(str(exc)))
+            return
+        if self._stop_event.is_set():
+            return
+        if expected_generation != self._memory.get_clear_generation(account_id, chat_key):
+            return
+        if expected_long_generation != self._long_memory.get_clear_generation(account_id, chat_key):
+            return
+        for fact_text, importance in parse_extracted_facts(raw):
+            self._long_memory.add_fact(
+                account_id,
+                chat_key,
+                fact_text,
+                speaker_id=speaker_id,
+                importance=importance,
+                source="auto",
             )

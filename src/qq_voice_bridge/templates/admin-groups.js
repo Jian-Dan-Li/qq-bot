@@ -11,6 +11,8 @@ const GROUP_POLICY_FIELDS = {
   repeat_cooldown_sec: { label: "复读冷却（秒）", min: 0 },
   poke_enabled: { label: "拍一拍回复" },
   summary_enabled: { label: "群聊总结" },
+  llm_route: { label: "模型路由", options: { default: "云端 API", agy: "Antigravity" } },
+  long_memory_enabled: { label: "长期事实记忆" },
   persona_preset: { label: "本群专属人设" },
   persona: { label: "自定义人设" },
 };
@@ -178,6 +180,12 @@ function renderGroupPolicyForm() {
       } else if (key === "persona") {
         input.placeholder = "留空继承全局";
         input.maxLength = 2000;
+      } else if (field.options) {
+        const defaultLabel = field.options[defaultValue] ?? String(defaultValue ?? "");
+        input.append(
+          groupPolicyOption("", `全局 · ${defaultLabel}`),
+          ...Object.entries(field.options).map(([val, lbl]) => groupPolicyOption(val, lbl)),
+        );
       } else if (field.min === undefined) {
         const on = field.on ?? "开启";
         const off = field.off ?? "关闭";
@@ -293,6 +301,7 @@ async function saveGroupPolicy(reset) {
       }
       if (input.value !== "") {
         if (key === "persona" || key === "persona_preset") policy[key] = input.value.trim();
+        else if (GROUP_POLICY_FIELDS[key].options) policy[key] = input.value;
         else policy[key] = GROUP_POLICY_FIELDS[key].min === undefined ? input.value === "true" : Number(input.value);
       }
     }

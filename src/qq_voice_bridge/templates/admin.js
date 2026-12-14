@@ -262,6 +262,7 @@ function showUnauthenticated(message) {
   clearEditors();
   visibleMemories = [];
   memoryAccount = null;
+  clearLongMemoryUI();
   displayedAccountId = null;
   lastSavedMode = "text";
   lastStickerSummary = null;
