@@ -606,6 +606,73 @@ async def test_upload_limits_concurrent_requests(admin_parts, monkeypatch) -> No
         assert (await client.post("/api/stickers/upload", data=upload_form([PNG]), headers=AUTH)).status == 200
 
 
+@pytest.mark.asyncio
+async def test_upload_save_timeout_returns_504_without_holding_slots(admin_parts, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    release = threading.Event()
+
+    def slow_save(category, pending_files):
+        release.wait(2)
+        return None
+
+    async with TestClient(TestServer(admin.app)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(admin_server, "_UPLOAD_SAVE_TIMEOUT_SECONDS", 0.05)
+            patch.setattr(admin, "_save_sticker_upload", slow_save)
+            try:
+                response = await asyncio.wait_for(
+                    client.post("/api/stickers/upload", data=upload_form([PNG]), headers=AUTH),
+                    timeout=5,
+                )
+                assert response.status == 504
+                assert "超时" in (await response.json())["error"]
+                assert not admin._upload_slots.locked()
+            finally:
+                release.set()
+        assert (await client.post(
+            "/api/stickers/upload", data=upload_form([PNG]), headers=AUTH,
+        )).status == 200
+
+
+@pytest.mark.asyncio
+async def test_slow_save_does_not_hold_upload_read_slots(admin_parts, monkeypatch) -> None:
+    admin, _, _ = admin_parts
+    release = threading.Event()
+    lock = threading.Lock()
+    state = {"active": 0}
+    both = threading.Event()
+    original_save = admin._save_sticker_upload
+
+    def blocking_save(category, pending_files):
+        with lock:
+            state["active"] += 1
+            slot = state["active"]
+            if slot == 2:
+                both.set()
+        if slot <= 2:
+            release.wait(5)
+        return original_save(category, pending_files)
+
+    monkeypatch.setattr(admin, "_save_sticker_upload", blocking_save)
+    async with TestClient(TestServer(admin.app)) as client:
+        pending = [
+            asyncio.create_task(client.post(
+                "/api/stickers/upload", data=upload_form([PNG]), headers=AUTH,
+            ))
+            for _ in range(2)
+        ]
+        try:
+            assert await asyncio.to_thread(both.wait, 5)
+            result = await asyncio.wait_for(client.post(
+                "/api/stickers/upload", data=upload_form([PNG]), headers=AUTH,
+            ), timeout=5)
+            assert result.status == 200
+        finally:
+            release.set()
+            completed = await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+        assert [response.status for response in completed] == [200, 200]
+
+
 def test_gallery_limits_and_refreshes_after_mutation(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(stickers, "MAX_STICKERS_PER_CATEGORY", 2)
     monkeypatch.setattr(stickers, "MAX_STICKERS_TOTAL", 3)
@@ -742,6 +809,40 @@ async def test_json_routes_require_an_object(config, admin_parts) -> None:
                 )
                 assert response.status == 400, (route, body)
                 assert "JSON 对象" in (await response.json())["error"]
+
+
+@pytest.mark.asyncio
+async def test_demo_simulate_validates_field_types_and_body_size(config, admin_parts) -> None:
+    admin, worker, store = admin_parts
+    received: list[tuple[str, str]] = []
+
+    async def simulate(text: str, sender: str) -> dict[str, Any]:
+        received.append((text, sender))
+        return {"accepted": True, "text": text, "sender_id": sender}
+
+    demo = AdminServer(
+        config, admin._settings, DummyTransport(), worker, sticker_store=store, demo_simulate=simulate,
+    )
+    async with TestClient(TestServer(demo.app)) as client:
+        for body in (
+            {}, {"text": None}, {"text": "   "},
+            {"text": {"a": 1}}, {"text": ["/ping"]}, {"text": 123}, {"text": True},
+            {"text": "/ping", "sender_id": {"qq": 1}}, {"text": "/ping", "sender_id": 20002},
+        ):
+            response = await client.post("/api/demo/simulate", json=body, headers=AUTH)
+            assert response.status == 400, body
+        assert not received
+        response = await client.post(
+            "/api/demo/simulate", json={"text": "/ping", "padding": "x" * 4096}, headers=AUTH,
+        )
+        assert response.status == 413
+        assert not received
+        response = await client.post(
+            "/api/demo/simulate", json={"text": "  /ping  ", "sender_id": " 20002 "}, headers=AUTH,
+        )
+        assert response.status == 200
+        assert await response.json() == {"accepted": True, "text": "/ping", "sender_id": "20002"}
+        assert received == [("/ping", "20002")]
 
 
 @pytest.mark.asyncio

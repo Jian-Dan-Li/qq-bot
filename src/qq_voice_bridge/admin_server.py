@@ -58,6 +58,7 @@ _MAX_DIAGNOSTICS_BYTES = 1024
 _DIAGNOSTICS_READ_TIMEOUT_SECONDS = 2
 _JSON_READ_TIMEOUT_SECONDS = 5
 _UPLOAD_READ_TIMEOUT_SECONDS = 60
+_UPLOAD_SAVE_TIMEOUT_SECONDS = 30
 
 _APP_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
 <rect width="64" height="64" rx="14" fill="#5346A8"/>
@@ -131,6 +132,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
     @staticmethod
     def _upload_timeout() -> float:
         return _UPLOAD_READ_TIMEOUT_SECONDS
+
+    @staticmethod
+    def _save_timeout() -> float:
+        return _UPLOAD_SAVE_TIMEOUT_SECONDS
 
     def __init__(
         self,
@@ -551,10 +556,18 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         if auth_err is not None:
             return auth_err
 
-        body = await _read_json_object(request)
+        body = await _read_json_object(request, max_bytes=4096)
 
-        text = str(body.get("text") or "").strip()
-        sender = str(body.get("sender_id") or "").strip()
+        raw_text = body.get("text")
+        if raw_text is None:
+            raw_text = ""
+        if not isinstance(raw_text, str):
+            return web.json_response({"error": "text 必须是字符串。"}, status=400)
+        text = raw_text.strip()
+        raw_sender = body.get("sender_id")
+        if raw_sender is not None and not isinstance(raw_sender, str):
+            return web.json_response({"error": "sender_id 必须是字符串。"}, status=400)
+        sender = (raw_sender or "").strip()
         if not text:
             return web.json_response({"error": "text 不能为空。"}, status=400)
 

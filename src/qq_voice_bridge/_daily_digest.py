@@ -93,7 +93,7 @@ class DailyDigest:
             try:
                 await self.tick()
             except Exception:
-                logger.warning("Daily digest check failed.")
+                logger.warning("Daily digest check failed.", exc_info=True)
             await asyncio.sleep(30)
 
     async def tick(self, now: datetime | None = None) -> None:
@@ -114,6 +114,10 @@ class DailyDigest:
                     await self.trigger(group, scheduled=due, checked_at=now)
                 except OSError:
                     logger.warning("Daily digest reservation failed. Delivery skipped.")
+                except Exception:
+                    logger.warning(
+                        "Daily digest trigger failed for group %s.", group, exc_info=True,
+                    )
 
     async def trigger(
         self, group: str, *, scheduled: datetime | None = None, checked_at: datetime | None = None,
@@ -141,9 +145,16 @@ class DailyDigest:
             command="digest", argument=day, enqueued_monotonic=now,
             group_id=group, manual=manual, policy=policy,
         )
+        if not recipient:
+            reason = "本群已静音" if policy.muted and policy.digest_target == "group" else "没有可用的白名单接收人"
+            self._record(task, "skipped", reason)
+            return 409, reason
+        reserved_day: str | None = None
+        previous_day: str | None = None
         if not manual:
             if not policy.digest_enabled:
                 return 409, "定时日报已关闭。"
+            previous_day = self.settings.digest_day(account, group)
             self._claiming.add(key)
             try:
                 claimed = await asyncio.to_thread(
@@ -154,20 +165,31 @@ class DailyDigest:
                 self._claiming.discard(key)
             if not claimed:
                 return 409, "今日已触发。"
-            if recipient and not self.worker._is_task_still_valid(task, self.settings.get_version(account))[0]:
+            reserved_day = checked_at.date().isoformat()
+            if not self.worker._is_task_still_valid(task, self.settings.get_version(account))[0]:
+                await self._release_digest_day(account, group, previous_day, reserved_day)
                 self._record(task, "skipped", "会话或分群设置已变更")
                 return 409, "会话或分群设置已变更"
-        if not recipient:
-            reason = "本群已静音" if policy.muted and policy.digest_target == "group" else "没有可用的白名单接收人"
-            self._record(task, "skipped", reason)
-            return 409, reason
         if not await self.worker.enqueue(task):
+            if reserved_day is not None:
+                await self._release_digest_day(account, group, previous_day, reserved_day)
             self._record(task, "skipped", "队列已满")
             return 429, "队列已满，请稍后再试。"
         if manual:
             self._manual_next[key] = now + 30
         self._record(task, "queued", "等待生成")
         return 200, "queued"
+
+    async def _release_digest_day(
+        self, account: str, group: str, previous: str | None, expected: str,
+    ) -> None:
+        """Return the reservation after a failed enqueue so the window can retry."""
+        try:
+            await asyncio.to_thread(
+                self.settings.release_digest_day, account, group, previous, expected=expected,
+            )
+        except OSError:
+            logger.warning("Daily digest reservation rollback failed.")
 
     async def process(self, task: DigestTask) -> None:
         try:

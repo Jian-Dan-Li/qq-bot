@@ -315,6 +315,43 @@ class AccountSettingsStore:
             self._digest_days = days
             return True
 
+    def digest_day(self, account_id: str, group_id: str) -> str | None:
+        """Return the reserved day so a failed enqueue can restore the previous value."""
+        key = f"{account_id}:{group_id}"
+        with self._lock:
+            return self._digest_days.get(key)
+
+    def release_digest_day(
+        self,
+        account_id: str,
+        group_id: str,
+        previous: str | None,
+        *,
+        expected: str | None = None,
+    ) -> bool:
+        """Roll back a reservation that never reached the worker queue."""
+        key = f"{account_id}:{group_id}"
+        with self._lock:
+            self._ensure_loaded_locked()
+            current = self._digest_days.get(key)
+            if expected is not None and current != expected:
+                return False
+            if current == previous:
+                return False
+            days = dict(self._digest_days)
+            if previous is None:
+                days.pop(key, None)
+            else:
+                days[key] = previous
+            payload = self._build_payload()
+            if days:
+                payload["digest_days"] = days
+            else:
+                payload.pop("digest_days", None)
+            self._write_atomic(payload)
+            self._digest_days = days
+            return True
+
     def set_group_policy(
         self, group_id: str, overrides: dict[str, Any], *, allowed_private_qq: frozenset[str] | None = None,
     ) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
@@ -335,3 +336,144 @@ async def test_muted_private_without_recipients_never_falls_back_to_group(tmp_pa
     await worker.daily_digest.tick(DUE)
     assert (await worker.daily_digest.trigger(GROUP))[0] == 409
     assert not worker.pending_count and not worker._transport.sent_texts
+
+
+def test_release_digest_day_restores_previous_value_and_guards_expected(tmp_path):
+    cfg = _cfg(tmp_path)
+    store = AccountSettingsStore(cfg.settings_file, allowed_private_qq=ALLOWED)
+    assert store.digest_day("1", "88") is None
+    assert store.claim_digest_day("1", "88", "2026-12-10")
+    assert store.digest_day("1", "88") == "2026-12-10"
+    # A mismatched expected value must leave the newer reservation untouched.
+    assert not store.release_digest_day("1", "88", None, expected="2026-12-11")
+    assert store.digest_day("1", "88") == "2026-12-10"
+    assert store.release_digest_day("1", "88", None, expected="2026-12-10")
+    assert store.digest_day("1", "88") is None
+    assert "digest_days" not in json.loads(cfg.settings_file.read_text("utf-8"))
+    assert not store.release_digest_day("1", "88", None, expected="2026-12-10")
+    assert store.claim_digest_day("1", "88", "2026-12-10")
+    assert store.release_digest_day("1", "88", "2026-12-09", expected="2026-12-10")
+    assert store.digest_day("1", "88") == "2026-12-09"
+    reloaded = AccountSettingsStore(cfg.settings_file)
+    assert reloaded.digest_day("1", "88") == "2026-12-09"
+    cfg.settings_file.write_bytes(b"{")
+    with pytest.raises(OSError):
+        AccountSettingsStore(cfg.settings_file).release_digest_day(
+            "1", "88", None, expected="2026-12-09",
+        )
+    assert cfg.settings_file.read_bytes() == b"{"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_claim_rolls_back_when_queue_is_full(tmp_path):
+    worker = make_worker(tmp_path)
+    digest = worker.daily_digest
+    worker._settings.set_group_policy(GROUP, {"digest_enabled": True, "digest_min_msgs": 1})
+    worker._in_flight = _task("chat")
+    assert await worker.enqueue(_task("chat"))
+
+    await digest.tick(DUE)
+    assert [task.command for task in worker._queue] == ["chat"]
+    assert digest.status("10001")[GROUP]["status"] == "skipped"
+    assert "digest_days" not in json.loads(worker._settings.path.read_text("utf-8"))
+
+    worker._queue.clear()
+    await digest.tick(DUE + timedelta(seconds=30))
+    assert worker.pending_count == 1
+    assert worker._queue[0].command == "digest"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_claim_rolls_back_when_task_becomes_invalid(tmp_path, monkeypatch):
+    worker = make_worker(tmp_path)
+    digest = worker.daily_digest
+    worker._settings.set_group_policy(GROUP, {"digest_enabled": True, "digest_min_msgs": 1})
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_is_task_still_valid", lambda *args: (False, "digest_policy_changed"))
+        assert (await digest.trigger(GROUP, scheduled=DUE, checked_at=DUE)) == (
+            409, "会话或分群设置已变更",
+        )
+    assert not worker.pending_count
+    assert "digest_days" not in json.loads(worker._settings.path.read_text("utf-8"))
+    assert (await digest.trigger(GROUP, scheduled=DUE, checked_at=DUE))[0] == 200
+    assert worker.pending_count == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_recipient_does_not_consume_daily_claim(tmp_path):
+    worker = make_worker(tmp_path)
+    digest = worker.daily_digest
+    worker._settings.set_group_policy(GROUP, {"digest_enabled": True, "digest_min_msgs": 1, "muted": True})
+    await digest.tick(DUE)
+    assert not worker.pending_count
+    assert "静音" in digest.status("10001")[GROUP]["reason"]
+    assert "digest_days" not in json.loads(worker._settings.path.read_text("utf-8"))
+    worker._settings.set_group_policy(GROUP, {"digest_enabled": True, "digest_min_msgs": 1})
+    await digest.tick(DUE + timedelta(seconds=30))
+    assert worker.pending_count == 1
+
+
+@pytest.mark.asyncio
+async def test_rollback_failure_is_logged_without_changing_response(tmp_path, monkeypatch, caplog):
+    worker = make_worker(tmp_path)
+    digest = worker.daily_digest
+    worker._settings.set_group_policy(GROUP, {"digest_enabled": True, "digest_min_msgs": 1})
+    worker._in_flight = _task("chat")
+    assert await worker.enqueue(_task("chat"))
+
+    def fail_release(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(worker._settings, "release_digest_day", fail_release)
+    with caplog.at_level(logging.WARNING):
+        await digest.tick(DUE)
+    assert "rollback failed" in caplog.text
+    assert digest.status("10001")[GROUP]["status"] == "skipped"
+    assert [task.command for task in worker._queue] == ["chat"]
+
+
+@pytest.mark.asyncio
+async def test_run_logs_traceback_when_tick_fails(tmp_path, monkeypatch, caplog):
+    digest = make_worker(tmp_path).daily_digest
+    calls: list[int] = []
+
+    async def failing_tick() -> None:
+        calls.append(1)
+        raise RuntimeError("tick boom")
+
+    monkeypatch.setattr(digest, "tick", failing_tick)
+    with caplog.at_level(logging.WARNING):
+        runner = asyncio.create_task(digest.run())
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            runner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await runner
+    assert calls
+    record = next(r for r in caplog.records if "Daily digest check failed." in r.getMessage())
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
+
+
+@pytest.mark.asyncio
+async def test_tick_continues_after_unexpected_group_failure(tmp_path, monkeypatch, caplog):
+    worker = make_worker(tmp_path)
+    digest = worker.daily_digest
+    second = "99999"
+    digest.config = replace(worker._config, allowed_group_ids=frozenset({GROUP, second}))
+    for group in (GROUP, second):
+        worker._settings.set_group_policy(group, {"digest_enabled": True, "digest_min_msgs": 1})
+    original = digest.trigger
+
+    async def flaky_trigger(group, **kwargs):
+        if group == GROUP:
+            raise RuntimeError("unexpected trigger failure")
+        return await original(group, **kwargs)
+
+    monkeypatch.setattr(digest, "trigger", flaky_trigger)
+    with caplog.at_level(logging.WARNING):
+        await digest.tick(DUE)
+    assert worker.pending_count == 1
+    assert worker._queue[0].group_id == second
+    record = next(r for r in caplog.records if "Daily digest trigger failed" in r.getMessage())
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError

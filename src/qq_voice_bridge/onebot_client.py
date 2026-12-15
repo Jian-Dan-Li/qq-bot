@@ -75,6 +75,7 @@ class OneBotWSClient:
         self._event_tasks: set[asyncio.Task[None]] = set()
         self._chat_task_counts: dict[tuple[str | None, str], int] = {}
         self._next_event_drop_warning = 0.0
+        self._next_chat_drop_warning = 0.0
         self._stop_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._state = SessionState(
@@ -235,7 +236,9 @@ class OneBotWSClient:
                     continue
 
                 if payload.get("post_type") in {"message", "notice"}:
-                    self._dispatch_event(payload)
+                    # An unauthorized login must not create event tasks at all.
+                    if self._state.authorized:
+                        self._dispatch_event(payload)
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
                 break
 
@@ -251,6 +254,13 @@ class OneBotWSClient:
         if key is not None:
             count = self._chat_task_counts.get(key, 0)
             if count >= self._max_chat_tasks:
+                now = asyncio.get_running_loop().time()
+                if now >= self._next_chat_drop_warning:
+                    logger.warning(
+                        "Dropping OneBot events for %s: %d handlers in flight",
+                        chat_key, self._max_chat_tasks,
+                    )
+                    self._next_chat_drop_warning = now + 5
                 return
             self._chat_task_counts[key] = count + 1
         task = asyncio.create_task(self._safe_dispatch_event(payload, self._state))

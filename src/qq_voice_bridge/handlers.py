@@ -246,8 +246,17 @@ class MessageHandler:
             return False
 
         account_id = str(session.account_id).strip()
-        event_self_id = str(event.get("self_id", account_id)).strip()
-        if event_self_id and event_self_id != account_id:
+        raw_self = event.get("self_id")
+        event_self_id = "" if raw_self is None else str(raw_self).strip()
+        if event_self_id in {"", "0"}:
+            # Some OneBot implementations omit or zero out self_id; trust the session.
+            event_self_id = account_id
+        if event_self_id != account_id:
+            logger.debug(
+                "Ignoring message for another self_id: account=%s self_id=%s",
+                account_id,
+                event_self_id,
+            )
             return False
 
         sender_id = _extract_sender_id(event)

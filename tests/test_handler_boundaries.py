@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import replace
 from enum import Enum
 from typing import Any
@@ -603,3 +604,36 @@ async def test_cancelled_quote_and_waiter_release_chat():
             await task
     assert await asyncio.wait_for(handler.handle_event(_message("2", "third", "/ping", private=True), SESSION), 2)
     assert not handler._chat_locks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("self_id", [None, 0, "0", "", "   "])
+async def test_missing_or_zero_self_id_falls_back_to_account_id(self_id) -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_private_qq=frozenset({"20002"})), enqueue)
+    message = _message("20002", "fallback", "/ping", private=True)
+    message["self_id"] = self_id
+    assert await handler.handle_event(message, SESSION)
+    assert len(enqueued) == 1
+
+
+@pytest.mark.asyncio
+async def test_mismatched_self_id_is_rejected_with_log(caplog) -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(BridgeConfig(allowed_private_qq=frozenset({"20002"})), enqueue)
+    message = _message("20002", "other-bot", "/ping", private=True)
+    message["self_id"] = "99999"
+    with caplog.at_level(logging.DEBUG):
+        assert not await handler.handle_event(message, SESSION)
+    assert not enqueued
+    assert any("self_id" in record.getMessage() for record in caplog.records)
