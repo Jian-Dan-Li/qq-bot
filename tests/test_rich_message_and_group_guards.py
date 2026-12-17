@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from qq_voice_bridge import _group_message, _message_content, _rich_message
 from qq_voice_bridge._rich_message import (
     FORWARD_CONTEXT_HEADER,
     MAX_CARD_BYTES,
@@ -66,6 +68,59 @@ def _private_event(
         "message_id": message_id,
         "message": segments,
     }
+
+
+@pytest.mark.asyncio
+async def test_inbound_cards_and_mentions_are_parsed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SinglePass(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            assert self.scans == 1
+            return super().__iter__()
+
+    parsers = []
+    for name in ("parse_json_card", "parse_xml_card", "parse_music_segment"):
+        spy = Mock(wraps=getattr(_rich_message, name))
+        monkeypatch.setattr(_rich_message, name, spy)
+        monkeypatch.setattr(_message_content, name, spy)
+        parsers.append(spy)
+
+    dispatch = AsyncMock(return_value=True)
+    monkeypatch.setattr(_group_message, "_handle_group_message", dispatch)
+    handler = MessageHandler(
+        BridgeConfig(allowed_group_ids=frozenset({"88888"})), AsyncMock(), MessageDeduplicator()
+    )
+    handler._seen_msg_index[("10001", "group", "88888", "q")] = ("42", "quote", ())
+    quoted_at = {"type": "at", "data": {"qq": "42", "name": "Quoted"}}
+    segments = SinglePass([
+        {"type": "reply", "data": {"id": "q"}},
+        quoted_at,
+        {"type": "text", "data": {"text": " \t\n"}},
+        {"type": "at", "data": {"qq": "10001", "name": "Bot"}},
+        {"type": "at", "data": {"qq": "ALL", "name": "Everyone"}},
+        {"type": "at", "data": {"qq": "9", "name": " @@ " + "x" * 25}},
+        quoted_at,
+        {"type": "json", "data": {"data": "{}"}},
+        quoted_at,
+        {"type": "xml", "data": {"data": "<msg/>"}},
+        {"type": "music", "data": {"title": "Song"}},
+        {"type": "text", "data": {"text": "  A\tB\nC  "}},
+        quoted_at,
+        {"type": "image", "data": {"url": "https://example.com/img"}},
+    ])
+    assert await handler.handle_event(_group_event("20003", "m1", segments), SESSION)
+    assert segments.scans == 1
+    for spy in parsers:
+        spy.assert_called_once()
+    args = dispatch.await_args.kwargs
+    assert args["mentions"] == {"42", "10001", "all", "9"}
+    assert args["combined_images"] == ("https://example.com/img",)
+    assert args["plain_text"] == "[卡片消息] [卡片消息] [音乐分享 | 标题: Song] A\tB\nC"
+    assert args["rich_text"] == (
+        "@" + "x" * 24 + "… [卡片消息] @Quoted [卡片消息] [音乐分享 | 标题: Song] A\tB\nC @Quoted"
+    )
 
 
 def test_parse_json_xml_and_music_cards_extract_readable_content_and_sanitize() -> None:

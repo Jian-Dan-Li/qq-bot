@@ -559,7 +559,10 @@ class GPTSoVITSClient:
         tuning: dict[str, Any] | None = None,
     ) -> Path:
         audio_bytes = await self.synthesize_bytes(text, text_lang=text_lang, emotion=emotion, tuning=tuning)
-        tmp_path = None
+        return await asyncio.to_thread(self._persist_wav_atomic, audio_bytes)
+
+    def _persist_wav_atomic(self, audio_bytes: bytes) -> Path:
+        tmp_path: Path | None = None
         try:
             outbox = self._config.outbox_dir.resolve()
             outbox.mkdir(parents=True, exist_ok=True)
@@ -569,7 +572,12 @@ class GPTSoVITSClient:
             os.replace(tmp_path, final_path)
         except OSError:
             if tmp_path is not None:
-                self.cleanup_file(tmp_path)
+                try:
+                    self.cleanup_file(tmp_path)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to remove synthesized WAV (%s).", type(exc).__name__
+                    )
             raise TTSError("Failed to write synthesized WAV.") from None
 
         return final_path

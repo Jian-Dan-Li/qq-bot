@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Sequence
 
 from ._rich_message import (
+    MAX_FORWARD_LOOKUPS,
     extract_forward_ids,
+    forward_id_from_data,
     parse_json_card,
     parse_music_segment,
     parse_xml_card,
@@ -47,23 +50,94 @@ def _extract_message_content(
     (truncated to 24 chars) while ALWAYS stripping @self_id and any leading auto-inserted
     @strip_leading_at_qq that QQ prepends when quoting someone.
     """
-    if not isinstance(message, list):
-        return "", set(), (), []
+    parsed = _parse_message(
+        message, self_id=self_id, collect_names=include_other_at_names,
+        max_image_bytes=max_image_bytes, max_images=max_images,
+    )
+    text = parsed.render(
+        strip_leading_at_qq=strip_leading_at_qq, include_other_at_names=include_other_at_names
+    )
+    return text, parsed.mentions, parsed.reply_ids, parsed.image_urls
 
+
+def _join_text(parts: list[str]) -> str:
+    return re.sub(r"[ \t]{2,}", " ", "".join(parts)).strip()
+
+
+@dataclass(slots=True)
+class _ParsedMessage:
+    plain_text: str
+    mentions: set[str]
+    reply_ids: tuple[str, ...]
+    image_urls: list[str]
+    forward_ids: tuple[str, ...]
+    repeat_segments: list[dict[str, Any]]
+    parts: list[str]
+    # Empty slots in parts, with a suppressible QQ only before the first real text.
+    at_slots: list[tuple[int, str, str]]
+
+    def render(self, *, strip_leading_at_qq: str = "", include_other_at_names: bool = False) -> str:
+        if not include_other_at_names or not self.at_slots:
+            return self.plain_text
+        strip_qq = str(strip_leading_at_qq or "").strip()
+        parts = self.parts.copy()
+        for index, leading_qq, name in self.at_slots:
+            if not strip_qq or leading_qq != strip_qq:
+                parts[index] = name
+        return _join_text(parts)
+
+
+def _parse_message(
+    message: Any, *, self_id: str, max_image_bytes: int, max_images: int,
+    collect_names: bool = True, collect_forwards: bool = False,
+) -> _ParsedMessage:
     text_parts: list[str] = []
+    at_slots: list[tuple[int, str, str]] = []
+    forward_ids: list[str] = []
+    pure_text = True
+    text_sample = None
     mentions: set[str] = set()
     reply_ids: dict[str, None] = {}
     image_urls: list[str] = []
     seen_real_text = False
     rich_card_count = 0
     clean_self = str(self_id or "").strip()
-    clean_strip_qq = str(strip_leading_at_qq or "").strip()
 
-    for seg in message:
+    for seg in message if isinstance(message, list) else ():
         if not isinstance(seg, dict):
+            pure_text = False
             continue
         seg_type = seg.get("type")
         data = seg.get("data")
+        if seg_type != "text":
+            pure_text = False
+
+        # Forward discovery has an independent limit and accepts string card payloads.
+        need_forward = collect_forwards and len(forward_ids) < MAX_FORWARD_LOOKUPS
+        if seg_type == "forward" and need_forward:
+            fid = forward_id_from_data(data)
+            if fid and fid not in forward_ids:
+                forward_ids.append(fid)
+        elif seg_type in ("json", "xml", "music"):
+            need_text = isinstance(data, dict) and rich_card_count < MAX_RICH_CARDS_PER_MSG
+            if seg_type == "music":
+                if not need_text:
+                    continue
+                card_text = parse_music_segment(data)
+            else:
+                if not need_text and not need_forward:
+                    continue
+                card = parse_json_card(data) if seg_type == "json" else parse_xml_card(data)
+                if need_forward and card.is_multi_msg and card.forward_id and card.forward_id not in forward_ids:
+                    forward_ids.append(card.forward_id)
+                card_text = card.text
+            if need_text:
+                rich_card_count += 1
+                if card_text:
+                    text_parts.append(f" {card_text} ")
+                    seen_real_text = True
+            continue
+
         if not isinstance(data, dict):
             continue
         if seg_type == "text":
@@ -71,47 +145,23 @@ def _extract_message_content(
             if isinstance(chunk, str):
                 text_parts.append(chunk)
                 if chunk.strip():
+                    text_sample = seg
                     seen_real_text = True
         elif seg_type == "at":
             qq = str(data.get("qq", "")).strip()
             qq_norm = "all" if qq.lower() == "all" else qq
             if qq_norm:
                 mentions.add(qq_norm)
-            if not include_other_at_names:
+            if not collect_names:
                 continue
             if not qq_norm or qq_norm == "all" or (clean_self and qq_norm == clean_self):
-                continue
-            if not seen_real_text and clean_strip_qq and qq_norm == clean_strip_qq:
                 continue
             raw_name = str(data.get("name") or "").strip().lstrip("@").strip()
             if raw_name:
                 if len(raw_name) > MAX_AT_NAME_CHARS:
                     raw_name = raw_name[:MAX_AT_NAME_CHARS].rstrip() + "…"
-                text_parts.append(f" @{raw_name} ")
-        elif seg_type == "json":
-            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
-                continue
-            rich_card_count += 1
-            card = parse_json_card(data)
-            if card.text:
-                text_parts.append(f" {card.text} ")
-                seen_real_text = True
-        elif seg_type == "xml":
-            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
-                continue
-            rich_card_count += 1
-            card = parse_xml_card(data)
-            if card.text:
-                text_parts.append(f" {card.text} ")
-                seen_real_text = True
-        elif seg_type == "music":
-            if rich_card_count >= MAX_RICH_CARDS_PER_MSG:
-                continue
-            rich_card_count += 1
-            music_text = parse_music_segment(data)
-            if music_text:
-                text_parts.append(f" {music_text} ")
-                seen_real_text = True
+                at_slots.append((len(text_parts), "" if seen_real_text else qq_norm, f" @{raw_name} "))
+                text_parts.append("")
         elif seg_type == "reply":
             rid = str(data.get("id", "")).strip()
             if rid:
@@ -129,8 +179,11 @@ def _extract_message_content(
                     pass
             image_urls.append(url)
 
-    joined = re.sub(r"[ \t]{2,}", " ", "".join(text_parts)).strip()
-    return joined, mentions, tuple(reply_ids), image_urls
+    # The group repeat guard only needs evidence of a nonblank, text-only message.
+    return _ParsedMessage(
+        _join_text(text_parts), mentions, tuple(reply_ids), image_urls, tuple(forward_ids),
+        [text_sample] if pure_text and text_sample is not None else [], text_parts, at_slots,
+    )
 
 
 def extract_message_content(

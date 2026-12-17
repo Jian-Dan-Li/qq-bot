@@ -27,7 +27,6 @@ from ._message_content import (
     _extract_sender_id,
     _extract_sender_name,
     detect_voice_intent,
-    extract_forward_ids,
     extract_message_content,
     extract_message_parts,
     extract_text_and_mentions,
@@ -300,15 +299,18 @@ class MessageHandler:
     ) -> bool:
         assert session.connection_id
         raw_msg_segments = event.get("message")
-        plain_text, mentions, reply_ids, own_image_urls = _message_content._extract_message_content(
+        content = _message_content._parse_message(
             raw_msg_segments,
+            collect_forwards=True,
             self_id=account_id,
             max_image_bytes=self._config.vision_max_bytes,
             max_images=self._config.vision_max_images,
         )
         policy = self._resolve_group_policy(target_id) if chat_type == "group" else None
         now = self._clock()
-        forward_ids = extract_forward_ids(raw_msg_segments)
+        plain_text, mentions = content.plain_text, content.mentions
+        reply_ids, own_image_urls = content.reply_ids, content.image_urls
+        forward_ids = content.forward_ids
         allow_lookup = policy is None or (not reply_ids and not forward_ids) or self._group_quote_lookup_allowed(
             target_id, sender_id, plain_text, now, policy
         )
@@ -329,13 +331,9 @@ class MessageHandler:
             quoted_context = (
                 f"{quoted_context}\n{forward_context}" if quoted_context else forward_context
             )
-        rich_text, _, _, _ = extract_message_content(
-            raw_msg_segments,
-            self_id=account_id,
+        rich_text = content.render(
             strip_leading_at_qq=quoted_sender_id if reply_ids else "",
             include_other_at_names=True,
-            max_image_bytes=self._config.vision_max_bytes,
-            max_images=self._config.vision_max_images,
         )
         combined_images = tuple(
             list(dict.fromkeys([*own_image_urls, *quoted_image_urls]))[
@@ -437,7 +435,7 @@ class MessageHandler:
             sender_id=sender_id,
             sender_name=sender_name,
             message_id=message_id,
-            raw_msg_segments=raw_msg_segments,
+            raw_msg_segments=content.repeat_segments,
             plain_text=plain_text,
             rich_text=rich_text,
             mentions=mentions,

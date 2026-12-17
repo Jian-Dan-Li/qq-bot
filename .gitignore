@@ -20,3 +20,9 @@ WINDOWS_SSH_SCP_DEPLOY_GUIDE.md
 /open-*-with-local-tts.bat
 !/open-remote-console.bat
 !/open-remote-with-local-tts.bat
+
+# Local persona cards & presets (never commit to git)
+personas/
+/PERSONAS.md
+/personas*.md
+/*.persona.md

@@ -20,6 +20,8 @@
    - 视觉与交互严格遵循根目录 `DESIGN.md`（浅色淡雾紫/冷白极简风，适配 375px 手机竖屏）。
    - 严守 CSP（`script-src 'self'`）：零内联脚本、零外部 CDN、零未转义 `innerHTML`（统一用安全 DOM API / `textContent`）。
    - 所有前端管理请求必须接入 `authGeneration` 认证代次校验与跨标签页登出中止；创建的音频 `ObjectURL` 必须在替换与登出时调用 `URL.revokeObjectURL`。
+5. **人设文件禁止提交 Git**：
+   - 所有人设 Markdown 文档、角色卡及自定义快捷人设预设统一单独存放在本地 `personas/` 目录（或 `PERSONAS.md` / `personas*.md` / `*.persona.md`，均已列入 `.gitignore`），**以后所有人设全部不提交 git、不推送至 GitHub**，且严禁将个人或新增人设文本硬编码写入受跟踪源码（如 `admin.html` / `admin.js`）。
 
 ## 3. 架构不变量（禁止回退）
 - **持久化与向后兼容**：`settings.py`（`account_modes.json`）与 `memory.py`（`memory.json`）必须原子写回，保留损坏 JSON 保护（禁止在加载失败时覆盖原文件）；新增字段必须向后兼容旧 JSON，数值校验拒绝 `bool` 冒充数字及 `NaN`/`Inf`。

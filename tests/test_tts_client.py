@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -341,6 +343,111 @@ async def test_synthesize_persists_wav_bytes(tts_config: BridgeConfig) -> None:
     assert result.read_bytes() == WAV_BYTES
     assert is_valid_wav_bytes(result.read_bytes())
     assert list(result.parent.iterdir()) == [result]
+
+
+@pytest.mark.asyncio
+async def test_synthesize_writes_atomically_via_to_thread(
+    tts_config: BridgeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=WAV_BYTES)
+
+    real_to_thread = asyncio.to_thread
+    dispatched: list[object] = []
+    write_threads: list[int] = []
+    real_write_bytes = Path.write_bytes
+
+    def spy_to_thread(func, /, *args, **kwargs):
+        dispatched.append(func)
+        return real_to_thread(func, *args, **kwargs)
+
+    def spy_write_bytes(self: Path, data: bytes) -> int:
+        write_threads.append(threading.get_ident())
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(tts_client.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(Path, "write_bytes", spy_write_bytes)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        result = await GPTSoVITSClient(tts_config, http_client=http).synthesize("Hello")
+
+    assert any(
+        getattr(func, "__func__", func) is GPTSoVITSClient._persist_wav_atomic
+        for func in dispatched
+    )
+    assert write_threads and write_threads[0] != threading.get_ident()
+    assert result.parent == tts_config.outbox_dir.resolve()
+    assert result.match("tts-*.wav")
+    assert result.read_bytes() == WAV_BYTES
+    assert list(result.parent.iterdir()) == [result]
+    assert list(result.parent.glob(".*.tmp")) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["write", "replace"])
+async def test_synthesize_cleans_tmp_and_sanitizes_oserror(
+    tts_config: BridgeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    caplog,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=WAV_BYTES)
+
+    secret_path = str(tts_config.outbox_dir / "private-secret")
+
+    if stage == "write":
+        real_write_bytes = Path.write_bytes
+
+        def failing_write_bytes(self: Path, data: bytes) -> int:
+            real_write_bytes(self, data[:8])
+            raise OSError(f"disk full at {self} private-secret")
+
+        monkeypatch.setattr(Path, "write_bytes", failing_write_bytes)
+    else:
+        def failing_replace(src, dst):
+            raise OSError(f"replace failed {src} -> {dst} private-secret")
+
+        monkeypatch.setattr(tts_client.os, "replace", failing_replace)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = GPTSoVITSClient(tts_config, http_client=http)
+        with pytest.raises(TTSError) as exc_info:
+            await client.synthesize("Hello")
+
+    assert str(exc_info.value) == "Failed to write synthesized WAV."
+    assert exc_info.value.__cause__ is None
+    assert "private-secret" not in str(exc_info.value) + caplog.text
+    assert secret_path not in str(exc_info.value) + caplog.text
+    assert str(tts_config.outbox_dir) not in str(exc_info.value) + caplog.text
+    assert list(tts_config.outbox_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_synthesize_cleanup_failure_does_not_mask_ttserror(
+    tts_config: BridgeConfig, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=WAV_BYTES)
+
+    def failing_replace(src, dst):
+        raise OSError(f"replace failed {src} private-secret")
+
+    def failing_cleanup(path: Path) -> None:
+        raise OSError(f"cannot remove {path} private-secret")
+
+    monkeypatch.setattr(tts_client.os, "replace", failing_replace)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = GPTSoVITSClient(tts_config, http_client=http)
+        monkeypatch.setattr(client, "cleanup_file", failing_cleanup)
+        with pytest.raises(TTSError) as exc_info:
+            await client.synthesize("Hello")
+
+    assert str(exc_info.value) == "Failed to write synthesized WAV."
+    assert exc_info.value.__cause__ is None
+    assert "private-secret" not in caplog.text
+    assert caplog.records and caplog.records[-1].levelname == "WARNING"
 
 
 def test_cleanup_file_removes_file_and_tolerates_missing_path(
