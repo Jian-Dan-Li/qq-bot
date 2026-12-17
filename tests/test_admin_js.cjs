@@ -147,6 +147,7 @@ async function testAuthenticationLifecycle() {
         chime_cooldown_sec: 30, chime_prob: 0.25, chime_min_msgs: 3, other_cooldown_sec: 15,
         vip_cooldown_sec: 5, repeat_enabled: true, repeat_cooldown_sec: 60,
         poke_enabled: true, summary_enabled: true, llm_route: "default", long_memory_enabled: false,
+        bilibili_enabled: true, image_gen_enabled: false,
         digest_enabled: false, digest_time: "23:00",
         digest_target: "group", digest_private_qq: "", digest_min_msgs: 15 },
       allowed_private_qq: ["123", "456"], session: { connected: true, authorized: true }
@@ -166,7 +167,7 @@ async function testAuthenticationLifecycle() {
   assert.equal(field("muted").value, "true");
   selector.value = "88";
   selector.listeners.change();
-  assert.equal(getNode("groupPolicyFields").children.length, 16);
+  assert.equal(getNode("groupPolicyFields").children.length, 18);
   assert.deepEqual(field("llm_route").children.map(option => option.value), ["", "default", "agy"]);
   run('renderPresets({"陪伴": "温柔"})');
   field("persona_preset").value = "陪伴";
@@ -917,6 +918,168 @@ async function testPhase3MultiBubbleAndLongMemoryCategories() {
   assert.equal(getNode("longMemoryCategorySelect").disabled, true);
 }
 
+async function testPhase4MediaToolsAndGroupPolicies() {
+  const requests = [];
+  class Element {
+    constructor(tag = "") {
+      this.tagName = tag;
+      this.value = "";
+      this.textContent = "";
+      this.checked = false;
+      this.disabled = false;
+      this.children = [];
+      this.listeners = {};
+      this.classList = { add() {}, remove() {}, toggle() {} };
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
+  const nodes = new Map();
+  const listeners = {};
+  const localStorage = storage("phase4-token");
+  const sessionStorage = storage();
+  const getNode = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element(id));
+    return nodes.get(id);
+  };
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+    document: {
+      getElementById: getNode,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: tag => new Element(tag),
+      createElementNS: () => new Element("svg"),
+    },
+    window: {
+      localStorage, sessionStorage, confirm: () => true,
+      addEventListener: (type, listener) => { listeners[type] = listener; },
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => {},
+    clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  const statusReq = requests.shift();
+  assert.equal(statusReq.url, "/api/status");
+  statusReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      session: { connected: true, authorized: true, account_id: "10001", nickname: "Bot", reason: "ok" },
+      current_mode: "text",
+      llm_provider: "gemini",
+      llm_model: "gemini-2.5-flash",
+      worker: { busy: false, pending: 0, max_pending: 4 },
+      memories: [],
+      logs: [],
+      allowed_group_ids: ["88888"],
+      allowed_private_qq: ["20001"],
+      group_policies: { "88888": { image_gen_enabled: true } },
+      group_policy_defaults: {
+        muted: false, keyword_enabled: true, chime_enabled: true,
+        chime_cooldown_sec: 30, chime_prob: 0.25, chime_min_msgs: 3,
+        other_cooldown_sec: 15, vip_cooldown_sec: 5, repeat_enabled: true,
+        repeat_cooldown_sec: 60, poke_enabled: true, summary_enabled: true,
+        llm_route: "default", long_memory_enabled: false,
+        bilibili_enabled: true, image_gen_enabled: false,
+        digest_enabled: false, digest_time: "23:00",
+        digest_target: "group", digest_private_qq: "", digest_min_msgs: 15,
+      },
+      media_tools: {
+        bilibili_enabled: true,
+        bilibili_cover_vision_enabled: false,
+        image_gen_enabled: false,
+        image_gen_scope: "group_opt_in",
+        image_gen_provider: "gemini",
+        image_gen_configured: true,
+        image_gen_global_daily_limit: 20,
+        image_gen_group_daily_limit: 5,
+        image_gen_user_cooldown_sec: 60,
+      },
+      image_gen_quota: { day: "2026-12-17", global_used: 3, global_limit: 20, in_flight: 0, group_used: {} },
+    }),
+  });
+  await tick();
+  await tick();
+
+  assert.equal(getNode("bilibiliEnabledInput").checked, true);
+  assert.equal(getNode("bilibiliCoverVisionInput").checked, false);
+  assert.equal(getNode("imageGenEnabledInput").checked, false);
+  assert.equal(getNode("imageGenScopeSelect").value, "group_opt_in");
+  assert.equal(getNode("imageGenGlobalLimitInput").value, "20");
+  assert.equal(getNode("mediaQuotaBadge").textContent, "今日生图 3/20");
+  assert.match(getNode("mediaToolsHint").textContent, /gemini/);
+  assert.equal(run('groupPolicyInputs.get("bilibili_enabled").value'), "");
+  assert.equal(run('groupPolicyInputs.get("image_gen_enabled").value'), "true");
+
+  // Save updated media tools
+  getNode("bilibiliCoverVisionInput").checked = true;
+  getNode("imageGenEnabledInput").checked = true;
+  getNode("imageGenScopeSelect").value = "owner_only";
+  getNode("imageGenGlobalLimitInput").value = "12";
+  getNode("imageGenGroupLimitInput").value = "3";
+  getNode("imageGenCooldownInput").value = "90";
+  const saving = getNode("saveMediaToolsBtn").listeners.click();
+  const postReq = requests.shift();
+  assert.equal(postReq.url, "/api/media-tools");
+  assert.deepEqual(JSON.parse(postReq.options.body), {
+    bilibili_enabled: true,
+    bilibili_cover_vision_enabled: true,
+    image_gen_enabled: true,
+    image_gen_scope: "owner_only",
+    image_gen_global_daily_limit: 12,
+    image_gen_group_daily_limit: 3,
+    image_gen_user_cooldown_sec: 90,
+  });
+  postReq.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      media_tools: {
+        bilibili_enabled: true,
+        bilibili_cover_vision_enabled: true,
+        image_gen_enabled: true,
+        image_gen_scope: "owner_only",
+        image_gen_provider: "gemini",
+        image_gen_configured: true,
+        image_gen_global_daily_limit: 12,
+        image_gen_group_daily_limit: 3,
+        image_gen_user_cooldown_sec: 90,
+      },
+      image_gen_quota: { day: "2026-12-17", global_used: 3, global_limit: 12, in_flight: 0, group_used: {} },
+    }),
+  });
+  await saving;
+  assert.equal(getNode("mediaQuotaBadge").textContent, "今日生图 3/12");
+  assert.match(getNode("mediaToolsMsg").textContent, /已保存/);
+
+  // Cross-tab logout aborts in-flight /api/media-tools and clears controls
+  const staleSave = getNode("saveMediaToolsBtn").listeners.click();
+  const staleReq = requests.shift();
+  let finishStale;
+  staleReq.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { finishStale = resolve; }) });
+  await tick();
+  localStorage.removeItem(tokenKey);
+  listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  assert.ok(staleReq.options.signal.aborted);
+  finishStale({ media_tools: { image_gen_enabled: true }, image_gen_quota: { global_used: 9, global_limit: 9 } });
+  await staleSave;
+  assert.equal(getNode("imageGenEnabledInput").checked, false);
+  assert.equal(getNode("saveMediaToolsBtn").disabled, true);
+  assert.equal(getNode("mediaQuotaBadge").textContent, "今日生图 —");
+  assert.equal(getNode("mediaToolsMsg").textContent, "");
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
@@ -924,6 +1087,7 @@ Promise.resolve()
   .then(() => testRailScrollSpy())
   .then(() => testAgyModelHotSwitchAndCircuit())
   .then(() => testPhase3MultiBubbleAndLongMemoryCategories())
+  .then(() => testPhase4MediaToolsAndGroupPolicies())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

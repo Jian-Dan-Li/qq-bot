@@ -12,6 +12,7 @@ CommandName = Literal[
     "ping",
     "say",
     "ask",
+    "draw",
     "clear",
     "poke",
     "summary",

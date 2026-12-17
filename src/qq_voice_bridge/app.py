@@ -19,6 +19,7 @@ from .llm_client import CloudLLMClient
 from .long_memory import LongTermMemoryStore
 from .models import ChatType, SessionState, utc_now_iso
 from .onebot_client import OneBotTransport, OneBotWSClient
+from ._image_gen import ImageGenClient
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
 from .tts_client import GPTSoVITSClient
@@ -204,7 +205,18 @@ class BridgeApplication:
             )
             transport = self._ws_client
 
+        self._image_gen = ImageGenClient(
+            provider=config.image_gen_provider,
+            api_key=config.effective_image_gen_api_key(),
+            base_url=config.effective_image_gen_base_url(),
+            model=config.image_gen_model,
+            size=config.image_gen_size,
+            timeout_sec=config.image_gen_timeout_sec,
+            max_bytes=config.image_gen_max_bytes,
+            outbox_dir=config.outbox_dir,
+        )
         self._worker = BridgeWorker(
+            image_gen_client=self._image_gen,
             config=config,
             settings=self._settings,
             llm_client=self._llm,
@@ -332,5 +344,6 @@ class BridgeApplication:
             await self._llm.close()
             await self._tts.close()
         finally:
+            await self._image_gen.close()
             if self._demo_dir is not None:
                 self._demo_dir.cleanup()

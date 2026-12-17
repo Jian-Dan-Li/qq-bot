@@ -13,6 +13,8 @@ const GROUP_POLICY_FIELDS = {
   summary_enabled: { label: "群聊总结" },
   llm_route: { label: "模型路由", options: { default: "云端 API", agy: "Antigravity" } },
   long_memory_enabled: { label: "长期事实记忆" },
+  bilibili_enabled: { label: "B 站链接解析" },
+  image_gen_enabled: { label: "允许群内生图" },
   persona_preset: { label: "本群专属人设" },
   persona: { label: "自定义人设" },
 };

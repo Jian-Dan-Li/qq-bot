@@ -204,6 +204,49 @@
         <div class="msg" id="agyModelMsg" role="status"></div>
       </section>
 
+      <section class="card" id="sec-media-tools" aria-labelledby="mediaToolsTitle">
+        <div class="card-head">
+          <h2 id="mediaToolsTitle"><i data-icon="sparkles" class="icon-md"></i>媒体扩展</h2>
+          <span class="badge" id="mediaQuotaBadge">今日生图 —</span>
+        </div>
+        <div class="row">
+          <label class="inline-field">
+            <input type="checkbox" id="bilibiliEnabledInput" disabled />
+            <span>启用 B 站链接解析</span>
+          </label>
+          <label class="inline-field">
+            <input type="checkbox" id="bilibiliCoverVisionInput" disabled />
+            <span>B 站封面送入视觉</span>
+          </label>
+          <label class="inline-field">
+            <input type="checkbox" id="imageGenEnabledInput" disabled />
+            <span>启用受控生图 (/draw)</span>
+          </label>
+        </div>
+        <div class="editor-grid">
+          <label>生图开放范围
+            <select id="imageGenScopeSelect" disabled>
+              <option value="owner_only">仅主人可用</option>
+              <option value="group_opt_in">主人 + 开启分群可用</option>
+            </select>
+          </label>
+          <label>全局每日上限
+            <input type="number" id="imageGenGlobalLimitInput" min="0" max="500" step="1" disabled />
+          </label>
+          <label>单群每日上限
+            <input type="number" id="imageGenGroupLimitInput" min="0" max="200" step="1" disabled />
+          </label>
+          <label>单人冷却（秒）
+            <input type="number" id="imageGenCooldownInput" min="0" max="86400" step="1" disabled />
+          </label>
+        </div>
+        <p class="meta" id="mediaToolsHint">生图密钥与模型仅在 .env 中配置。</p>
+        <div class="row">
+          <button type="button" id="saveMediaToolsBtn" disabled>保存媒体扩展</button>
+        </div>
+        <div class="msg" id="mediaToolsMsg" role="status"></div>
+      </section>
+
       <section class="card" id="sec-tts" aria-labelledby="ttsTitle">
         <div class="card-head">
           <h2 id="ttsTitle"><i data-icon="radio" class="icon-md"></i>TTS 试听与调参</h2>

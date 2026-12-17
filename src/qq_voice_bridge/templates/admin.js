@@ -243,6 +243,7 @@ function updateActionButtons() {
   document.getElementById("saveModeBtn").disabled = !authenticated || !displayedAccountId;
   multiBubbleInput.disabled = !authenticated || !displayedAccountId;
   if (typeof updateAgyControls === "function") updateAgyControls();
+  if (typeof updateMediaToolsControls === "function") updateMediaToolsControls();
 }
 
 function showUnauthenticated(message) {
@@ -298,6 +299,7 @@ function showUnauthenticated(message) {
   document.getElementById("railStatusText").textContent = "未认证";
   document.getElementById("demoCard").classList.add("hidden");
   if (typeof clearAgyControls === "function") clearAgyControls();
+  if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
   updateActionButtons();
   showAuthMessage(message);
 }

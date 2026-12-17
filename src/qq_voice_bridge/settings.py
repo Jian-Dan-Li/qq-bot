@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
+from ._image_gen import VALID_IMAGE_GEN_SCOPES
 from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig
 from .models import ReplyMode, VoiceLanguage
 
@@ -22,6 +23,31 @@ VALID_VOICE_LANGUAGES: frozenset[str] = frozenset({"same", "ja"})
 DEFAULT_MODE: ReplyMode = "text"
 DEFAULT_VOICE_LANGUAGE: VoiceLanguage = "same"
 _SAFE_AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+
+_MEDIA_FLAGS = {"bilibili_enabled", "bilibili_cover_vision_enabled", "image_gen_enabled"}
+_MEDIA_LIMITS = {"image_gen_global_daily_limit": 500, "image_gen_group_daily_limit": 200}
+_MEDIA_FIELDS = _MEDIA_FLAGS | _MEDIA_LIMITS.keys() | {"image_gen_scope", "image_gen_user_cooldown_sec"}
+
+
+def _validate_media_tools(patch: Any) -> dict[str, Any]:
+    if not isinstance(patch, dict) or patch.keys() - _MEDIA_FIELDS:
+        raise ValueError("请仅提交可修改的媒体工具设置。")
+    result = dict(patch)
+    for key, value in patch.items():
+        if key in _MEDIA_FLAGS:
+            valid = isinstance(value, bool)
+        elif key in _MEDIA_LIMITS:
+            valid = type(value) is int and 0 <= value <= _MEDIA_LIMITS[key]
+        elif key == "image_gen_scope":
+            valid = isinstance(value, str) and value in VALID_IMAGE_GEN_SCOPES
+        else:
+            valid = type(value) in (float, int) and math.isfinite(value) and 0 <= value <= 86400
+            if valid:
+                result[key] = float(value)
+        if not valid:
+            raise ValueError(f"{key} 设置无效。")
+    return result
 
 
 def validate_agy_model(model: Any) -> str:
@@ -108,6 +134,7 @@ class AccountSettingsStore:
         self._digest_days: dict[str, str] = {}
         self._lock = threading.RLock()
         self._account_modes: dict[str, ReplyMode] = {}
+        self._media_tools: dict[str, Any] = {}
         self._group_policies: dict[str, dict[str, Any]] = {}
         self._mode_versions: dict[str, int] = {}
         self._tts_tuning: dict[str, Any] = {}
@@ -160,6 +187,12 @@ class AccountSettingsStore:
                 )
                 self._account_modes = {}
                 self._group_policies = {}
+                return False
+            try:
+                self._media_tools = _validate_media_tools(raw.get("media_tools", {}))
+            except ValueError:
+                self._retry_load = True
+                logger.warning("Invalid media_tools settings, blocking writes until recovery.")
                 return False
             days = raw.get("digest_days")
             if isinstance(days, dict):
@@ -281,6 +314,24 @@ class AccountSettingsStore:
             if parsed:
                 policies[group_id] = parsed
         return policies
+
+    def get_media_tools(self, config: BridgeConfig) -> dict[str, Any]:
+        with self._lock:
+            return {
+                **{key: getattr(config, key) for key in _MEDIA_FIELDS},
+                **self._media_tools,
+                "image_gen_provider": config.image_gen_provider,
+                "image_gen_configured": bool(config.effective_image_gen_api_key() and config.image_gen_model.strip()),
+            }
+
+    def set_media_tools(self, patch: dict[str, Any]) -> dict[str, Any]:
+        validated = _validate_media_tools(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = {**self._media_tools, **validated}
+            self._write_atomic({**self._build_payload(), "media_tools": candidate})
+            self._media_tools = candidate
+            return dict(candidate)
 
     def get_group_policies(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -665,6 +716,7 @@ class AccountSettingsStore:
             **({"tts_tuning": tuning} if tuning else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
+            **({"media_tools": self._media_tools} if self._media_tools else {}),
             **({"group_policies": policies} if policies else {}),
         }
 

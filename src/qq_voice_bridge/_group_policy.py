@@ -32,11 +32,15 @@ class GroupPolicy:
     digest_min_msgs: int = 15
     llm_route: str = "default"
     long_memory_enabled: bool = False
+    bilibili_enabled: bool = True
+    image_gen_enabled: bool = False
 
     @classmethod
     def from_config(cls, config: BridgeConfig) -> GroupPolicy:
         return cls(
             muted=False,
+            bilibili_enabled=config.bilibili_enabled,
+            image_gen_enabled=False,
             keyword_enabled=True,
             chime_enabled=config.group_chime_enabled,
             chime_cooldown_sec=config.group_chime_cooldown_sec,
@@ -52,6 +56,7 @@ class GroupPolicy:
 
 
 _BOOLEAN_FIELDS = {
+    "bilibili_enabled", "image_gen_enabled",
     "digest_enabled", "long_memory_enabled",
     "muted", "keyword_enabled", "chime_enabled", "repeat_enabled", "poke_enabled", "summary_enabled",
 }

@@ -175,6 +175,8 @@ class MessageHandler:
         if policy.muted or self.is_group_banned(group_id, now):
             return False
         command = parse_command(text, natural_chat=False)
+        if command and command[0] == "draw" and sender_id in self._config.allowed_private_qq:
+            return False  # Owner draws need neither a quote lookup nor a group cooldown.
         if command and command[0] == "summary" and policy.summary_enabled:
             return False  # Explicit summaries do not consume quote content.
         if command and command[0] == "ping":

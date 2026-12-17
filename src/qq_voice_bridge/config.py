@@ -9,6 +9,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from ._image_gen import MAX_IMAGE_GEN_BYTES, VALID_IMAGE_GEN_PROVIDERS, VALID_IMAGE_GEN_SCOPES
+
 TTS_TOP_K_MAX = 100
 TTS_SAMPLE_STEPS_MAX = 100
 
@@ -254,6 +256,32 @@ class BridgeConfig:
     admin_token: str = ""
     admin_allowed_hosts: frozenset[str] = field(default_factory=frozenset)
 
+    bilibili_enabled: bool = True
+    bilibili_cover_vision_enabled: bool = False
+    bilibili_timeout_sec: float = 8.0
+    bilibili_cache_ttl_sec: float = 600.0
+    bilibili_cooldown_sec: float = 30.0
+    image_gen_enabled: bool = False
+    image_gen_provider: str = "openai"
+    image_gen_api_key: str = ""
+    image_gen_base_url: str = ""
+    image_gen_model: str = ""
+    image_gen_size: str = "1024x1024"
+    image_gen_timeout_sec: float = 45.0
+    image_gen_max_bytes: int = MAX_IMAGE_GEN_BYTES
+    image_gen_scope: str = "group_opt_in"
+    image_gen_global_daily_limit: int = 20
+    image_gen_group_daily_limit: int = 5
+    image_gen_user_cooldown_sec: float = 60.0
+
+    def effective_image_gen_api_key(self) -> str:
+        fallback = self.gemini_api_key if self.image_gen_provider == "gemini" else self.openai_api_key
+        return self.image_gen_api_key.strip() or fallback.strip()
+
+    def effective_image_gen_base_url(self) -> str:
+        fallback = self.gemini_base_url if self.image_gen_provider == "gemini" else self.openai_base_url
+        return self.image_gen_base_url.strip() or fallback.strip()
+
     def effective_group_vip_qq(self) -> frozenset[str]:
         return self.allowed_private_qq | self.group_vip_qq
 
@@ -268,6 +296,12 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
+        if self.image_gen_provider not in VALID_IMAGE_GEN_PROVIDERS:
+            raise ValueError("IMAGE_GEN_PROVIDER must be openai or gemini.")
+        if self.image_gen_scope not in VALID_IMAGE_GEN_SCOPES:
+            raise ValueError("IMAGE_GEN_SCOPE must be owner_only or group_opt_in.")
+        if type(self.image_gen_max_bytes) is not int or not 1 <= self.image_gen_max_bytes <= 16 * 1024 * 1024:
+            raise ValueError("IMAGE_GEN_MAX_BYTES must be a positive integer up to 16 MiB.")
         if not math.isfinite(self.tts_timeout_sec) or self.tts_timeout_sec <= 0:
             raise ValueError("TTS_TIMEOUT_SEC must be finite and positive.")
         if type(self.tts_sample_steps) is not int or not 1 <= self.tts_sample_steps <= TTS_SAMPLE_STEPS_MAX:
@@ -435,6 +469,25 @@ class BridgeConfig:
             sticker_cooldown_sec=_parse_float(
                 os.getenv("STICKER_COOLDOWN_SEC"), 45.0, minimum=0.0
             ),
+            bilibili_enabled=_parse_bool(os.getenv("BILIBILI_ENABLED"), True),
+            bilibili_cover_vision_enabled=_parse_bool(os.getenv("BILIBILI_COVER_VISION_ENABLED"), False),
+            bilibili_timeout_sec=_parse_float(os.getenv("BILIBILI_TIMEOUT_SEC"), 8.0, minimum=0.001),
+            bilibili_cache_ttl_sec=_parse_float(os.getenv("BILIBILI_CACHE_TTL_SEC"), 600.0),
+            bilibili_cooldown_sec=_parse_float(os.getenv("BILIBILI_COOLDOWN_SEC"), 30.0),
+            image_gen_enabled=_parse_bool(os.getenv("IMAGE_GEN_ENABLED"), False),
+            image_gen_provider=os.getenv("IMAGE_GEN_PROVIDER", "").strip().lower() or "openai",
+            image_gen_api_key=os.getenv("IMAGE_GEN_API_KEY", "").strip(),
+            image_gen_base_url=os.getenv("IMAGE_GEN_BASE_URL", "").strip(),
+            image_gen_model=os.getenv("IMAGE_GEN_MODEL", "").strip(),
+            image_gen_size=os.getenv("IMAGE_GEN_SIZE", "").strip() or "1024x1024",
+            image_gen_timeout_sec=_parse_float(os.getenv("IMAGE_GEN_TIMEOUT_SEC"), 45.0, minimum=0.001),
+            image_gen_max_bytes=_parse_int(
+                os.getenv("IMAGE_GEN_MAX_BYTES"), MAX_IMAGE_GEN_BYTES, minimum=1, maximum=16 * 1024 * 1024
+            ),
+            image_gen_scope=os.getenv("IMAGE_GEN_SCOPE", "").strip().lower() or "group_opt_in",
+            image_gen_global_daily_limit=_parse_int(os.getenv("IMAGE_GEN_GLOBAL_DAILY_LIMIT"), 20, minimum=0, maximum=500),
+            image_gen_group_daily_limit=_parse_int(os.getenv("IMAGE_GEN_GROUP_DAILY_LIMIT"), 5, minimum=0, maximum=200),
+            image_gen_user_cooldown_sec=_parse_float(os.getenv("IMAGE_GEN_USER_COOLDOWN_SEC"), 60.0, minimum=0, maximum=86400),
             vision_enabled=_parse_bool(os.getenv("VISION_ENABLED"), True),
             vision_max_images=_parse_int(os.getenv("VISION_MAX_IMAGES"), 2, minimum=1),
             vision_max_bytes=_parse_int(

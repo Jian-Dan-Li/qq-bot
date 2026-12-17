@@ -1,0 +1,455 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+import unicodedata
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+
+from .stickers import detect_image_extension
+
+logger = logging.getLogger(__name__)
+
+VALID_IMAGE_GEN_PROVIDERS: frozenset[str] = frozenset({"openai", "gemini"})
+VALID_IMAGE_GEN_SCOPES: frozenset[str] = frozenset({"owner_only", "group_opt_in"})
+MAX_IMAGE_GEN_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_GEN_PROMPT_CHARS = 500
+ALLOWED_GENERATED_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".webp"})
+
+# httpx logs the full request URL (including query tokens) even on error responses.
+# Suppress those logs only while an image generation request is in flight.
+_image_gen_request = ContextVar("image_gen_request", default=False)
+logging.getLogger("httpx").addFilter(lambda record: not _image_gen_request.get())
+
+
+class ImageGenError(RuntimeError):
+    """Raised when controlled image generation fails.
+
+    All messages are sanitized: they never include API keys, request URLs,
+    local filesystem paths or raw upstream tracebacks.
+    """
+
+
+def _local_today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+@dataclass
+class ImageGenLease:
+    """Token returned by :meth:`ImageGenQuotaGuard.acquire`."""
+
+    chat_type: str
+    target_id: str
+    sender_id: str
+    is_owner: bool
+    day: str
+    prev_cooldown_ts: float | None
+    acquired_ts: float
+    group_reserved: bool
+    released: bool = False
+
+
+class ImageGenQuotaGuard:
+    """Independent daily quota, per-user cooldown and single-flight guard."""
+
+    def __init__(
+        self,
+        *,
+        global_daily_limit: int = 20,
+        group_daily_limit: int = 5,
+        user_cooldown_sec: float = 60.0,
+        max_concurrent: int = 1,
+        clock: Callable[[], float] | None = None,
+        today_fn: Callable[[], str] | None = None,
+    ) -> None:
+        self._global_daily_limit = int(global_daily_limit)
+        self._group_daily_limit = int(group_daily_limit)
+        self._user_cooldown_sec = float(user_cooldown_sec)
+        self._max_concurrent = int(max_concurrent)
+        self._clock = clock or time.monotonic
+        self._today_fn = today_fn or _local_today
+        self._lock = threading.RLock()
+        self._day = self._today_fn()
+        self._global_used = 0
+        self._group_used: dict[str, int] = {}
+        self._in_flight = 0
+        self._cooldowns: dict[str, float] = {}
+
+    def _ensure_day_locked(self) -> None:
+        today = self._today_fn()
+        if today != self._day:
+            self._day = today
+            self._global_used = 0
+            self._group_used.clear()
+
+    def acquire(
+        self,
+        *,
+        chat_type: str,
+        target_id: str,
+        sender_id: str,
+        is_owner: bool = False,
+        global_daily_limit: int | None = None,
+        group_daily_limit: int | None = None,
+        user_cooldown_sec: float | None = None,
+    ) -> tuple[ImageGenLease | None, str]:
+        with self._lock:
+            self._ensure_day_locked()
+
+            if self._in_flight >= self._max_concurrent:
+                return None, "当前已有生图任务正在绘制中，请稍后再试。"
+
+            global_limit = (
+                self._global_daily_limit
+                if global_daily_limit is None
+                else int(global_daily_limit)
+            )
+            if global_limit <= 0 or self._global_used >= global_limit:
+                return None, "今日全局生图配额已用完，明天再来试试吧。"
+
+            chat = str(chat_type or "").strip().lower()
+            target = str(target_id or "").strip()
+            sender = str(sender_id or "").strip()
+            is_group = chat == "group"
+
+            group_limit = (
+                self._group_daily_limit
+                if group_daily_limit is None
+                else int(group_daily_limit)
+            )
+            if is_group and (
+                group_limit <= 0 or self._group_used.get(target, 0) >= group_limit
+            ):
+                return None, "本群今日生图配额已用完，明天再来试试吧。"
+
+            cooldown = (
+                self._user_cooldown_sec
+                if user_cooldown_sec is None
+                else float(user_cooldown_sec)
+            )
+            now = float(self._clock())
+            if not is_owner and cooldown > 0 and sender:
+                last = self._cooldowns.get(sender)
+                if last is not None:
+                    remaining = cooldown - (now - last)
+                    if remaining > 0:
+                        seconds = max(1, int(math.ceil(remaining)))
+                        return None, f"生图冷却中，请 {seconds} 秒后再试。"
+
+            self._in_flight += 1
+            self._global_used += 1
+            if is_group:
+                self._group_used[target] = self._group_used.get(target, 0) + 1
+            prev_cooldown = self._cooldowns.get(sender)
+            self._cooldowns[sender] = now
+            lease = ImageGenLease(
+                chat_type=chat,
+                target_id=target,
+                sender_id=sender,
+                is_owner=bool(is_owner),
+                day=self._day,
+                prev_cooldown_ts=prev_cooldown,
+                acquired_ts=now,
+                group_reserved=is_group,
+            )
+            return lease, ""
+
+    def release(self, lease: ImageGenLease | None, *, success: bool = True) -> None:
+        if lease is None:
+            return
+        with self._lock:
+            if lease.released:
+                return
+            lease.released = True
+            self._ensure_day_locked()
+            self._in_flight = max(0, self._in_flight - 1)
+            if success:
+                return
+            if lease.day == self._day:
+                self._global_used = max(0, self._global_used - 1)
+                if lease.group_reserved:
+                    current = self._group_used.get(lease.target_id, 0)
+                    if current <= 1:
+                        self._group_used.pop(lease.target_id, None)
+                    else:
+                        self._group_used[lease.target_id] = current - 1
+            if self._cooldowns.get(lease.sender_id) == lease.acquired_ts:
+                if lease.prev_cooldown_ts is None:
+                    self._cooldowns.pop(lease.sender_id, None)
+                else:
+                    self._cooldowns[lease.sender_id] = lease.prev_cooldown_ts
+
+    def snapshot(
+        self,
+        *,
+        global_daily_limit: int | None = None,
+        group_daily_limit: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_day_locked()
+            global_limit = (
+                self._global_daily_limit
+                if global_daily_limit is None
+                else int(global_daily_limit)
+            )
+            # Kept in the signature for admin console callers; the snapshot shape is fixed.
+            del group_daily_limit
+            return {
+                "day": self._day,
+                "global_used": self._global_used,
+                "global_limit": global_limit,
+                "in_flight": self._in_flight,
+                "group_used": dict(self._group_used),
+            }
+
+
+class ImageGenClient:
+    """Dual-protocol (OpenAI Images / Gemini generateContent) image generation client."""
+
+    def __init__(
+        self,
+        *,
+        provider: str = "openai",
+        api_key: str = "",
+        base_url: str = "",
+        model: str = "",
+        size: str = "1024x1024",
+        timeout_sec: float = 45.0,
+        max_bytes: int = MAX_IMAGE_GEN_BYTES,
+        max_prompt_chars: int = MAX_IMAGE_GEN_PROMPT_CHARS,
+        outbox_dir: Path = Path("./data/outbox"),
+        cf_aig_token: str = "",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._provider = str(provider or "").strip().lower()
+        self._api_key = str(api_key or "").strip()
+        self._base_url = str(base_url or "").strip()
+        self._model = str(model or "").strip()
+        self._size = str(size or "1024x1024").strip() or "1024x1024"
+        self._timeout_sec = float(timeout_sec)
+        self._max_bytes = int(max_bytes)
+        self._max_prompt_chars = int(max_prompt_chars)
+        self._outbox_dir = Path(outbox_dir)
+        self._cf_aig_token = str(cf_aig_token or "").strip()
+        self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
+
+    def clean_prompt(self, raw: str) -> str:
+        text = str(raw or "")
+        filtered = "".join(
+            " " if unicodedata.category(ch) == "Cc" else ch for ch in text
+        )
+        cleaned = re.sub(r"\s+", " ", filtered).strip()
+        if not cleaned:
+            raise ImageGenError("Image prompt is empty.") from None
+        if len(cleaned) > self._max_prompt_chars:
+            raise ImageGenError(
+                f"Image prompt is too long (max {self._max_prompt_chars} characters)."
+            ) from None
+        return cleaned
+
+    async def _client(self) -> httpx.AsyncClient:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None:
+            self._owned_client = httpx.AsyncClient(timeout=self._timeout_sec)
+        return self._owned_client
+
+    async def close(self) -> None:
+        if self._owned_client is not None:
+            await self._owned_client.aclose()
+            self._owned_client = None
+
+    def _openai_url(self) -> str:
+        base = (self._base_url or "https://api.openai.com").rstrip("/")
+        if base.endswith("/v1"):
+            return f"{base}/images/generations"
+        return f"{base}/v1/images/generations"
+
+    def _gemini_url(self) -> str:
+        base = (self._base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+        return f"{base}/v1beta/models/{self._model}:generateContent"
+
+    def _request_headers(self, *, provider: str) -> dict[str, str]:
+        if provider == "openai":
+            headers = {"Authorization": f"Bearer {self._api_key}"}
+        else:
+            headers = {"x-goog-api-key": self._api_key}
+        headers["Content-Type"] = "application/json"
+        headers["Accept-Encoding"] = "identity"
+        if self._cf_aig_token:
+            headers["cf-aig-authorization"] = f"Bearer {self._cf_aig_token}"
+        return headers
+
+    async def _post_json(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, object],
+    ) -> Any:
+        # Base64 inflates payloads by ~4/3; cap the raw HTTP body accordingly.
+        response_limit = int(self._max_bytes * 1.4) + 65536
+        async with client.stream(
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            timeout=self._timeout_sec,
+        ) as resp:
+            if resp.status_code != 200:
+                raise ImageGenError(
+                    f"Image generation backend returned HTTP {resp.status_code}."
+                ) from None
+            if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                raise ImageGenError("Unsupported image response encoding.") from None
+            declared = resp.headers.get("Content-Length")
+            if declared is not None:
+                try:
+                    if int(declared) > response_limit:
+                        raise ImageGenError(
+                            "Image generation response too large."
+                        ) from None
+                except ValueError:
+                    pass
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if len(body) + len(chunk) > response_limit:
+                    raise ImageGenError("Image generation response too large.") from None
+                body.extend(chunk)
+        try:
+            return json.loads(bytes(body))
+        except (ValueError, UnicodeDecodeError):
+            raise ImageGenError("Image generation backend returned invalid JSON.") from None
+
+    async def _request_openai(self, client: httpx.AsyncClient, prompt: str) -> str:
+        payload: dict[str, object] = {
+            "model": self._model,
+            "prompt": prompt,
+            "n": 1,
+            "size": self._size,
+            "response_format": "b64_json",
+        }
+        data = await self._post_json(
+            client,
+            self._openai_url(),
+            self._request_headers(provider="openai"),
+            payload,
+        )
+        items = data.get("data") if isinstance(data, dict) else None
+        first = items[0] if isinstance(items, list) and items else None
+        b64 = first.get("b64_json") if isinstance(first, dict) else None
+        if not isinstance(b64, str) or not b64.strip():
+            raise ImageGenError(
+                "Image generation backend did not return inline image data."
+            ) from None
+        return b64
+
+    async def _request_gemini(self, client: httpx.AsyncClient, prompt: str) -> str:
+        payload: dict[str, object] = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]},
+        }
+        data = await self._post_json(
+            client,
+            self._gemini_url(),
+            self._request_headers(provider="gemini"),
+            payload,
+        )
+        candidates = data.get("candidates") if isinstance(data, dict) else None
+        first = candidates[0] if isinstance(candidates, list) and candidates else None
+        content = first.get("content") if isinstance(first, dict) else None
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData")
+                if not isinstance(inline, dict):
+                    inline = part.get("inline_data")
+                if not isinstance(inline, dict):
+                    continue
+                b64 = inline.get("data")
+                if isinstance(b64, str) and b64.strip():
+                    return b64
+        raise ImageGenError(
+            "Image generation backend did not return inline image data."
+        ) from None
+
+    async def generate_bytes(self, prompt: str) -> tuple[bytes, str]:
+        clean = self.clean_prompt(prompt)
+        provider = self._provider
+        if provider not in VALID_IMAGE_GEN_PROVIDERS:
+            raise ImageGenError("Unsupported image generation provider.") from None
+        if not self._api_key or not self._model:
+            raise ImageGenError("Image generation backend is not configured.") from None
+
+        token = _image_gen_request.set(True)
+        try:
+            client = await self._client()
+            async with asyncio.timeout(self._timeout_sec):
+                if provider == "openai":
+                    raw_b64 = await self._request_openai(client, clean)
+                else:
+                    raw_b64 = await self._request_gemini(client, clean)
+        except ImageGenError:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise ImageGenError("Image generation request timed out.") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
+            raise ImageGenError("Image generation request failed.") from None
+        finally:
+            _image_gen_request.reset(token)
+
+        compact = re.sub(r"\s+", "", raw_b64)
+        try:
+            img_bytes = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            raise ImageGenError(
+                "Image generation backend returned invalid image data."
+            ) from None
+        if len(img_bytes) > self._max_bytes:
+            raise ImageGenError("Generated image exceeds size limit.") from None
+        ext = detect_image_extension(img_bytes)
+        if ext is None or ext not in ALLOWED_GENERATED_EXTENSIONS:
+            raise ImageGenError("Generated image format is not supported.") from None
+        return img_bytes, ext
+
+    async def generate_to_file(self, prompt: str) -> Path:
+        img_bytes, ext = await self.generate_bytes(prompt)
+        return await asyncio.to_thread(self._persist_image_atomic, img_bytes, ext)
+
+    def _persist_image_atomic(self, img_bytes: bytes, ext: str) -> Path:
+        tmp_path: Path | None = None
+        try:
+            outbox = self._outbox_dir.resolve()
+            outbox.mkdir(parents=True, exist_ok=True)
+            final_path = outbox / f"draw-{uuid.uuid4().hex}{ext}"
+            tmp_path = outbox / f".{final_path.name}.tmp"
+            tmp_path.write_bytes(img_bytes)
+            os.replace(tmp_path, final_path)
+        except OSError:
+            if tmp_path is not None:
+                self.cleanup_file(tmp_path)
+            raise ImageGenError("Failed to write generated image.") from None
+        return final_path
+
+    def cleanup_file(self, path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove generated image (%s).", type(exc).__name__)

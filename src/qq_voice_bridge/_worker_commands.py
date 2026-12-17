@@ -5,6 +5,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
+from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS
 from .llm_client import LLMError
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
@@ -16,6 +17,95 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+async def handle_draw(
+    worker: BridgeWorker,
+    task: CommandTask,
+    mode: ReplyMode,
+    mode_version: int,
+    start_ts: float,
+) -> None:
+    async def notice(text: str) -> None:
+        await worker._deliver_text(task, text, mode, mode_version, start_ts, stage="draw_notice")
+
+    config = worker._config
+    owner = task.sender_id in config.allowed_private_qq
+
+    def permitted(scope: str) -> bool:
+        if task.chat_type != "group":
+            return owner
+        policy = worker._settings.resolve_group_policy(task.target_id, config)
+        return not policy.muted and (owner or (scope == "group_opt_in" and policy.image_gen_enabled))
+
+    media = worker._settings.get_media_tools(config)
+    if not media["image_gen_enabled"]:
+        return await notice("生图功能尚未开启。")
+    if not permitted(media["image_gen_scope"]):
+        return await notice("本群暂未向普通群友开放生图。")
+    prompt = task.argument.strip()
+    if not prompt:
+        return await notice("用法：/draw 小猫 或 /画图 小猫")
+    if len(prompt) > MAX_IMAGE_GEN_PROMPT_CHARS:
+        return await notice(f"请将生图提示词缩短至 {MAX_IMAGE_GEN_PROMPT_CHARS} 字以内。")
+    client = worker._image_gen
+    if not media["image_gen_configured"] or client is None:
+        return await notice("生图服务尚未配置完整，请联系管理员。")
+    if worker._discarded_draws:
+        return await notice("上一次生图正在结束，请稍后再试。")
+    lease, reason = worker._image_gen_quota.acquire(
+        chat_type=task.chat_type, target_id=task.target_id, sender_id=task.sender_id,
+        is_owner=owner, global_daily_limit=media["image_gen_global_daily_limit"],
+        group_daily_limit=media["image_gen_group_daily_limit"],
+        user_cooldown_sec=media["image_gen_user_cooldown_sec"],
+    )
+    if lease is None:
+        return await notice(reason)
+
+    image_path = None
+    succeeded = False
+    stage = "draw"
+    try:
+        # Cancellation cannot stop a disk write already running in asyncio.to_thread.
+        # Keep its result available for cleanup even if the caller stops waiting.
+        generation = asyncio.create_task(client.generate_to_file(prompt))
+        try:
+            image_path = await asyncio.shield(generation)
+        except asyncio.CancelledError:
+            def discard_result(completed: asyncio.Task) -> None:
+                worker._discarded_draws.discard(completed)
+                if not completed.cancelled() and completed.exception() is None:
+                    client.cleanup_file(completed.result())
+
+            worker._discarded_draws.add(generation)
+            generation.add_done_callback(discard_result)
+            raise
+        stage = "send_image"
+        async with worker._delivery_window():
+            valid, reason = worker._is_task_still_valid(task, mode_version)
+            current = worker._settings.get_media_tools(config)
+            if not valid or not current["image_gen_enabled"] or not permitted(current["image_gen_scope"]):
+                worker._record_log(task, mode=mode, stage=stage, status="cancelled",
+                                   start_ts=start_ts, detail=reason or "生图权限已变更")
+                return
+            receipt = await worker._transport.send_image(
+                task.chat_type, task.target_id, image_path, as_sticker=False
+            )
+            succeeded = True
+            worker._notify_sent_receipt(task, receipt)
+    except Exception:
+        # Never forward upstream exception messages, URLs or local paths.
+        worker._record_log(task, mode=mode, stage=stage, status="failed", start_ts=start_ts)
+    finally:
+        worker._image_gen_quota.release(lease, success=succeeded)
+        if image_path is not None:
+            client.cleanup_file(image_path)
+
+    if succeeded:
+        worker._record_log(task, mode=mode, stage=stage, status="ok", start_ts=start_ts)
+        worker._record_reply(task)
+    else:
+        await notice("生图失败，请稍后再试。" if image_path is None else "图片发送未确认，请稍后再试。")
 
 
 async def handle_clear(

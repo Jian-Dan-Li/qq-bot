@@ -595,11 +595,12 @@ class GPTSoVITSClient:
             return 0
         now = time.time()
         removed = 0
-        for item in chain(outbox.glob("tts-*.wav"), outbox.glob(".tts-*.wav.tmp")):
+        patterns = ("tts-*.wav", ".tts-*.wav.tmp", "draw-*.png", "draw-*.jpg", "draw-*.webp", ".draw-*.tmp")
+        for item in chain.from_iterable(outbox.glob(pattern) for pattern in patterns):
             try:
                 if now - item.stat().st_mtime >= ttl:
                     item.unlink()
                     removed += 1
             except OSError as exc:
-                logger.warning("Failed to remove expired WAV (%s).", type(exc).__name__)
+                logger.warning("Failed to remove expired outbox file (%s).", type(exc).__name__)
         return removed

@@ -194,6 +194,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_get("/api/status", self._handle_status)
         app.router.add_post("/api/diagnostics", self._handle_diagnostics)
         app.router.add_post("/api/mode", self._handle_set_mode)
+        app.router.add_post("/api/media-tools", self._handle_media_tools)
         app.router.add_post("/api/group-policy", self._handle_group_policy)
         app.router.add_post("/api/group-digest/trigger", self._handle_digest_trigger)
         app.router.add_post("/api/persona", self._handle_set_persona)
@@ -433,6 +434,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "allowed_group_ids": sorted(self._config.allowed_group_ids),
             "allowed_private_qq": sorted(self._config.allowed_private_qq),
             "digest_status": self._worker.daily_digest.status(self._active_account()),
+            **self._media_status(),
             "group_policy_defaults": self._settings.get_group_policy_defaults(self._config),
             "group_policies": self._settings.get_group_policies(),
             "llm_provider": self._config.llm_provider,

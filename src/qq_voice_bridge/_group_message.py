@@ -221,7 +221,8 @@ async def _handle_group_message(
 
     ambient_buf = handler._group_ambient.setdefault(target_id, deque(maxlen=8))
     speaker_tag = _format_group_speaker_tag(sender_id)
-    if plain_text:
+    is_draw = owner_slash is not None and owner_slash[0] == "draw"
+    if plain_text and not is_draw:
         ambient_buf.append(f"[{speaker_tag}]: {plain_text}")
     handler._record_group_speaker(target_id, sender_id, now)
 
@@ -271,7 +272,7 @@ async def _handle_group_message(
             if is_sum_intent:
                 summary_arg = extracted_scope
 
-    if summary_arg is None and plain_text and not _is_summary_noise(plain_text):
+    if not is_draw and summary_arg is None and plain_text and not _is_summary_noise(plain_text):
         summary_buf.append((msg_epoch, message_id, summary_speaker, plain_text[:160]))
 
     if policy.muted:
@@ -333,6 +334,11 @@ async def _handle_group_message(
             return True
         finally:
             handler._summary_pending.discard(target_id)
+
+    if is_draw:
+        if not (is_owner or is_direct or policy.image_gen_enabled):
+            return False
+        is_direct = True
 
     # +1 Repeat detection: when >= N distinct senders consecutively send the same pure text
     repeat_text = handler._update_and_check_group_repeat(
@@ -401,7 +407,8 @@ async def _handle_group_message(
             return False
         if command == "summary":
             return False
-        if command != "ping" and not handler._check_group_cooldown(
+        exempt = command == "ping" or (is_draw and is_owner)
+        if not exempt and not handler._check_group_cooldown(
             account_id, target_id, sender_id, is_vip, now, policy
         ):
             return False

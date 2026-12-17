@@ -113,6 +113,7 @@ async def prepare_reply(
         else:
             memory_user_text = task.argument
 
+        image_urls = task.image_urls
         if task.is_chime_in and task.ambient_context:
             context_block = "\n".join(task.ambient_context)
             llm_prompt = (
@@ -127,20 +128,36 @@ async def prepare_reply(
                 prompt_parts.append(f"（群里刚才的上下文：\n{context_block}\n）")
             if task.quoted_context:
                 prompt_parts.append(task.quoted_context)
+            media = worker._settings.get_media_tools(worker._config)
+            if (
+                is_llm_turn and not task.is_chime_in and media["bilibili_enabled"]
+                and (group_policy is None or group_policy.bilibili_enabled)
+            ):
+                summary = await worker._bilibili.resolve_from_texts(
+                    task.argument, task.quoted_context, scope_key=task.chat_key
+                )
+                if summary is not None:
+                    prompt_parts.append(summary.format_context())
+                    if (
+                        media["bilibili_cover_vision_enabled"] and worker._config.vision_enabled
+                        and summary.cover_url and summary.cover_url not in image_urls
+                        and len(image_urls) < worker._config.vision_max_images
+                    ):
+                        image_urls = (*image_urls, summary.cover_url)
             prompt_parts.append(memory_user_text)
             llm_prompt = "\n".join(prompt_parts)
 
         vision_images: list[ImageAttachment] = []
         if (
-            task.image_urls
+            image_urls
             and worker._config.vision_enabled
             and (worker._config.llm_provider.lower() == "gemini" or use_agy)
         ):
             if worker._image_downloader is not None:
-                vision_images = await worker._image_downloader(task.image_urls)
+                vision_images = await worker._image_downloader(image_urls)
             else:
                 vision_images = await download_images_for_vision(
-                    task.image_urls,
+                    image_urls,
                     max_images=worker._config.vision_max_images,
                     max_bytes=worker._config.vision_max_bytes,
                     allowed_hosts=worker._vision_allowed_hosts,

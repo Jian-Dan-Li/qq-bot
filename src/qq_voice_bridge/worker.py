@@ -6,9 +6,11 @@ import random
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Awaitable, Callable, Collection, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
+from ._bilibili import BilibiliResolver
+from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from .agy_client import AgyCliClient
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
@@ -74,10 +76,21 @@ class BridgeWorker(WorkerDelivery):
         vision_allowed_hosts: Collection[str] | None = None,
         long_memory: LongTermMemoryStore | None = None,
         agy_client: AgyCliClient | None = None,
+        bilibili_resolver: BilibiliResolver | None = None,
+        image_gen_client: ImageGenClient | None = None,
+        image_gen_quota: ImageGenQuotaGuard | None = None,
     ) -> None:
         self._health_stats = health_stats
         self._config = config
         self._settings = settings
+        self._bilibili = bilibili_resolver or BilibiliResolver(
+            timeout_sec=config.bilibili_timeout_sec,
+            cache_ttl_sec=config.bilibili_cache_ttl_sec,
+            scope_cooldown_sec=config.bilibili_cooldown_sec,
+        )
+        self._image_gen = image_gen_client
+        self._discarded_draws: set[asyncio.Task[Path]] = set()
+        self._image_gen_quota = image_gen_quota or ImageGenQuotaGuard()
         self._llm = llm_client
         self._tts = tts_client
         self._transport = transport
@@ -172,6 +185,13 @@ class BridgeWorker(WorkerDelivery):
     def reset_agy_circuit(self) -> None:
         if self._agy is not None and hasattr(self._agy, "reset_circuit"):
             self._agy.reset_circuit()
+
+    def image_gen_quota_snapshot(self) -> dict[str, Any]:
+        media = self._settings.get_media_tools(self._config)
+        return self._image_gen_quota.snapshot(
+            global_daily_limit=media["image_gen_global_daily_limit"],
+            group_daily_limit=media["image_gen_group_daily_limit"],
+        )
 
     def recent_logs(self) -> list[dict[str, object]]:
         return [entry.to_dict() for entry in reversed(self._logs)]
@@ -276,6 +296,8 @@ class BridgeWorker(WorkerDelivery):
             except asyncio.CancelledError:
                 pass
             self._runner_task = None
+        if self._discarded_draws:
+            await asyncio.gather(*self._discarded_draws, return_exceptions=True)
         for item in self._queue:
             self.daily_digest.dropped(item)
         self._queue = deque(item for item in self._queue if not isinstance(item, DigestTask))
@@ -465,6 +487,10 @@ class BridgeWorker(WorkerDelivery):
                 start_ts=start_ts,
                 detail=reason,
             )
+            return
+
+        if task.command == "draw":
+            await _worker_commands.handle_draw(self, task, mode, mode_version, start_ts)
             return
 
         if task.command == "clear":

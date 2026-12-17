@@ -247,6 +247,8 @@ def parse_command(
             return ("clear", "")
         if cmd == "/say" and arg:
             return ("say", arg)
+        if cmd in {"/draw", "/画图"}:
+            return ("draw", arg)
         if cmd == "/ask" and arg:
             return ("ask", arg)
         if cmd in {"/summary", "/总结"}:

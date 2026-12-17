@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import asdict
+from typing import Any
 
 from aiohttp import web
 
@@ -18,6 +19,23 @@ def _is_valid_chat_key(value: object) -> bool:
 
 
 class SettingsHandlers:
+    def _media_status(self) -> dict[str, Any]:
+        return {
+            "media_tools": self._settings.get_media_tools(self._config),
+            "image_gen_quota": self._worker.image_gen_quota_snapshot(),
+        }
+
+    async def _handle_media_tools(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await self._read_json_object(request, max_bytes=4096)
+        try:
+            await asyncio.to_thread(self._settings.set_media_tools, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(self._media_status())
+
     async def _handle_group_policy(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
