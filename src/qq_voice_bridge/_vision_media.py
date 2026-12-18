@@ -7,7 +7,7 @@ import base64
 import ipaddress
 import logging
 import socket
-from typing import Collection, Sequence
+from typing import Callable, Collection, Mapping, Sequence
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -117,10 +117,21 @@ async def _validate_image_target(
 
 
 async def _download_vision_image(
-    raw_url: str, *, max_bytes: int, allowed_hosts: Collection[str] | None
+    raw_url: str,
+    *,
+    max_bytes: int,
+    allowed_hosts: Collection[str] | None,
+    url_validator: Callable[[str], bool] | None = None,
 ) -> ImageAttachment:
     redirects = 0
     while True:
+        if url_validator is not None:
+            try:
+                allowed = bool(url_validator(raw_url))
+            except Exception:
+                allowed = False
+            if not allowed:
+                raise _VisionImageError("image URL rejected by validator")
         url, resolver = await _validate_image_target(raw_url, allowed_hosts)
         connector = aiohttp.TCPConnector(resolver=resolver, use_dns_cache=False)
         async with aiohttp.ClientSession(
@@ -168,6 +179,8 @@ async def download_images_for_vision(
     max_bytes: int = 3 * 1024 * 1024,
     timeout_sec: float = 10.0,
     allowed_hosts: Collection[str] | None = None,
+    url_validator: Callable[[str], bool] | None = None,
+    per_url_validators: Mapping[str, Callable[[str], bool]] | None = None,
 ) -> list[ImageAttachment]:
     """Download images from validated public addresses, optionally restricted to exact hostnames."""
     results: list[ImageAttachment] = []
@@ -181,10 +194,21 @@ async def download_images_for_vision(
     for url in urls:
         if len(results) >= max_images:
             break
+        raw_url = str(url or "").strip()
+        validator = url_validator
+        if per_url_validators is not None:
+            mapped = per_url_validators.get(raw_url)
+            if mapped is None:
+                mapped = per_url_validators.get(str(url or ""))
+            if mapped is not None:
+                validator = mapped
         try:
             async with asyncio.timeout(timeout_sec):
                 attachment = await _download_vision_image(
-                    str(url or "").strip(), max_bytes=max_bytes, allowed_hosts=hosts
+                    raw_url,
+                    max_bytes=max_bytes,
+                    allowed_hosts=hosts,
+                    url_validator=validator,
                 )
         except _VisionImageError as exc:
             logger.warning("Vision image skipped: %s", exc)
@@ -195,3 +219,23 @@ async def download_images_for_vision(
         else:
             results.append(attachment)
     return results
+
+
+async def download_image_for_vision(
+    url: str,
+    *,
+    max_bytes: int = 3 * 1024 * 1024,
+    timeout_sec: float = 10.0,
+    allowed_hosts: Collection[str] | None = None,
+    url_validator: Callable[[str], bool] | None = None,
+) -> ImageAttachment | None:
+    """Download a single image through the same validation pipeline."""
+    results = await download_images_for_vision(
+        [url],
+        max_images=1,
+        max_bytes=max_bytes,
+        timeout_sec=timeout_sec,
+        allowed_hosts=allowed_hosts,
+        url_validator=url_validator,
+    )
+    return results[0] if results else None

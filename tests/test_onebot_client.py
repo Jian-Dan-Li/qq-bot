@@ -168,9 +168,11 @@ async def test_reconnects_after_connection_error_and_empty_login(start_client):
     _, login_error = await next_item(transitions)
     _, connected = await next_item(transitions)
     assert not dial_error.connected
-    assert dial_error.reason == "connection_error: dial failed"
+    assert dial_error.reason == "connection_error: OSError"
+    assert "dial failed" not in dial_error.reason
     assert not login_error.connected
-    assert login_error.reason.startswith("connection_error: get_login_info returned empty user_id")
+    assert login_error.reason == "connection_error: OneBotSendError"
+    assert "user_id" not in login_error.reason
     assert connected.authorized
     assert client.session_state == connected
     assert bad_login.closed

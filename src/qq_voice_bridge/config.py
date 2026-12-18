@@ -9,7 +9,16 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from ._image_gen import MAX_IMAGE_GEN_BYTES, VALID_IMAGE_GEN_PROVIDERS, VALID_IMAGE_GEN_SCOPES
+from ._image_gen import (
+    MAX_IMAGE_GEN_BYTES,
+    VALID_IMAGE_GEN_PROVIDERS,
+    VALID_IMAGE_GEN_SCOPES,
+    image_gen_base_url_origin,
+    validate_image_gen_base_url,
+)
+
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 
 TTS_TOP_K_MAX = 100
 TTS_SAMPLE_STEPS_MAX = 100
@@ -274,9 +283,31 @@ class BridgeConfig:
     image_gen_group_daily_limit: int = 5
     image_gen_user_cooldown_sec: float = 60.0
 
+    def _image_gen_main_base_url(self) -> str:
+        if self.image_gen_provider == "gemini":
+            return (self.gemini_base_url or "").strip() or DEFAULT_GEMINI_BASE_URL
+        return (self.openai_base_url or "").strip() or DEFAULT_OPENAI_BASE_URL
+
+    def _image_gen_base_url_is_trusted(self) -> bool:
+        """True when custom IMAGE_GEN_BASE_URL is empty or same-origin with main LLM."""
+        custom = self.image_gen_base_url.strip()
+        if not custom:
+            return True
+        custom_origin = image_gen_base_url_origin(custom)
+        if custom_origin is None:
+            return False
+        main_origin = image_gen_base_url_origin(self._image_gen_main_base_url())
+        return main_origin is not None and custom_origin == main_origin
+
     def effective_image_gen_api_key(self) -> str:
+        explicit = self.image_gen_api_key.strip()
+        if explicit:
+            return explicit
+        # Never forward the main LLM key to a different origin.
+        if not self._image_gen_base_url_is_trusted():
+            return ""
         fallback = self.gemini_api_key if self.image_gen_provider == "gemini" else self.openai_api_key
-        return self.image_gen_api_key.strip() or fallback.strip()
+        return fallback.strip()
 
     def effective_image_gen_base_url(self) -> str:
         fallback = self.gemini_base_url if self.image_gen_provider == "gemini" else self.openai_base_url
@@ -302,6 +333,32 @@ class BridgeConfig:
             raise ValueError("IMAGE_GEN_SCOPE must be owner_only or group_opt_in.")
         if type(self.image_gen_max_bytes) is not int or not 1 <= self.image_gen_max_bytes <= 16 * 1024 * 1024:
             raise ValueError("IMAGE_GEN_MAX_BYTES must be a positive integer up to 16 MiB.")
+        if self.image_gen_base_url.strip():
+            validate_image_gen_base_url(self.image_gen_base_url)
+        if (
+            isinstance(self.image_gen_timeout_sec, bool)
+            or not isinstance(self.image_gen_timeout_sec, (int, float))
+            or not math.isfinite(self.image_gen_timeout_sec)
+            or self.image_gen_timeout_sec <= 0
+        ):
+            raise ValueError("IMAGE_GEN_TIMEOUT_SEC must be finite and positive.")
+        if (
+            type(self.image_gen_global_daily_limit) is not int
+            or not 0 <= self.image_gen_global_daily_limit <= 500
+        ):
+            raise ValueError("IMAGE_GEN_GLOBAL_DAILY_LIMIT must be an integer from 0 to 500.")
+        if (
+            type(self.image_gen_group_daily_limit) is not int
+            or not 0 <= self.image_gen_group_daily_limit <= 200
+        ):
+            raise ValueError("IMAGE_GEN_GROUP_DAILY_LIMIT must be an integer from 0 to 200.")
+        if (
+            isinstance(self.image_gen_user_cooldown_sec, bool)
+            or not isinstance(self.image_gen_user_cooldown_sec, (int, float))
+            or not math.isfinite(self.image_gen_user_cooldown_sec)
+            or not 0 <= self.image_gen_user_cooldown_sec <= 86400
+        ):
+            raise ValueError("IMAGE_GEN_USER_COOLDOWN_SEC must be a finite number from 0 to 86400.")
         if not math.isfinite(self.tts_timeout_sec) or self.tts_timeout_sec <= 0:
             raise ValueError("TTS_TIMEOUT_SEC must be finite and positive.")
         if type(self.tts_sample_steps) is not int or not 1 <= self.tts_sample_steps <= TTS_SAMPLE_STEPS_MAX:

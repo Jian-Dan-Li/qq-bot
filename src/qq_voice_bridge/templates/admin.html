@@ -231,16 +231,16 @@
             </select>
           </label>
           <label>全局每日上限
-            <input type="number" id="imageGenGlobalLimitInput" min="0" max="500" step="1" disabled />
+            <input type="number" id="imageGenGlobalLimitInput" min="0" max="500" step="1" required disabled />
           </label>
           <label>单群每日上限
-            <input type="number" id="imageGenGroupLimitInput" min="0" max="200" step="1" disabled />
+            <input type="number" id="imageGenGroupLimitInput" min="0" max="200" step="1" required disabled />
           </label>
           <label>单人冷却（秒）
-            <input type="number" id="imageGenCooldownInput" min="0" max="86400" step="1" disabled />
+            <input type="number" id="imageGenCooldownInput" min="0" max="86400" step="any" required disabled />
           </label>
         </div>
-        <p class="meta" id="mediaToolsHint">生图密钥与模型仅在 .env 中配置。</p>
+        <p class="meta" id="mediaToolsHint">生图密钥与模型仅在 .env 中配置（上限填 0 表示禁止生图，冷却填 0 表示无冷却）。</p>
         <div class="row">
           <button type="button" id="saveMediaToolsBtn" disabled>保存媒体扩展</button>
         </div>

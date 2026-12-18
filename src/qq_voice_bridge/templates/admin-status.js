@@ -294,8 +294,9 @@ agyCircuitResetBtn.addEventListener("click", async () => {
 });
 
 let mediaToolsBusy = false;
-let mediaToolsDirty = false;
-const MEDIA_DEFAULT_HINT = "生图密钥与模型仅在 .env 中配置。";
+const mediaToolsEdits = new Set();
+let mediaToolsLastServer = null;
+const MEDIA_DEFAULT_HINT = "生图密钥与模型仅在 .env 中配置（上限填 0 表示禁止生图，冷却填 0 表示无冷却）。";
 const mediaQuotaBadge = document.getElementById("mediaQuotaBadge");
 const bilibiliEnabledInput = document.getElementById("bilibiliEnabledInput");
 const bilibiliCoverVisionInput = document.getElementById("bilibiliCoverVisionInput");
@@ -307,6 +308,15 @@ const imageGenCooldownInput = document.getElementById("imageGenCooldownInput");
 const mediaToolsHint = document.getElementById("mediaToolsHint");
 const saveMediaToolsBtn = document.getElementById("saveMediaToolsBtn");
 const mediaToolsMsg = document.getElementById("mediaToolsMsg");
+const mediaToolFieldMap = [
+  ["bilibili_enabled", bilibiliEnabledInput, "bool"],
+  ["bilibili_cover_vision_enabled", bilibiliCoverVisionInput, "bool"],
+  ["image_gen_enabled", imageGenEnabledInput, "bool"],
+  ["image_gen_scope", imageGenScopeSelect, "scope"],
+  ["image_gen_global_daily_limit", imageGenGlobalLimitInput, "int"],
+  ["image_gen_group_daily_limit", imageGenGroupLimitInput, "int"],
+  ["image_gen_user_cooldown_sec", imageGenCooldownInput, "float"],
+];
 const mediaToolControls = [
   bilibiliEnabledInput,
   bilibiliCoverVisionInput,
@@ -325,7 +335,8 @@ function updateMediaToolsControls() {
 
 function clearMediaToolsControls() {
   mediaToolsBusy = false;
-  mediaToolsDirty = false;
+  mediaToolsEdits.clear();
+  mediaToolsLastServer = null;
   bilibiliEnabledInput.checked = false;
   bilibiliCoverVisionInput.checked = false;
   imageGenEnabledInput.checked = false;
@@ -341,7 +352,7 @@ function clearMediaToolsControls() {
   updateMediaToolsControls();
 }
 
-function renderMediaTools(data, syncForms) {
+function renderMediaTools(data, forceReset = false) {
   const media = data.media_tools;
   const quota = data.image_gen_quota;
   if (quota && typeof quota === "object") {
@@ -357,58 +368,82 @@ function renderMediaTools(data, syncForms) {
   if (media && typeof media === "object") {
     const provider = media.image_gen_provider || "openai";
     const statusText = media.image_gen_configured ? "已配置" : "未配置密钥或模型";
-    mediaToolsHint.textContent = `当前生图协议：${provider}（${statusText}），密钥与模型仅在 .env 中配置。`;
-    if (syncForms || !mediaToolsDirty) {
-      bilibiliEnabledInput.checked = media.bilibili_enabled !== false;
-      bilibiliCoverVisionInput.checked = Boolean(media.bilibili_cover_vision_enabled);
-      imageGenEnabledInput.checked = Boolean(media.image_gen_enabled);
-      imageGenScopeSelect.value = media.image_gen_scope === "owner_only" ? "owner_only" : "group_opt_in";
-      imageGenGlobalLimitInput.value = String(media.image_gen_global_daily_limit ?? 20);
-      imageGenGroupLimitInput.value = String(media.image_gen_group_daily_limit ?? 5);
-      imageGenCooldownInput.value = String(media.image_gen_user_cooldown_sec ?? 60);
-      mediaToolsDirty = false;
+    mediaToolsHint.textContent = `当前生图协议：${provider}（${statusText}），密钥与模型仅在 .env 中配置（上限填 0 表示禁止生图，冷却填 0 表示无冷却）。`;
+    const serverValues = {
+      bilibili_enabled: media.bilibili_enabled !== false,
+      bilibili_cover_vision_enabled: Boolean(media.bilibili_cover_vision_enabled),
+      image_gen_enabled: Boolean(media.image_gen_enabled),
+      image_gen_scope: media.image_gen_scope === "owner_only" ? "owner_only" : "group_opt_in",
+      image_gen_global_daily_limit: String(media.image_gen_global_daily_limit ?? 20),
+      image_gen_group_daily_limit: String(media.image_gen_group_daily_limit ?? 5),
+      image_gen_user_cooldown_sec: String(media.image_gen_user_cooldown_sec ?? 60),
+    };
+    const isInitial = mediaToolsLastServer === null;
+    mediaToolsLastServer = serverValues;
+    if (forceReset || isInitial) mediaToolsEdits.clear();
+    for (const [key, input, kind] of mediaToolFieldMap) {
+      if (!forceReset && !isInitial && mediaToolsEdits.has(key)) continue;
+      if (kind === "bool") input.checked = serverValues[key];
+      else input.value = serverValues[key];
     }
   }
   updateMediaToolsControls();
 }
 
-for (const input of [
-  bilibiliEnabledInput,
-  bilibiliCoverVisionInput,
-  imageGenEnabledInput,
-  imageGenScopeSelect,
-  imageGenGlobalLimitInput,
-  imageGenGroupLimitInput,
-  imageGenCooldownInput,
-]) {
-  input.addEventListener("change", () => { mediaToolsDirty = true; });
-  input.addEventListener("input", () => { mediaToolsDirty = true; });
+for (const [key, input] of mediaToolFieldMap) {
+  input.addEventListener("change", () => { mediaToolsEdits.add(key); });
+  input.addEventListener("input", () => { mediaToolsEdits.add(key); });
+}
+
+function readMediaFieldValue(key, input, kind) {
+  if (kind === "bool") return { ok: true, value: Boolean(input.checked) };
+  if (kind === "scope") return { ok: true, value: input.value };
+  const raw = String(input.value ?? "").trim();
+  if (!raw) {
+    if (key === "image_gen_global_daily_limit") return { ok: false, error: "全局每日上限不能为空（0 表示禁止生图）。" };
+    if (key === "image_gen_group_daily_limit") return { ok: false, error: "单群每日上限不能为空（0 表示禁止生图）。" };
+    return { ok: false, error: "单人冷却不能为空（0 表示无冷却）。" };
+  }
+  const num = Number(raw);
+  if (key === "image_gen_global_daily_limit") {
+    return Number.isInteger(num) && num >= 0 && num <= 500
+      ? { ok: true, value: num }
+      : { ok: false, error: "全局每日上限需为 0 到 500 的整数。" };
+  }
+  if (key === "image_gen_group_daily_limit") {
+    return Number.isInteger(num) && num >= 0 && num <= 200
+      ? { ok: true, value: num }
+      : { ok: false, error: "单群每日上限需为 0 到 200 的整数。" };
+  }
+  return Number.isFinite(num) && num >= 0 && num <= 86400
+    ? { ok: true, value: num }
+    : { ok: false, error: "单人冷却需为 0 到 86400 秒。" };
 }
 
 saveMediaToolsBtn.addEventListener("click", async () => {
   if (!authenticated || mediaToolsBusy) return;
-  for (const input of [imageGenGlobalLimitInput, imageGenGroupLimitInput, imageGenCooldownInput]) {
+  const patch = {};
+  for (const [key, input, kind] of mediaToolFieldMap) {
+    const edited = mediaToolsEdits.has(key);
+    const server = mediaToolsLastServer ? mediaToolsLastServer[key] : undefined;
+    const currentRaw = kind === "bool" ? Boolean(input.checked) : String(input.value ?? "").trim();
+    const changed = edited || (server !== undefined && currentRaw !== server);
+    if (!changed) continue;
     if (input.validity?.valid === false) {
       input.reportValidity();
       return;
     }
+    const parsed = readMediaFieldValue(key, input, kind);
+    if (!parsed.ok) {
+      mediaToolsMsg.className = "msg err";
+      mediaToolsMsg.textContent = parsed.error;
+      return;
+    }
+    patch[key] = parsed.value;
   }
-  const globalLimit = Number(imageGenGlobalLimitInput.value);
-  const groupLimit = Number(imageGenGroupLimitInput.value);
-  const cooldown = Number(imageGenCooldownInput.value);
-  if (!Number.isInteger(globalLimit) || globalLimit < 0 || globalLimit > 500) {
-    mediaToolsMsg.className = "msg err";
-    mediaToolsMsg.textContent = "全局每日上限需为 0 到 500 的整数。";
-    return;
-  }
-  if (!Number.isInteger(groupLimit) || groupLimit < 0 || groupLimit > 200) {
-    mediaToolsMsg.className = "msg err";
-    mediaToolsMsg.textContent = "单群每日上限需为 0 到 200 的整数。";
-    return;
-  }
-  if (!Number.isFinite(cooldown) || cooldown < 0 || cooldown > 86400) {
-    mediaToolsMsg.className = "msg err";
-    mediaToolsMsg.textContent = "单人冷却需为 0 到 86400 秒。";
+  if (!Object.keys(patch).length) {
+    mediaToolsMsg.className = "msg";
+    mediaToolsMsg.textContent = "媒体扩展设置未发生变化。";
     return;
   }
   const generation = authGeneration;
@@ -419,15 +454,7 @@ saveMediaToolsBtn.addEventListener("click", async () => {
   try {
     const res = await adminFetch("/api/media-tools", {
       method: "POST",
-      body: JSON.stringify({
-        bilibili_enabled: Boolean(bilibiliEnabledInput.checked),
-        bilibili_cover_vision_enabled: Boolean(bilibiliCoverVisionInput.checked),
-        image_gen_enabled: Boolean(imageGenEnabledInput.checked),
-        image_gen_scope: imageGenScopeSelect.value,
-        image_gen_global_daily_limit: globalLimit,
-        image_gen_group_daily_limit: groupLimit,
-        image_gen_user_cooldown_sec: cooldown,
-      }),
+      body: JSON.stringify(patch),
     });
     if (generation !== authGeneration) return;
     const body = await res.json();
@@ -439,8 +466,8 @@ saveMediaToolsBtn.addEventListener("click", async () => {
     }
     statusRequest?.abort();
     statusRequest = null;
-    mediaToolsDirty = false;
-    renderMediaTools(body, true);
+    for (const key of Object.keys(patch)) mediaToolsEdits.delete(key);
+    renderMediaTools(body, false);
     mediaToolsMsg.className = "msg ok";
     mediaToolsMsg.textContent = "媒体扩展设置已保存并立即生效。";
   } catch {
@@ -493,7 +520,7 @@ function renderStatus(data, syncForms) {
   const agyLabel = data.agy_enabled ? ` + AGY (${data.agy_model || "agy"}${circuitTag})` : "";
   document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model}${agyLabel} · ${chatLabel}`;
   renderAgyControls(data, syncForms);
-  renderMediaTools(data, syncForms);
+  renderMediaTools(data, false);
   document.getElementById("queueInfo").textContent =
     `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
 

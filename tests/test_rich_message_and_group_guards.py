@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -641,3 +642,185 @@ async def test_security_audit_fixes_forward_untrusted_frame_empty_node_cap_and_b
         SESSION,
     )
     assert not handler.is_group_banned("88888")
+
+
+@pytest.mark.asyncio
+async def test_oversized_image_urls_are_dropped_from_messages_and_quotes() -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    long_url = "https://img.example/" + "a" * 4096
+    exact_url = "https://img.example/" + "b" * (4096 - len("https://img.example/"))
+    assert len(exact_url) == 4096
+    fetched: list[str] = []
+
+    async def fetch_message(mid: str) -> dict[str, Any]:
+        fetched.append(mid)
+        return {
+            "message_type": "private",
+            "user_id": 20002,
+            "message": [{"type": "image", "data": {"url": long_url}}],
+        }
+
+    handler = MessageHandler(
+        BridgeConfig(allowed_private_qq=frozenset({"20002"}), vision_enabled=True),
+        enqueue,
+        fetch_message=fetch_message,
+    )
+    message = _private_event(
+        "20002",
+        "m1",
+        [
+            {"type": "image", "data": {"url": long_url}},
+            {"type": "image", "data": {"url": exact_url}},
+            {"type": "text", "data": {"text": "看图"}},
+        ],
+    )
+    assert await handler.handle_event(message, SESSION)
+    assert enqueued[-1].image_urls == (exact_url,)
+
+    quote = _private_event(
+        "20002",
+        "m2",
+        [
+            {"type": "reply", "data": {"id": "old-img"}},
+            {"type": "text", "data": {"text": "看看"}},
+        ],
+    )
+    assert await handler.handle_event(quote, SESSION)
+    assert fetched == ["old-img"]
+    assert enqueued[-1].image_urls == ()
+
+
+def test_seen_message_cache_enforces_character_budget() -> None:
+    handler = MessageHandler(BridgeConfig(), AsyncMock(return_value=True))
+    url = "https://img.example/" + "a" * 4000
+    for i in range(400):
+        _message_content._cache_seen_message(
+            handler, ("10001", "group", "88888", str(i)), "20002", "x", (url,)
+        )
+    assert len(handler._seen_msg_index) < 400
+    assert ("10001", "group", "88888", "399") in handler._seen_msg_index
+    assert ("10001", "group", "88888", "0") not in handler._seen_msg_index
+    total = sum(
+        sum(len(part) for part in key)
+        + len(entry[0])
+        + len(entry[1])
+        + sum(len(image_url) for image_url in entry[2])
+        for key, entry in handler._seen_msg_index.items()
+    )
+    assert total <= _message_content.MAX_SEEN_MESSAGE_CACHE_CHARS
+
+
+@pytest.mark.asyncio
+async def test_owner_draw_does_not_consume_group_vip_cooldown() -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(
+            allowed_private_qq=frozenset({"20002"}),
+            allowed_group_ids=frozenset({"88888"}),
+            group_cooldown_sec=60.0,
+            group_other_cooldown_sec=60.0,
+            group_chime_enabled=False,
+        ),
+        enqueue,
+        clock_fn=lambda: 1000.0,
+    )
+    assert await handler.handle_event(
+        _group_event("20002", "d1", [{"type": "text", "data": {"text": "/draw 猫"}}]),
+        SESSION,
+    )
+    assert enqueued[-1].command == "draw"
+    assert "88888" not in handler._group_vip_last_trigger
+    assert "88888" not in handler._group_other_last_trigger
+    assert await handler.handle_event(
+        _group_event("20002", "d2", [{"type": "text", "data": {"text": "/draw 狗"}}]),
+        SESSION,
+    )
+    assert len(enqueued) == 2
+    assert await handler.handle_event(
+        _group_event(
+            "20002",
+            "c1",
+            [
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " 在吗"}},
+            ],
+        ),
+        SESSION,
+    )
+    assert handler._group_vip_last_trigger["88888"] == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_rejected_group_draw_clears_repeat_state() -> None:
+    enqueued: list[CommandTask] = []
+
+    async def enqueue(task: CommandTask) -> bool:
+        enqueued.append(task)
+        return True
+
+    handler = MessageHandler(
+        BridgeConfig(
+            allowed_group_ids=frozenset({"88888"}),
+            group_repeat_enabled=True,
+            group_repeat_min_senders=2,
+            group_chime_enabled=False,
+        ),
+        enqueue,
+    )
+    assert not await handler.handle_event(
+        _group_event("20003", "r1", [{"type": "text", "data": {"text": "哈"}}]),
+        SESSION,
+    )
+    assert "88888" in handler._group_repeat_state
+    assert not await handler.handle_event(
+        _group_event("20004", "d1", [{"type": "text", "data": {"text": "/draw 猫"}}]),
+        SESSION,
+    )
+    assert "88888" not in handler._group_repeat_state
+    assert enqueued == []
+
+
+@pytest.mark.parametrize("text", ["/draw 小猫", "/画图 小猫"])
+def test_draw_commands_are_summary_noise(text: str) -> None:
+    assert _group_message._is_summary_noise(text)
+
+
+@pytest.mark.asyncio
+async def test_onebot_connection_error_reason_is_sanitized() -> None:
+    transitions: list[SessionState] = []
+
+    async def on_change(_old: SessionState, new: SessionState) -> None:
+        transitions.append(new)
+
+    client = OneBotWSClient(
+        BridgeConfig(onebot_reconnect_delay_sec=0.001), AsyncMock(), on_change
+    )
+
+    async def fail() -> None:
+        raise OSError("ws://user:secret@onebot.invalid/socket?token=private-secret")
+
+    client._connect_once = fail  # type: ignore[method-assign]
+    runner = asyncio.create_task(client._run_loop())
+    try:
+        for _ in range(100):
+            if transitions:
+                break
+            await asyncio.sleep(0.001)
+        assert transitions
+        reason = transitions[0].reason
+        assert reason == "connection_error: OSError"
+        assert "secret" not in reason and "onebot.invalid" not in reason
+    finally:
+        runner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await runner

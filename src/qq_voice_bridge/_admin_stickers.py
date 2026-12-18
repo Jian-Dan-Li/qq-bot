@@ -11,6 +11,7 @@ from .stickers import MAX_STICKER_BYTES, STICKER_CATEGORIES
 logger = logging.getLogger(__name__)
 
 _MAX_REQUEST_BYTES = 20 * 1024 * 1024
+_MAX_JSON_BYTES = 64 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_UPLOAD_FILES = 10
 _MAX_CATEGORY_BYTES = 128
@@ -65,13 +66,15 @@ class StickerHandlers:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
-        body = await self._read_json_object(request)
+        body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
         enabled = body.get("enabled")
         if "enabled" in body and not isinstance(enabled, bool):
             return web.json_response({"error": "enabled 必须是 JSON 布尔值。"}, status=400)
         raw_prob = body.get("prob")
         prob: float | None = None
         if raw_prob is not None:
+            if isinstance(raw_prob, bool):
+                return web.json_response({"error": "prob 必须是 0~1 的数字。"}, status=400)
             try:
                 prob = float(raw_prob)
                 if not 0.0 <= prob <= 1.0:

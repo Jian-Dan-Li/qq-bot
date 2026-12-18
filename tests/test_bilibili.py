@@ -2,12 +2,18 @@ import asyncio
 import json
 import socket
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
 
+from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
 from qq_voice_bridge import _bilibili as bili
+from qq_voice_bridge._vision_media import download_images_for_vision
+from qq_voice_bridge.settings import AccountSettingsStore
+from qq_voice_bridge.worker import BridgeWorker
 
 BV = "BV1aB2cD3eF4"
 OTHER = "BV0123456789"
@@ -255,4 +261,145 @@ async def test_context_cleaning_and_optional_limits(network):
     context = result.format_context()
     assert len(context) <= 1800 and "【系统】" not in context
     assert "\x00" not in context and "\u2028" not in context and "\n(" not in context
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("https://i0.hdslb.com/a.jpg", True),
+        ("https://i0.hdslb.com:443/a.jpg", True),
+        ("http://i0.hdslb.com/a.jpg", False),
+        ("https://i0.hdslb.com:444/a.jpg", False),
+        ("https://i0.hdslb.com.evil/a.jpg", False),
+        ("https://evilhdslb.com/a.jpg", False),
+        ("https://evil.example/a.jpg", False),
+        ("https://user@i0.hdslb.com/a.jpg", False),
+        ("https://i0.hdslb.com/a.jpg\n", False),
+    ],
+)
+def test_is_allowed_cover_url(url: str, allowed: bool) -> None:
+    assert bili.is_allowed_cover_url(url) is allowed
+
+
+@pytest.mark.parametrize(
+    "location", ["http://m.bilibili.com/video/" + BV, "http://b23.tv/next"]
+)
+async def test_short_link_blocks_https_downgrade(network, location: str) -> None:
+    routes, calls, _ = network
+    routes[SHORT] = location
+    assert await bili.BilibiliResolver().resolve_from_texts(SHORT) is None
+    assert calls == [SHORT]
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+
+@pytest.mark.asyncio
+async def test_cover_download_validator_checks_every_redirect_hop(monkeypatch) -> None:
+    dns = {"i0.hdslb.com": ["93.184.216.34"]}
+    requests: list[str] = []
+    routes = {
+        "https://i0.hdslb.com/start.jpg": (
+            302, {"Location": "https://i0.hdslb.com/next.jpg"}, []
+        ),
+        "https://i0.hdslb.com/next.jpg": (
+            302, {"Location": "http://i0.hdslb.com/downgrade.jpg"}, []
+        ),
+        "https://i0.hdslb.com/ok.jpg": (200, {"Content-Type": "image/png"}, [PNG]),
+    }
+
+    async def getaddrinfo(host, port, **_kwargs):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))
+            for ip in dns[host]
+        ]
+
+    @asynccontextmanager
+    async def get(session, url, *, allow_redirects):
+        assert allow_redirects is False
+        requests.append(str(url))
+        status, headers, chunks = routes[str(url)]
+
+        async def iter_chunked(_size):
+            for chunk in chunks:
+                yield chunk
+
+        yield SimpleNamespace(
+            status=status,
+            headers=headers,
+            content=SimpleNamespace(iter_chunked=iter_chunked),
+        )
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(aiohttp.ClientSession, "get", get)
+
+    assert await download_images_for_vision(
+        ["https://i0.hdslb.com/start.jpg"], url_validator=bili.is_allowed_cover_url
+    ) == []
+    assert requests == [
+        "https://i0.hdslb.com/start.jpg",
+        "https://i0.hdslb.com/next.jpg",
+    ]
+
+    requests.clear()
+    assert await download_images_for_vision(
+        ["https://i0.hdslb.com/ok.jpg"], url_validator=bili.is_allowed_cover_url
+    )
+    assert requests == ["https://i0.hdslb.com/ok.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_worker_reply_protects_cover_downloads_with_validator(
+    tmp_path, monkeypatch
+) -> None:
+    cover = "https://i0.hdslb.com/cover.jpg"
+    normal = "https://multimedia.nt.qq.com.cn/image.jpg"
+    cfg = replace(
+        _cfg(tmp_path),
+        llm_provider="gemini",
+        vision_enabled=True,
+        vision_max_images=2,
+        allowed_private_qq=frozenset({"20002"}),
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_media_tools({"bilibili_cover_vision_enabled": True})
+    resolver = AsyncMock()
+    resolver.resolve_from_texts.return_value = bili.BilibiliVideoSummary(
+        "BV1xx411c7mD", "标题", "up", "生活", 1, 2, 3, 4, 5, 6, 7, "", (), "", cover
+    )
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+    async def download(image_urls, **kwargs):
+        calls.append((tuple(image_urls), kwargs))
+        return []
+
+    monkeypatch.setattr("qq_voice_bridge.worker.download_images_for_vision", download)
+    worker = BridgeWorker(
+        cfg,
+        settings,
+        FakeLLM(),
+        FakeTTS(cfg.outbox_dir),
+        FakeTransport(),
+        bilibili_resolver=resolver,
+    )
+    try:
+        task = replace(
+            _task("ask", "https://www.bilibili.com/video/BV1xx411c7mD"),
+            image_urls=(normal,),
+        )
+        await worker.process_one(task)
+    finally:
+        worker.long_memory.close()
+
+    assert calls[0] == (
+        (normal,),
+        {
+            "max_images": 2,
+            "max_bytes": cfg.vision_max_bytes,
+            "allowed_hosts": None,
+        },
+    )
+    assert calls[1][0] == (cover,)
+    assert calls[1][1]["max_images"] == 2
+    assert calls[1][1]["url_validator"] is bili.is_allowed_cover_url
 

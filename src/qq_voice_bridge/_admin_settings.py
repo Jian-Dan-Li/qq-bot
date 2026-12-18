@@ -12,6 +12,8 @@ from .long_memory import VALID_FACT_CATEGORIES
 from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError
 
 _VALID_CHAT_KEY_RE = re.compile(r"^(?:private|group):[0-9]{1,20}$", re.ASCII)
+_MAX_JSON_BYTES = 64 * 1024
+_MAX_PERSONA_BYTES = 32 * 1024
 
 
 def _is_valid_chat_key(value: object) -> bool:
@@ -41,7 +43,7 @@ class SettingsHandlers:
         if auth_err is not None:
             return auth_err
 
-        body = await self._read_json_object(request)
+        body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
         group_id = body.get("group_id")
         if not is_group_id(group_id) or group_id not in self._config.allowed_group_ids:
             return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
@@ -73,13 +75,15 @@ class SettingsHandlers:
         if auth_err is not None:
             return auth_err
 
-        body = await self._read_json_object(request)
+        body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
 
         account_id = str(body.get("account_id") or "").strip()
         mode = str(body.get("mode") or "").strip()
         raw_prob = body.get("occasional_voice_prob")
         prob: float | None = None
         if raw_prob is not None:
+            if isinstance(raw_prob, bool):
+                return web.json_response({"error": "occasional_voice_prob 必须是 0~1 的数字。"}, status=400)
             try:
                 prob = float(raw_prob)
             except (TypeError, ValueError, OverflowError):
@@ -134,7 +138,7 @@ class SettingsHandlers:
         if auth_err is not None:
             return auth_err
 
-        body = await self._read_json_object(request)
+        body = await self._read_json_object(request, max_bytes=_MAX_PERSONA_BYTES)
 
         persona = str(body.get("persona") or "").strip()
         if not persona:
@@ -220,8 +224,11 @@ class SettingsHandlers:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
+        active_account = self._active_account()
+        if not active_account:
+            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
 
-        body = await self._read_json_object(request)
+        body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
 
         account_id = body.get("account_id")
         chat_key = body.get("chat_key")
@@ -231,14 +238,19 @@ class SettingsHandlers:
         valid_account = isinstance(account_id, str) and bool(account_id.strip()) and ":" not in account_id
         valid_chat = isinstance(chat_key, str) and bool(chat_key.strip())
         if body.keys() == {"account_id", "chat_key"} and valid_account and valid_chat:
-            cleared = self._worker.memory.clear_chat(account_id, chat_key)
-            await self._worker.reset_agy_session(account_id, chat_key)
+            if account_id.strip() != active_account:
+                return web.json_response({"error": "只能清理当前活跃账号的记忆。"}, status=409)
+            cleared = self._worker.memory.clear_chat(active_account, chat_key)
+            await self._worker.reset_agy_session(active_account, chat_key)
         elif body.keys() == {"scope", "account_id"} and body["scope"] == "account" and valid_account:
-            cleared = self._worker.memory.clear_all(account_id)
-            await self._worker.reset_all_agy_sessions(account_id)
+            if account_id.strip() != active_account:
+                return web.json_response({"error": "只能清理当前活跃账号的记忆。"}, status=409)
+            cleared = self._worker.memory.clear_all(active_account)
+            await self._worker.reset_all_agy_sessions(active_account)
         elif body.keys() == {"scope", "confirm"} and body["scope"] == "all" and body["confirm"] is True:
-            cleared = self._worker.memory.clear_all()
-            await self._worker.reset_all_agy_sessions()
+            # Cross-account wipes are forbidden: "all" only clears the active account.
+            cleared = self._worker.memory.clear_all(active_account)
+            await self._worker.reset_all_agy_sessions(active_account)
         else:
             return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)
         return web.json_response({"cleared": cleared})

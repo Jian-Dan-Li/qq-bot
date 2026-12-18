@@ -28,6 +28,16 @@ _SAFE_AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _MEDIA_FLAGS = {"bilibili_enabled", "bilibili_cover_vision_enabled", "image_gen_enabled"}
 _MEDIA_LIMITS = {"image_gen_global_daily_limit": 500, "image_gen_group_daily_limit": 200}
 _MEDIA_FIELDS = _MEDIA_FLAGS | _MEDIA_LIMITS.keys() | {"image_gen_scope", "image_gen_user_cooldown_sec"}
+# Conservative fallback used when the persisted media block cannot be trusted.
+_SAFE_MEDIA_DEFAULTS: dict[str, Any] = {
+    "bilibili_enabled": False,
+    "bilibili_cover_vision_enabled": False,
+    "image_gen_enabled": False,
+    "image_gen_global_daily_limit": 0,
+    "image_gen_group_daily_limit": 0,
+    "image_gen_scope": "group_opt_in",
+    "image_gen_user_cooldown_sec": 60.0,
+}
 
 
 def _validate_media_tools(patch: Any) -> dict[str, Any]:
@@ -42,7 +52,15 @@ def _validate_media_tools(patch: Any) -> dict[str, Any]:
         elif key == "image_gen_scope":
             valid = isinstance(value, str) and value in VALID_IMAGE_GEN_SCOPES
         else:
-            valid = type(value) in (float, int) and math.isfinite(value) and 0 <= value <= 86400
+            # Check type and bounds before isfinite so huge ints never raise OverflowError.
+            if type(value) not in (int, float):
+                valid = False
+            else:
+                try:
+                    in_range = 0 <= value <= 86400
+                    valid = in_range and math.isfinite(value)
+                except OverflowError:
+                    valid = False
             if valid:
                 result[key] = float(value)
         if not valid:
@@ -158,19 +176,19 @@ class AccountSettingsStore:
         return self._path
 
     def _load(self) -> bool:
-        """Return False when I/O prevents reading the settings baseline."""
+        """Return False when I/O or validation prevents trusting the settings baseline."""
         with self._lock:
-            self._retry_load = False
+            # Keep write protection until a complete, clean load succeeds.
+            self._retry_load = True
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
             except FileNotFoundError:
+                self._retry_load = False
                 return True
             except OSError as exc:
-                self._retry_load = True
                 logger.warning("Cannot read settings %s; blocking writes until recovery: %s", self._path, exc)
                 return False
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                self._retry_load = True
+            except (ValueError, OverflowError, RecursionError) as exc:
                 logger.warning(
                     "Failed to load settings file %s (%s); falling back to defaults.",
                     self._path,
@@ -178,108 +196,128 @@ class AccountSettingsStore:
                 )
                 self._account_modes = {}
                 self._group_policies = {}
+                self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
             if not isinstance(raw, dict):
-                self._retry_load = True
                 logger.warning(
                     "Settings JSON root in %s must be an object; falling back to defaults.",
                     self._path,
                 )
                 self._account_modes = {}
                 self._group_policies = {}
+                self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
+            healthy = True
             try:
                 self._media_tools = _validate_media_tools(raw.get("media_tools", {}))
-            except ValueError:
-                self._retry_load = True
-                logger.warning("Invalid media_tools settings, blocking writes until recovery.")
-                return False
-            days = raw.get("digest_days")
-            if isinstance(days, dict):
-                self._digest_days = {k: v for k, v in days.items() if isinstance(v, str)}
-            modes = raw.get("account_modes", {})
-            parsed: dict[str, ReplyMode] = {}
-            if isinstance(modes, dict):
-                for account_id, mode in modes.items():
-                    key = str(account_id).strip()
-                    if not key:
-                        continue
-                    if not isinstance(mode, str) or mode not in VALID_MODES:
-                        logger.warning(
-                            "Ignoring invalid reply mode %r for account %r in %s.",
-                            mode,
-                            key,
-                            self._path,
-                        )
-                        continue
-                    parsed[key] = cast(ReplyMode, mode)
-            else:
+            except (ValueError, OverflowError, RecursionError) as exc:
+                # Salvage the rest of the file: one corrupt media field must not mute
+                # every group policy. Writes stay blocked so the file is not overwritten.
                 logger.warning(
-                    "Settings 'account_modes' in %s must be an object; ignoring.",
+                    "Invalid media_tools settings in %s (%s); using conservative defaults "
+                    "and blocking writes until recovery.",
                     self._path,
+                    exc,
                 )
-            self._account_modes = parsed
-
+                self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
+                healthy = False
             try:
-                self._tts_tuning = validate_tts_tuning(raw.get("tts_tuning", {}))
-            except ValueError as exc:
-                logger.warning("Ignoring invalid TTS tuning: %s", exc)
-            presets = raw.get("persona_presets", {})
-            if isinstance(presets, dict):
-                for name, text in presets.items():
-                    if len(self._persona_presets) >= 20:
-                        break
+                days = raw.get("digest_days")
+                if isinstance(days, dict):
+                    self._digest_days = {k: v for k, v in days.items() if isinstance(v, str)}
+                modes = raw.get("account_modes", {})
+                parsed: dict[str, ReplyMode] = {}
+                if isinstance(modes, dict):
+                    for account_id, mode in modes.items():
+                        key = str(account_id).strip()
+                        if not key:
+                            continue
+                        if not isinstance(mode, str) or mode not in VALID_MODES:
+                            logger.warning(
+                                "Ignoring invalid reply mode %r for account %r in %s.",
+                                mode,
+                                key,
+                                self._path,
+                            )
+                            continue
+                        parsed[key] = cast(ReplyMode, mode)
+                else:
+                    logger.warning(
+                        "Settings 'account_modes' in %s must be an object; ignoring.",
+                        self._path,
+                    )
+                self._account_modes = parsed
+
+                try:
+                    self._tts_tuning = validate_tts_tuning(raw.get("tts_tuning", {}))
+                except ValueError as exc:
+                    logger.warning("Ignoring invalid TTS tuning: %s", exc)
+                presets = raw.get("persona_presets", {})
+                if isinstance(presets, dict):
+                    for name, text in presets.items():
+                        if len(self._persona_presets) >= 20:
+                            break
+                        try:
+                            self._persona_presets[_preset_name(name)] = _persona_text(text)
+                        except ValueError:
+                            logger.warning("Ignoring invalid persona preset.")
+
+                self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
+                if "persona" in raw:
                     try:
-                        self._persona_presets[_preset_name(name)] = _persona_text(text)
+                        self._persona = _persona_text(raw["persona"])
                     except ValueError:
-                        logger.warning("Ignoring invalid persona preset.")
+                        logger.warning("Ignoring invalid global persona.")
 
-            self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
-            if "persona" in raw:
-                try:
-                    self._persona = _persona_text(raw["persona"])
-                except ValueError:
-                    logger.warning("Ignoring invalid global persona.")
+                saved_prob = raw.get("occasional_voice_prob")
+                if (
+                    isinstance(saved_prob, (int, float))
+                    and not isinstance(saved_prob, bool)
+                    and 0.0 <= saved_prob <= 1.0
+                ):
+                    self._occasional_voice_prob = round(float(saved_prob), 3)
 
-            saved_prob = raw.get("occasional_voice_prob")
-            if (
-                isinstance(saved_prob, (int, float))
-                and not isinstance(saved_prob, bool)
-                and 0.0 <= saved_prob <= 1.0
-            ):
-                self._occasional_voice_prob = round(float(saved_prob), 3)
+                saved_vlang = raw.get("voice_language")
+                if isinstance(saved_vlang, str) and saved_vlang in VALID_VOICE_LANGUAGES:
+                    self._voice_language = cast(VoiceLanguage, saved_vlang)
 
-            saved_vlang = raw.get("voice_language")
-            if isinstance(saved_vlang, str) and saved_vlang in VALID_VOICE_LANGUAGES:
-                self._voice_language = cast(VoiceLanguage, saved_vlang)
+                saved_stk_enabled = raw.get("sticker_enabled")
+                if isinstance(saved_stk_enabled, bool):
+                    self._sticker_enabled = saved_stk_enabled
 
-            saved_stk_enabled = raw.get("sticker_enabled")
-            if isinstance(saved_stk_enabled, bool):
-                self._sticker_enabled = saved_stk_enabled
+                saved_stk_prob = raw.get("sticker_prob")
+                if (
+                    isinstance(saved_stk_prob, (int, float))
+                    and not isinstance(saved_stk_prob, bool)
+                    and 0.0 <= saved_stk_prob <= 1.0
+                ):
+                    self._sticker_prob = round(float(saved_stk_prob), 3)
 
-            saved_stk_prob = raw.get("sticker_prob")
-            if (
-                isinstance(saved_stk_prob, (int, float))
-                and not isinstance(saved_stk_prob, bool)
-                and 0.0 <= saved_stk_prob <= 1.0
-            ):
-                self._sticker_prob = round(float(saved_stk_prob), 3)
+                saved_multi_bubble = raw.get("multi_bubble_enabled")
+                if isinstance(saved_multi_bubble, bool):
+                    self._multi_bubble_override = saved_multi_bubble
+                else:
+                    self._multi_bubble_override = None
 
-            saved_multi_bubble = raw.get("multi_bubble_enabled")
-            if isinstance(saved_multi_bubble, bool):
-                self._multi_bubble_override = saved_multi_bubble
-            else:
-                self._multi_bubble_override = None
-
-            if "agy_model" in raw:
-                try:
-                    self._agy_model = validate_agy_model(raw.get("agy_model"))
-                except ValueError:
-                    logger.warning("Ignoring invalid persisted agy_model in %s.", self._path)
+                if "agy_model" in raw:
+                    try:
+                        self._agy_model = validate_agy_model(raw.get("agy_model"))
+                    except ValueError:
+                        logger.warning("Ignoring invalid persisted agy_model in %s.", self._path)
+                        self._agy_model = ""
+                else:
                     self._agy_model = ""
-            else:
-                self._agy_model = ""
-            return True
+            except (ValueError, OverflowError, RecursionError) as exc:
+                healthy = False
+                logger.warning(
+                    "Failed to parse settings file %s (%s); preserving values parsed so far.",
+                    self._path,
+                    exc,
+                )
+            if healthy:
+                self._retry_load = False
+                return True
+            return False
 
     def _ensure_loaded_locked(self) -> None:
         if self._retry_load and not self._load():
@@ -337,12 +375,17 @@ class AccountSettingsStore:
         with self._lock:
             return {group_id: dict(overrides) for group_id, overrides in self._group_policies.items()}
 
-    @staticmethod
-    def get_group_policy_defaults(config: BridgeConfig) -> dict[str, Any]:
-        return asdict(GroupPolicy.from_config(config))
+    def _group_policy_defaults(self, config: BridgeConfig) -> GroupPolicy:
+        media = self.get_media_tools(config)
+        return GroupPolicy.from_config(
+            config, bilibili_enabled=bool(media["bilibili_enabled"]),
+        )
+
+    def get_group_policy_defaults(self, config: BridgeConfig) -> dict[str, Any]:
+        return asdict(self._group_policy_defaults(config))
 
     def resolve_group_policy(self, group_id: str, config: BridgeConfig) -> GroupPolicy:
-        defaults = GroupPolicy.from_config(config)
+        defaults = self._group_policy_defaults(config)
         with self._lock:
             overrides = self._group_policies.get(group_id)
             policy = replace(defaults, **overrides) if overrides else defaults
@@ -519,8 +562,13 @@ class AccountSettingsStore:
             raise ValueError(f"Only ({allowed}) are allowed, got {mode!r}.")
 
         if occasional_voice_prob is not None:
-            prob = float(occasional_voice_prob)
-            if not (0.0 <= prob <= 1.0):
+            if isinstance(occasional_voice_prob, bool) or not isinstance(occasional_voice_prob, (int, float)):
+                raise ValueError("occasional_voice_prob must be between 0.0 and 1.0.")
+            try:
+                prob = float(occasional_voice_prob)
+            except OverflowError:
+                raise ValueError("occasional_voice_prob must be between 0.0 and 1.0.") from None
+            if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
                 raise ValueError("occasional_voice_prob must be between 0.0 and 1.0.")
         else:
             prob = None
@@ -642,8 +690,13 @@ class AccountSettingsStore:
         prob: float | None = None,
     ) -> tuple[bool, float]:
         if prob is not None:
-            prob_val = float(prob)
-            if not (0.0 <= prob_val <= 1.0):
+            if isinstance(prob, bool) or not isinstance(prob, (int, float)):
+                raise ValueError("sticker_prob 必须在 0.0 到 1.0 之间。")
+            try:
+                prob_val = float(prob)
+            except OverflowError:
+                raise ValueError("sticker_prob 必须在 0.0 到 1.0 之间。") from None
+            if not math.isfinite(prob_val) or not (0.0 <= prob_val <= 1.0):
                 raise ValueError("sticker_prob 必须在 0.0 到 1.0 之间。")
         else:
             prob_val = None

@@ -138,8 +138,8 @@ class OneBotWSClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("OneBot WebSocket error: %s", exc)
-                reason = f"connection_error: {exc}"
+                logger.warning("OneBot WebSocket error: %s", type(exc).__name__)
+                reason = f"connection_error: {type(exc).__name__}"
             finally:
                 self._fail_all_pending(
                     OneBotUncertainSendError("WebSocket disconnected before action receipt.")

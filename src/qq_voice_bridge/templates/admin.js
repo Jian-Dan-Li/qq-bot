@@ -124,6 +124,25 @@ tokenInput.addEventListener("input", () => {
   showUnauthenticated(token ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
   if (token) tokenTimer = setTimeout(() => loadStatus(true), 350);
 });
+const logoutStorageKey = `${tokenStorageKey}:logout`;
+const logoutChannel = typeof BroadcastChannel === "function"
+  ? new BroadcastChannel("qq_voice_bridge_admin_logout")
+  : null;
+
+function broadcastLogoutEvent() {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    window.localStorage?.setItem(logoutStorageKey, stamp);
+  } catch {
+    // Ignore storage quota / privacy mode restrictions.
+  }
+  try {
+    logoutChannel?.postMessage({ type: "logout", stamp });
+  } catch {
+    // Ignore closed channel errors.
+  }
+}
+
 clearTokenBtn.addEventListener("click", () => {
   rejectedToken = null;
   tokenInput.value = "";
@@ -131,10 +150,22 @@ clearTokenBtn.addEventListener("click", () => {
   const clearedLocal = writeToken("localStorage", "");
   rememberedToken = "";
   const clearedSession = writeToken("sessionStorage", "");
+  broadcastLogoutEvent();
   showUnauthenticated(clearedLocal && clearedSession
     ? "已退出并清除本机保存的凭据。"
     : "已退出，但浏览器限制了存储访问，无法确认本机保存的凭据已清除。");
 });
+
+function forceSharedLogout(reason) {
+  if (!tokenInput.value && !authenticated) return false;
+  rememberedToken = "";
+  rejectedToken = null;
+  tokenInput.value = "";
+  rememberDevice.checked = false;
+  writeToken("sessionStorage", "");
+  showUnauthenticated(reason || "其他标签页已更改保存的凭据，请重新输入管理 Token。");
+  return true;
+}
 
 function syncSharedLogout(changedToken) {
   if (!tokenInput.value) return false;
@@ -142,20 +173,26 @@ function syncSharedLogout(changedToken) {
   if (shared === rememberedToken && (changedToken === undefined || changedToken === rememberedToken)) {
     return false;
   }
-  rememberedToken = "";
-  rejectedToken = null;
-  tokenInput.value = "";
-  rememberDevice.checked = false;
-  writeToken("sessionStorage", "");
-  showUnauthenticated("其他标签页已更改保存的凭据，请重新输入管理 Token。");
-  return true;
+  return forceSharedLogout("其他标签页已更改保存的凭据，请重新输入管理 Token。");
 }
 
 window.addEventListener("storage", event => {
-  if (event.storageArea === window.localStorage && (event.key === tokenStorageKey || event.key === null)) {
+  if (event.storageArea !== window.localStorage) return;
+  if (event.key === logoutStorageKey && event.newValue) {
+    forceSharedLogout("其他标签页已退出登录，请重新输入管理 Token。");
+    return;
+  }
+  if (event.key === tokenStorageKey || event.key === null) {
     syncSharedLogout(event.newValue?.trim() || "");
   }
 });
+if (logoutChannel) {
+  logoutChannel.addEventListener("message", event => {
+    if (event?.data?.type === "logout") {
+      forceSharedLogout("其他标签页已退出登录，请重新输入管理 Token。");
+    }
+  });
+}
 
 const personaInput = document.getElementById("personaInput");
 personaInput.addEventListener("input", () => { personaDirty = true; });

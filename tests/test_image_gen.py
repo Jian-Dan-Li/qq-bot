@@ -1018,3 +1018,342 @@ def test_guard_snapshot_returns_copy_and_applies_limit_override() -> None:
     assert fresh["global_used"] == 1
     assert fresh["global_limit"] == 20
     assert fresh["group_used"] == {"g1": 1}
+
+
+# ---------------------------------------------------------------------------
+# Image generation URL policy, request sanitization and quota persistence
+# ---------------------------------------------------------------------------
+
+
+def test_validate_image_gen_base_url_policy() -> None:
+    assert _image_gen.validate_image_gen_base_url("") == ""
+    assert _image_gen.validate_image_gen_base_url(" https://api.openai.com/v1 ") == (
+        "https://api.openai.com/v1"
+    )
+    for url in (
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:9000",
+        "http://[::1]:1234/v1",
+        "https://api.openai.com",
+    ):
+        assert _image_gen.validate_image_gen_base_url(url) == url
+    for bad in (
+        "http://example.com",
+        "http://127.0.0.2:8080",
+        "ftp://example.com",
+        "api.openai.com/v1",
+        "https://",
+        "https://api.openai.com:bad",
+        "https://user:pass@api.openai.com",
+        "https://api.openai.com/\r\nX-Injected: 1",
+        "https://api.openai.com/a b",
+    ):
+        with pytest.raises(ValueError):
+            _image_gen.validate_image_gen_base_url(bad)
+
+
+def test_image_gen_base_url_origin_normalizes_default_ports() -> None:
+    origin = _image_gen.image_gen_base_url_origin
+    assert origin("https://api.openai.com/v1") == ("https", "api.openai.com", 443)
+    assert origin("https://API.OPENAI.COM:443/v1") == ("https", "api.openai.com", 443)
+    assert origin("https://api.openai.com:8443") == ("https", "api.openai.com", 8443)
+    assert origin("http://localhost:8080") == ("http", "localhost", 8080)
+    assert origin("http://localhost") == ("http", "localhost", 80)
+    assert origin("http://example.com") is None
+    assert origin("") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_client_rejects_unsafe_base_url_and_control_char_api_key(
+    provider: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"b64_json": _b64(PNG_BYTES)}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        bad_url = ImageGenClient(
+            provider=provider,
+            api_key="sk-key",
+            base_url="http://example.com",
+            model="m",
+            http_client=http_client,
+        )
+        with pytest.raises(ImageGenError) as excinfo:
+            await bad_url.generate_bytes("a cat")
+        assert "base URL" in str(excinfo.value)
+
+        bad_key = ImageGenClient(
+            provider=provider,
+            api_key="sk-bad\r\nX-Injected: 1",
+            base_url="https://api.example.invalid",
+            model="m",
+            http_client=http_client,
+        )
+        with pytest.raises(ImageGenError) as excinfo:
+            await bad_key.generate_bytes("a cat")
+        assert "API key" in str(excinfo.value)
+        assert "sk-bad" not in str(excinfo.value)
+        assert "Injected" not in str(excinfo.value)
+        with pytest.raises(ImageGenError):
+            bad_key._request_headers(provider=provider)
+
+    assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_httpcore_logs_suppressed_during_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    root_httpcore = logging.getLogger("httpcore")
+    child_httpcore = logging.getLogger("httpcore.connection.child_test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        root_httpcore.debug("SECRET httpcore log")
+        child_httpcore.warning("SECRET child httpcore log")
+        # Newly created child loggers during a request must be filtered too.
+        logging.getLogger("httpcore.connection.late_child").warning(
+            "SECRET late child httpcore log"
+        )
+        return httpx.Response(200, json={"data": [{"b64_json": _b64(PNG_BYTES)}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = ImageGenClient(
+            provider="openai",
+            api_key="k",
+            base_url="https://api.example.invalid",
+            model="m",
+            http_client=http_client,
+        )
+        data, ext = await client.generate_bytes("a cat")
+    assert (data, ext) == (PNG_BYTES, ".png")
+    assert "SECRET" not in caplog.text
+
+    # Outside an in-flight request httpcore logs are not filtered.
+    child_httpcore.warning("visible httpcore log")
+    assert "visible httpcore log" in caplog.text
+
+
+def test_guard_persists_counts_across_restart(tmp_path: Path) -> None:
+    state = tmp_path / "image_gen_quota.json"
+    today = _Today("2025-02-01")
+    guard = ImageGenQuotaGuard(
+        global_daily_limit=5,
+        group_daily_limit=2,
+        user_cooldown_sec=0,
+        today_fn=today,
+        state_path=state,
+    )
+    lease, msg = guard.acquire(chat_type="group", target_id="g1", sender_id="u1")
+    assert lease is not None and msg == ""
+    guard.release(lease, success=True)
+    assert json.loads(state.read_text(encoding="utf-8")) == {
+        "day": "2025-02-01",
+        "global_used": 1,
+        "group_used": {"g1": 1},
+    }
+
+    restarted = ImageGenQuotaGuard(
+        global_daily_limit=5,
+        group_daily_limit=2,
+        user_cooldown_sec=0,
+        today_fn=today,
+        state_path=state,
+    )
+    snap = restarted.snapshot()
+    assert snap["day"] == "2025-02-01"
+    assert snap["global_used"] == 1
+    assert snap["group_used"] == {"g1": 1}
+
+    # Failed release rolls back and persists the decremented counts.
+    lease2, _ = restarted.acquire(chat_type="group", target_id="g1", sender_id="u2")
+    assert lease2 is not None
+    assert json.loads(state.read_text(encoding="utf-8"))["global_used"] == 2
+    restarted.release(lease2, success=False)
+    reloaded = ImageGenQuotaGuard(today_fn=today, state_path=state)
+    assert reloaded.snapshot()["global_used"] == 1
+    assert reloaded.snapshot()["group_used"] == {"g1": 1}
+
+
+def test_guard_ignores_stale_or_future_state_day(tmp_path: Path) -> None:
+    state = tmp_path / "image_gen_quota.json"
+    for stale_day in ("2025-01-01", "2025-01-03"):
+        state.write_text(
+            json.dumps({"day": stale_day, "global_used": 4, "group_used": {"g1": 2}}),
+            encoding="utf-8",
+        )
+        guard = ImageGenQuotaGuard(today_fn=_Today("2025-01-02"), state_path=state)
+        snap = guard.snapshot()
+        assert snap["day"] == "2025-01-02"
+        assert snap["global_used"] == 0 and snap["group_used"] == {}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{",
+        "not json",
+        "[]",
+        '{"day":"2025-01-01","global_used":"x"}',
+        '{"day":"2025-01-01","global_used":-1}',
+        '{"day":"2025-01-01","global_used":1,"group_used":[]}',
+        '{"day":"2025-01-01","global_used":1,"group_used":{"g1":true}}',
+    ],
+)
+def test_guard_handles_corrupt_state_without_overwriting(
+    tmp_path: Path, payload: str
+) -> None:
+    state = tmp_path / "image_gen_quota.json"
+    state.write_text(payload, encoding="utf-8")
+    guard = ImageGenQuotaGuard(today_fn=_Today("2025-01-01"), state_path=state)
+    snap = guard.snapshot()
+    assert snap["global_used"] == 0 and snap["group_used"] == {}
+    assert state.read_text(encoding="utf-8") == payload
+
+
+def test_guard_persists_atomically_with_unique_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "nested" / "image_gen_quota.json"
+    guard = ImageGenQuotaGuard(
+        user_cooldown_sec=0, today_fn=_Today("2025-01-01"), state_path=state
+    )
+    replace_calls: list[tuple[Path, Path]] = []
+    real_replace = os.replace
+
+    def spy_replace(src: Any, dst: Any) -> None:
+        src_path = Path(src)
+        dst_path = Path(dst)
+        replace_calls.append((src_path, dst_path))
+        assert src_path.parent == dst_path.parent == state.parent
+        assert src_path.name.startswith(".image_gen_quota.json.")
+        assert src_path.name.endswith(".tmp")
+        assert src_path.exists() and not dst_path.exists()
+        real_replace(src, dst)
+
+    monkeypatch.setattr(_image_gen.os, "replace", spy_replace)
+    lease, _ = guard.acquire(chat_type="private", target_id="u1", sender_id="u1")
+    assert lease is not None
+    assert len(replace_calls) == 1
+    guard.release(lease, success=True)
+    # Success release does not change persisted daily counts.
+    assert len(replace_calls) == 1
+    assert json.loads(state.read_text(encoding="utf-8"))["global_used"] == 1
+    assert [p for p in state.parent.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_guard_ignores_clock_rollback_and_advances_forward() -> None:
+    today = _Today("2025-03-10")
+    guard = ImageGenQuotaGuard(
+        global_daily_limit=1,
+        group_daily_limit=1,
+        user_cooldown_sec=0,
+        today_fn=today,
+    )
+    lease, _ = guard.acquire(chat_type="group", target_id="g1", sender_id="u1")
+    assert lease is not None
+    guard.release(lease, success=True)
+
+    today.value = "2025-03-09"
+    snap = guard.snapshot()
+    assert snap["day"] == "2025-03-10"
+    assert snap["global_used"] == 1 and snap["group_used"] == {"g1": 1}
+    lease2, msg = guard.acquire(chat_type="group", target_id="g1", sender_id="u2")
+    assert lease2 is None and "今日全局" in msg
+
+    today.value = "2025-03-11"
+    snap = guard.snapshot()
+    assert snap["day"] == "2025-03-11"
+    assert snap["global_used"] == 0 and snap["group_used"] == {}
+
+
+def test_guard_prunes_expired_cooldowns_on_acquire_and_release() -> None:
+    clock = _Clock(1000.0)
+    guard = ImageGenQuotaGuard(
+        user_cooldown_sec=60.0, max_concurrent=2, clock=clock
+    )
+    lease1, _ = guard.acquire(chat_type="private", target_id="u1", sender_id="u1")
+    assert lease1 is not None
+    guard.release(lease1, success=True)
+    clock.now = 1000.0 + 86400.0 + 1.0
+    lease2, _ = guard.acquire(chat_type="private", target_id="u2", sender_id="u2")
+    assert lease2 is not None
+    assert "u1" not in guard._cooldowns
+    assert "u2" in guard._cooldowns
+    guard.release(lease2, success=True)
+
+    clock.now += 86401.0
+    lease3, _ = guard.acquire(chat_type="private", target_id="u3", sender_id="u3")
+    assert lease3 is not None
+    guard.release(lease3, success=False)
+    assert "u2" not in guard._cooldowns
+    assert "u3" not in guard._cooldowns
+
+
+def test_guard_keeps_cooldown_while_sender_is_active() -> None:
+    clock = _Clock(1000.0)
+    guard = ImageGenQuotaGuard(
+        user_cooldown_sec=60.0, max_concurrent=2, clock=clock
+    )
+    lease1, _ = guard.acquire(chat_type="private", target_id="u1", sender_id="u1")
+    assert lease1 is not None
+    clock.now = 1000.0 + 90000.0
+    lease2, _ = guard.acquire(chat_type="private", target_id="u2", sender_id="u2")
+    assert lease2 is not None
+    assert guard._cooldowns.get("u1") == 1000.0
+    guard.release(lease1, success=True)
+    assert "u1" not in guard._cooldowns
+    guard.release(lease2, success=True)
+
+
+def test_guard_owner_and_zero_cooldown_do_not_grow_cooldown_dict() -> None:
+    clock = _Clock(100.0)
+    guard = ImageGenQuotaGuard(user_cooldown_sec=60.0, clock=clock)
+    for index in range(5):
+        lease, msg = guard.acquire(
+            chat_type="private",
+            target_id=f"o{index}",
+            sender_id=f"owner{index}",
+            is_owner=True,
+        )
+        assert lease is not None and msg == ""
+        guard.release(lease, success=True)
+    assert guard._cooldowns == {}
+
+    zero = ImageGenQuotaGuard(user_cooldown_sec=0.0, clock=clock)
+    for index in range(5):
+        lease, _ = zero.acquire(
+            chat_type="private", target_id=f"u{index}", sender_id=f"u{index}"
+        )
+        assert lease is not None
+        zero.release(lease, success=True)
+    assert zero._cooldowns == {}
+
+
+def test_guard_timezone_name_controls_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime as real_datetime
+    from datetime import timedelta, timezone
+
+    fixed_utc = real_datetime(2025, 5, 1, 23, 30, tzinfo=timezone.utc)
+
+    class _FixedDateTime:
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return fixed_utc.astimezone(tz) if tz is not None else fixed_utc
+
+    class _FakeZoneInfo:
+        def __new__(cls, key: str) -> Any:
+            if key == "Asia/Tokyo":
+                return timezone(timedelta(hours=9))
+            raise _image_gen.ZoneInfoNotFoundError(key)
+
+    monkeypatch.setattr(_image_gen, "datetime", _FixedDateTime)
+    monkeypatch.setattr(_image_gen, "ZoneInfo", _FakeZoneInfo)
+    assert ImageGenQuotaGuard(timezone_name="UTC").snapshot()["day"] == "2025-05-01"
+    assert ImageGenQuotaGuard(timezone_name="Asia/Tokyo").snapshot()["day"] == "2025-05-02"
+    # Invalid timezone falls back to local time without crashing.
+    assert isinstance(ImageGenQuotaGuard(timezone_name="Not/AZone").snapshot()["day"], str)

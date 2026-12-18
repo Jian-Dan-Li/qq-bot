@@ -115,14 +115,16 @@ for (const input of digestInputs) {
 digestTrigger.addEventListener("click", async () => {
   if (digestTrigger.disabled || digestBusy) return;
   const group = groupPolicyGroup.value;
-  const recipient = digestTarget.value === "private" ? "私聊 " + (digestRecipient.value || digestRecipients[0]) : "群 " + group;
+  const privateQq = digestRecipient.value || digestRecipients[0];
+  const expectedTarget = digestTarget.value === "private" ? `private:${privateQq}` : "group";
+  const recipient = digestTarget.value === "private" ? "私聊 " + privateQq : "群 " + group;
   if (!window.confirm(`立即将群 ${group} 的日报发到${recipient}？`)) return;
   const generation = authGeneration;
   digestBusy = true;
   updateGroupPolicyControls();
   try {
     const res = await adminFetch("/api/group-digest/trigger", {
-      method: "POST", body: JSON.stringify({ group_id: group }),
+      method: "POST", body: JSON.stringify({ group_id: group, expected_target: expectedTarget }),
     });
     if (generation !== authGeneration) return;
     const data = await res.json();

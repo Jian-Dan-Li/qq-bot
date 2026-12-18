@@ -23,6 +23,7 @@ from ._group_message import (
     parse_summary_scope,
 )
 from ._message_content import (
+    MAX_IMAGE_URL_CHARS,
     MessageCacheKey,
     _extract_sender_id,
     _extract_sender_name,
@@ -338,10 +339,10 @@ class MessageHandler:
             include_other_at_names=True,
         )
         combined_images = tuple(
-            list(dict.fromkeys([*own_image_urls, *quoted_image_urls]))[
-                : self._config.vision_max_images
-            ]
-        )
+            url
+            for url in dict.fromkeys([*own_image_urls, *quoted_image_urls])
+            if len(url) <= MAX_IMAGE_URL_CHARS
+        )[: self._config.vision_max_images]
 
         # Cache every incoming message (including pure-image/forward messages!) so later quotes find it in 0ms
         cache_preview = rich_text or forward_context

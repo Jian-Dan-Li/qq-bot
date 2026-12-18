@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from logging import Logger
-from typing import TYPE_CHECKING, Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
 
+from ._bilibili import is_allowed_cover_url
+from ._group_message import OWNER_ONLY_COMMANDS
 from .agy_client import AgyError
 from .llm_client import LLMError
 from .long_memory import LongTermMemoryStore
@@ -22,6 +25,97 @@ class _PreparedReply:
     memory_user_text: str
     sticker_categories: list[str]
     chosen_sticker: str | None
+    cancelled_reason: str = ""
+
+
+def _cancelled_reply(reason: str) -> _PreparedReply:
+    return _PreparedReply(
+        text="",
+        voice_text="",
+        tts_lang=None,
+        voice_emotion=None,
+        memory_user_text="",
+        sticker_categories=[],
+        chosen_sticker=None,
+        cancelled_reason=reason,
+    )
+
+
+def _is_group_muted(worker: BridgeWorker, task: CommandTask) -> bool:
+    if task.chat_type != "group":
+        return False
+    if task.command in OWNER_ONLY_COMMANDS and task.sender_id in worker._config.allowed_private_qq:
+        return False
+    checker = getattr(worker, "_group_muted_for_task", None)
+    if callable(checker):
+        return bool(checker(task))
+    return bool(worker._settings.resolve_group_policy(task.target_id, worker._config).muted)
+
+
+def _accepts_keyword(fn: Callable[..., object], name: str) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+async def _download_cover_urls(
+    download_images: Callable[..., Awaitable[list[ImageAttachment]]],
+    urls: Sequence[str],
+    *,
+    max_images: int,
+    max_bytes: int,
+    allowed_hosts: Collection[str] | None,
+) -> list[ImageAttachment]:
+    kwargs: dict[str, object] = {
+        "max_images": max_images,
+        "max_bytes": max_bytes,
+        "allowed_hosts": allowed_hosts,
+    }
+    if _accepts_keyword(download_images, "url_validator"):
+        kwargs["url_validator"] = is_allowed_cover_url
+    return await download_images(urls, **kwargs)
+
+
+async def _download_with_cover_protection(
+    worker: BridgeWorker,
+    image_urls: Sequence[str],
+    cover_url: str,
+    *,
+    download_images: Callable[..., Awaitable[list[ImageAttachment]]],
+) -> list[ImageAttachment]:
+    max_images = worker._config.vision_max_images
+    max_bytes = worker._config.vision_max_bytes
+    allowed_hosts = worker._vision_allowed_hosts
+    normal_urls = tuple(url for url in image_urls if url != cover_url)
+    results: list[ImageAttachment] = []
+    if normal_urls and max_images > 0:
+        if worker._image_downloader is not None:
+            downloaded = await worker._image_downloader(normal_urls)
+            results.extend(downloaded[:max_images])
+        else:
+            results.extend(await download_images(
+                normal_urls,
+                max_images=max_images,
+                max_bytes=max_bytes,
+                allowed_hosts=allowed_hosts,
+            ))
+    remaining = max_images - len(results)
+    if remaining > 0:
+        results.extend(await _download_cover_urls(
+            download_images,
+            (cover_url,),
+            max_images=remaining,
+            max_bytes=max_bytes,
+            allowed_hosts=allowed_hosts,
+        ))
+    return results[:max_images]
 
 
 async def prepare_reply(
@@ -35,6 +129,8 @@ async def prepare_reply(
     get_logger: Callable[[], Logger],
 ) -> _PreparedReply | LLMError:
     """Prepare reply content before the worker rechecks delivery eligibility."""
+    if _is_group_muted(worker, task):
+        return _cancelled_reply("group_muted")
     voice_lang = worker._settings.get_voice_language()
     use_ja_voice = send_voice and voice_lang == "ja"
     tts_lang: str | None = "all_ja" if use_ja_voice else None
@@ -114,6 +210,7 @@ async def prepare_reply(
             memory_user_text = task.argument
 
         image_urls = task.image_urls
+        cover_url = ""
         if task.is_chime_in and task.ambient_context:
             context_block = "\n".join(task.ambient_context)
             llm_prompt = (
@@ -138,6 +235,7 @@ async def prepare_reply(
                 )
                 if summary is not None:
                     prompt_parts.append(summary.format_context())
+                    cover_url = summary.cover_url or ""
                     if (
                         media["bilibili_cover_vision_enabled"] and worker._config.vision_enabled
                         and summary.cover_url and summary.cover_url not in image_urls
@@ -147,13 +245,24 @@ async def prepare_reply(
             prompt_parts.append(memory_user_text)
             llm_prompt = "\n".join(prompt_parts)
 
+        if _is_group_muted(worker, task):
+            return _cancelled_reply("group_muted")
+
         vision_images: list[ImageAttachment] = []
         if (
             image_urls
             and worker._config.vision_enabled
             and (worker._config.llm_provider.lower() == "gemini" or use_agy)
         ):
-            if worker._image_downloader is not None:
+            protected_cover = cover_url if cover_url and cover_url in image_urls else ""
+            if protected_cover:
+                vision_images = await _download_with_cover_protection(
+                    worker,
+                    image_urls,
+                    protected_cover,
+                    download_images=download_images_for_vision,
+                )
+            elif worker._image_downloader is not None:
                 vision_images = await worker._image_downloader(image_urls)
             else:
                 vision_images = await download_images_for_vision(
@@ -209,6 +318,9 @@ async def prepare_reply(
         effective_persona = (
             f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
         )
+
+        if _is_group_muted(worker, task):
+            return _cancelled_reply("group_muted")
 
         answered_by_agy = False
         if use_agy and worker._agy is not None:

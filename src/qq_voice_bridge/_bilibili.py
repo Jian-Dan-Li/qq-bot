@@ -77,6 +77,17 @@ def _cover(value: object) -> str:
     return ""
 
 
+def is_allowed_cover_url(url: str) -> bool:
+    """Return True only for HTTPS default-port .hdslb.com cover URLs."""
+    if not isinstance(url, str):
+        return False
+    try:
+        _check_url(url, "cover")
+    except Exception:
+        return False
+    return True
+
+
 async def _read_json(response: aiohttp.ClientResponse) -> dict:
     length = response.headers.get("Content-Length")
     if length is not None and (not length.isdecimal() or int(length) > _LIMIT):
@@ -110,7 +121,10 @@ async def _fetch(raw: str, kind: _Kind) -> str | dict:
                     location = response.headers.get("Location")
                     if not location or hop == 3 or re.search(r"[\s\\\x00-\x1f]", location):
                         raise ValueError("invalid redirect")
-                    raw = urljoin(str(url), location)
+                    next_raw = urljoin(str(url), location)
+                    if url.scheme == "https" and URL(next_raw).scheme != "https":
+                        raise ValueError("insecure redirect downgrade")
+                    raw = next_raw
                     continue
                 if kind != "web" and response.status == 200:
                     return await _read_json(response)

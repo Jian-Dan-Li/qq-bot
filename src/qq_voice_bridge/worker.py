@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
 from ._bilibili import BilibiliResolver
+from ._group_message import OWNER_ONLY_COMMANDS
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from .agy_client import AgyCliClient
 from ._daily_digest import DailyDigest, DigestTask
@@ -439,6 +440,13 @@ class BridgeWorker(WorkerDelivery):
             finally:
                 self._in_flight = None
 
+    def _group_muted_for_task(self, task: CommandTask) -> bool:
+        if task.chat_type != "group":
+            return False
+        if task.sender_id in self._config.allowed_private_qq and task.command in OWNER_ONLY_COMMANDS:
+            return False
+        return bool(self._settings.resolve_group_policy(task.target_id, self._config).muted)
+
     def _is_task_still_valid(self, task: CommandTask, expected_mode_version: int) -> tuple[bool, str]:
         session = self._transport.session_state
         if not session.connected or not session.authorized:
@@ -447,8 +455,11 @@ class BridgeWorker(WorkerDelivery):
             return False, "account_switched"
         if session.connection_id != task.connection_id:
             return False, "connection_changed"
-        if isinstance(task, DigestTask) and not self.daily_digest.valid(task):
-            return False, "digest_policy_changed"
+        if isinstance(task, DigestTask):
+            if not self.daily_digest.valid(task):
+                return False, "digest_policy_changed"
+        elif self._group_muted_for_task(task):
+            return False, "group_muted"
         current_version = self._settings.get_version(task.account_id)
         if current_version != expected_mode_version:
             return False, "mode_switched_during_processing"
@@ -555,6 +566,16 @@ class BridgeWorker(WorkerDelivery):
                     start_ts,
                     stage="llm_fallback",
                 )
+            return
+        if reply.cancelled_reason:
+            self._record_log(
+                task,
+                mode=mode,
+                stage="pre_llm_check",
+                status="cancelled",
+                start_ts=start_ts,
+                detail=reply.cancelled_reason,
+            )
             return
 
         # Re-check validity before delivery / TTS

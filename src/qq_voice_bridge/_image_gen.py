@@ -14,9 +14,11 @@ import unicodedata
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -29,11 +31,107 @@ VALID_IMAGE_GEN_SCOPES: frozenset[str] = frozenset({"owner_only", "group_opt_in"
 MAX_IMAGE_GEN_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_GEN_PROMPT_CHARS = 500
 ALLOWED_GENERATED_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".webp"})
+LOOPBACK_IMAGE_GEN_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_URL_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
-# httpx logs the full request URL (including query tokens) even on error responses.
-# Suppress those logs only while an image generation request is in flight.
+
+def validate_image_gen_base_url(url: str) -> str:
+    """Validate a custom image generation base URL and return it stripped.
+
+    Only https:// is accepted, except for explicit loopback hosts which may use
+    http://. Raises ValueError for malformed or unsafe URLs.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(
+            "IMAGE_GEN_BASE_URL must not contain whitespace or control characters."
+        )
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        raise ValueError("IMAGE_GEN_BASE_URL is not a valid URL.") from None
+    scheme = parts.scheme.lower()
+    if scheme not in _DEFAULT_URL_PORTS:
+        raise ValueError("IMAGE_GEN_BASE_URL must use https:// (http:// only for loopback).")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("IMAGE_GEN_BASE_URL must not include credentials.")
+    try:
+        host = (parts.hostname or "").lower()
+        _ = parts.port
+    except ValueError:
+        raise ValueError("IMAGE_GEN_BASE_URL has an invalid host or port.") from None
+    if not host:
+        raise ValueError("IMAGE_GEN_BASE_URL must include a host.")
+    if scheme == "http" and host not in LOOPBACK_IMAGE_GEN_HOSTS:
+        raise ValueError("IMAGE_GEN_BASE_URL must use https:// (http:// only for loopback).")
+    return raw
+
+
+def image_gen_base_url_origin(url: str) -> tuple[str, str, int] | None:
+    """Return (scheme, host, effective_port) for a valid base URL, else None."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        validate_image_gen_base_url(raw)
+    except ValueError:
+        return None
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or _DEFAULT_URL_PORTS[scheme]
+    return scheme, host, port
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
+
+
+# httpx/httpcore log the full request URL (including query tokens) and may log
+# headers or exceptions even on error responses. Suppress those logs only while
+# an image generation request is in flight.
 _image_gen_request = ContextVar("image_gen_request", default=False)
-logging.getLogger("httpx").addFilter(lambda record: not _image_gen_request.get())
+
+
+class _ImageGenRequestLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _image_gen_request.get():
+            return True
+        name = record.name
+        return not (
+            name == "httpx"
+            or name.startswith("httpx.")
+            or name == "httpcore"
+            or name.startswith("httpcore.")
+        )
+
+
+_IMAGE_GEN_LOG_FILTER = _ImageGenRequestLogFilter()
+
+
+def _install_image_gen_log_filters() -> None:
+    bases = ("httpx", "httpcore")
+    targets: list[logging.Logger] = []
+    for name, obj in list(logging.root.manager.loggerDict.items()):
+        if isinstance(obj, logging.Logger) and any(
+            name == base or name.startswith(base + ".") for base in bases
+        ):
+            targets.append(obj)
+    for base in bases:
+        targets.append(logging.getLogger(base))
+    for target in targets:
+        if _IMAGE_GEN_LOG_FILTER not in target.filters:
+            target.addFilter(_IMAGE_GEN_LOG_FILTER)
+    # Handlers receive records from child loggers created after this scan, so
+    # also guard root handlers (records from other loggers pass through).
+    for handler in list(logging.root.handlers):
+        if _IMAGE_GEN_LOG_FILTER not in handler.filters:
+            handler.addFilter(_IMAGE_GEN_LOG_FILTER)
+
+
+_install_image_gen_log_filters()
 
 
 class ImageGenError(RuntimeError):
@@ -46,6 +144,24 @@ class ImageGenError(RuntimeError):
 
 def _local_today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
+
+
+def _today_fn_for_timezone(timezone_name: str | None) -> Callable[[], str]:
+    if not timezone_name:
+        return _local_today
+    tz: Any
+    if timezone_name.strip().upper() in {"UTC", "ETC/UTC", "GMT", "Z"}:
+        tz = timezone.utc
+    else:
+        try:
+            tz = ZoneInfo(timezone_name)
+        except (ZoneInfoNotFoundError, ValueError, KeyError):
+            return _local_today
+
+    def _today() -> str:
+        return datetime.now(tz).strftime("%Y-%m-%d")
+
+    return _today
 
 
 @dataclass
@@ -61,6 +177,7 @@ class ImageGenLease:
     acquired_ts: float
     group_reserved: bool
     released: bool = False
+    cooldown_recorded: bool = False
 
 
 class ImageGenQuotaGuard:
@@ -75,26 +192,114 @@ class ImageGenQuotaGuard:
         max_concurrent: int = 1,
         clock: Callable[[], float] | None = None,
         today_fn: Callable[[], str] | None = None,
+        state_path: Path | None = None,
+        timezone_name: str | None = None,
     ) -> None:
         self._global_daily_limit = int(global_daily_limit)
         self._group_daily_limit = int(group_daily_limit)
         self._user_cooldown_sec = float(user_cooldown_sec)
         self._max_concurrent = int(max_concurrent)
         self._clock = clock or time.monotonic
-        self._today_fn = today_fn or _local_today
+        self._today_fn = today_fn or _today_fn_for_timezone(timezone_name)
+        self._state_path = Path(state_path) if state_path is not None else None
         self._lock = threading.RLock()
         self._day = self._today_fn()
         self._global_used = 0
         self._group_used: dict[str, int] = {}
         self._in_flight = 0
         self._cooldowns: dict[str, float] = {}
+        self._active_senders: dict[str, int] = {}
+        self._load_state_locked()
 
-    def _ensure_day_locked(self) -> None:
+    def _load_state_locked(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            raw = self._state_path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        if data.get("day") != self._day:
+            return
+        global_used = data.get("global_used")
+        if (
+            isinstance(global_used, bool)
+            or not isinstance(global_used, int)
+            or global_used < 0
+        ):
+            return
+        group_raw = data.get("group_used", {})
+        if not isinstance(group_raw, dict):
+            return
+        group_used: dict[str, int] = {}
+        for key, value in group_raw.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                return
+            if value:
+                group_used[key] = value
+        self._global_used = global_used
+        self._group_used = group_used
+
+    def _persist_state_locked(self) -> None:
+        if self._state_path is None:
+            return
+        payload = {
+            "day": self._day,
+            "global_used": self._global_used,
+            "group_used": dict(self._group_used),
+        }
+        tmp_path: Path | None = None
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = (
+                self._state_path.parent
+                / f".{self._state_path.name}.{uuid.uuid4().hex}.tmp"
+            )
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self._state_path)
+        except OSError as exc:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            logger.warning(
+                "Failed to persist image generation quota (%s).", type(exc).__name__
+            )
+
+    def _ensure_day_locked(self) -> bool:
         today = self._today_fn()
-        if today != self._day:
+        if today > self._day:
             self._day = today
             self._global_used = 0
             self._group_used.clear()
+            return True
+        # Ignore backwards clock jumps so quota cannot be reset by rollback.
+        return False
+
+    def _prune_cooldowns_locked(self, now: float, cooldown: float) -> None:
+        ttl = max(float(cooldown), 86400.0)
+        stale = [
+            sender
+            for sender, ts in self._cooldowns.items()
+            if now - ts > ttl and self._active_senders.get(sender, 0) <= 0
+        ]
+        for sender in stale:
+            self._cooldowns.pop(sender, None)
 
     def acquire(
         self,
@@ -108,9 +313,18 @@ class ImageGenQuotaGuard:
         user_cooldown_sec: float | None = None,
     ) -> tuple[ImageGenLease | None, str]:
         with self._lock:
-            self._ensure_day_locked()
+            day_changed = self._ensure_day_locked()
+            cooldown = (
+                self._user_cooldown_sec
+                if user_cooldown_sec is None
+                else float(user_cooldown_sec)
+            )
+            now = float(self._clock())
+            self._prune_cooldowns_locked(now, cooldown)
 
             if self._in_flight >= self._max_concurrent:
+                if day_changed:
+                    self._persist_state_locked()
                 return None, "当前已有生图任务正在绘制中，请稍后再试。"
 
             global_limit = (
@@ -119,6 +333,8 @@ class ImageGenQuotaGuard:
                 else int(global_daily_limit)
             )
             if global_limit <= 0 or self._global_used >= global_limit:
+                if day_changed:
+                    self._persist_state_locked()
                 return None, "今日全局生图配额已用完，明天再来试试吧。"
 
             chat = str(chat_type or "").strip().lower()
@@ -134,28 +350,30 @@ class ImageGenQuotaGuard:
             if is_group and (
                 group_limit <= 0 or self._group_used.get(target, 0) >= group_limit
             ):
+                if day_changed:
+                    self._persist_state_locked()
                 return None, "本群今日生图配额已用完，明天再来试试吧。"
 
-            cooldown = (
-                self._user_cooldown_sec
-                if user_cooldown_sec is None
-                else float(user_cooldown_sec)
-            )
-            now = float(self._clock())
             if not is_owner and cooldown > 0 and sender:
                 last = self._cooldowns.get(sender)
                 if last is not None:
                     remaining = cooldown - (now - last)
                     if remaining > 0:
                         seconds = max(1, int(math.ceil(remaining)))
+                        if day_changed:
+                            self._persist_state_locked()
                         return None, f"生图冷却中，请 {seconds} 秒后再试。"
 
             self._in_flight += 1
             self._global_used += 1
             if is_group:
                 self._group_used[target] = self._group_used.get(target, 0) + 1
+            if sender:
+                self._active_senders[sender] = self._active_senders.get(sender, 0) + 1
             prev_cooldown = self._cooldowns.get(sender)
-            self._cooldowns[sender] = now
+            record_cooldown = (not is_owner) and cooldown > 0 and bool(sender)
+            if record_cooldown:
+                self._cooldowns[sender] = now
             lease = ImageGenLease(
                 chat_type=chat,
                 target_id=target,
@@ -165,7 +383,9 @@ class ImageGenQuotaGuard:
                 prev_cooldown_ts=prev_cooldown,
                 acquired_ts=now,
                 group_reserved=is_group,
+                cooldown_recorded=record_cooldown,
             )
+            self._persist_state_locked()
             return lease, ""
 
     def release(self, lease: ImageGenLease | None, *, success: bool = True) -> None:
@@ -175,23 +395,36 @@ class ImageGenQuotaGuard:
             if lease.released:
                 return
             lease.released = True
-            self._ensure_day_locked()
+            day_changed = self._ensure_day_locked()
             self._in_flight = max(0, self._in_flight - 1)
-            if success:
-                return
-            if lease.day == self._day:
-                self._global_used = max(0, self._global_used - 1)
-                if lease.group_reserved:
-                    current = self._group_used.get(lease.target_id, 0)
-                    if current <= 1:
-                        self._group_used.pop(lease.target_id, None)
-                    else:
-                        self._group_used[lease.target_id] = current - 1
-            if self._cooldowns.get(lease.sender_id) == lease.acquired_ts:
-                if lease.prev_cooldown_ts is None:
-                    self._cooldowns.pop(lease.sender_id, None)
+            if lease.sender_id:
+                remaining = self._active_senders.get(lease.sender_id, 0) - 1
+                if remaining > 0:
+                    self._active_senders[lease.sender_id] = remaining
                 else:
-                    self._cooldowns[lease.sender_id] = lease.prev_cooldown_ts
+                    self._active_senders.pop(lease.sender_id, None)
+            counts_changed = False
+            if not success:
+                if lease.day == self._day:
+                    self._global_used = max(0, self._global_used - 1)
+                    if lease.group_reserved:
+                        current = self._group_used.get(lease.target_id, 0)
+                        if current <= 1:
+                            self._group_used.pop(lease.target_id, None)
+                        else:
+                            self._group_used[lease.target_id] = current - 1
+                    counts_changed = True
+                if (
+                    lease.cooldown_recorded
+                    and self._cooldowns.get(lease.sender_id) == lease.acquired_ts
+                ):
+                    if lease.prev_cooldown_ts is None:
+                        self._cooldowns.pop(lease.sender_id, None)
+                    else:
+                        self._cooldowns[lease.sender_id] = lease.prev_cooldown_ts
+            self._prune_cooldowns_locked(float(self._clock()), self._user_cooldown_sec)
+            if counts_changed or day_changed:
+                self._persist_state_locked()
 
     def snapshot(
         self,
@@ -285,6 +518,10 @@ class ImageGenClient:
         return f"{base}/v1beta/models/{self._model}:generateContent"
 
     def _request_headers(self, *, provider: str) -> dict[str, str]:
+        if _has_control_chars(self._api_key):
+            raise ImageGenError("Image generation API key contains invalid characters.") from None
+        if _has_control_chars(self._cf_aig_token):
+            raise ImageGenError("Image generation token contains invalid characters.") from None
         if provider == "openai":
             headers = {"Authorization": f"Bearer {self._api_key}"}
         else:
@@ -397,7 +634,17 @@ class ImageGenClient:
             raise ImageGenError("Unsupported image generation provider.") from None
         if not self._api_key or not self._model:
             raise ImageGenError("Image generation backend is not configured.") from None
+        if _has_control_chars(self._api_key):
+            raise ImageGenError("Image generation API key contains invalid characters.") from None
+        if _has_control_chars(self._cf_aig_token):
+            raise ImageGenError("Image generation token contains invalid characters.") from None
+        if self._base_url:
+            try:
+                validate_image_gen_base_url(self._base_url)
+            except ValueError:
+                raise ImageGenError("Image generation base URL is invalid.") from None
 
+        _install_image_gen_log_filters()
         token = _image_gen_request.set(True)
         try:
             client = await self._client()

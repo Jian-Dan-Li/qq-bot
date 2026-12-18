@@ -652,7 +652,7 @@ async def test_admin_clear_evicts_matching_sessions(tmp_path: Path) -> None:
 
     agy = AgyCliClient(cfg, store, subprocess_factory=spawn)
     settings = AccountSettingsStore(cfg.settings_file, allowed_private_qq=cfg.allowed_private_qq)
-    transport = _StubTransport()
+    transport = _StubTransport(account_id="1")
     worker = BridgeWorker(
         config=cfg, settings=settings, llm_client=_StubCloudLLM(), tts_client=_StubTTS(),
         transport=transport, memory=ConversationMemoryStore(cfg.memory_file), long_memory=store, agy_client=agy,
@@ -666,12 +666,22 @@ async def test_admin_clear_evicts_matching_sessions(tmp_path: Path) -> None:
             await agy.generate_reply_with_sticker("test", account_id=account, chat_key="chat")
         assert len(procs) == 3 and procs[0].returncode is not None
         async with TestClient(TestServer(admin.app)) as client:
+            # Cross-account clear for non-active account must be rejected (active-account isolation).
+            denied = await client.post("/api/memory/clear", headers=headers, json={"scope": "account", "account_id": "11"})
+            assert denied.status == 409
+            assert store.get_agy_session("11", "chat") is not None
+
             resp = await client.post("/api/memory/clear", headers=headers, json={"scope": "account", "account_id": "1"})
             assert resp.status == 200
             assert set(agy._warm_pool) == {"11:chat"}
             assert procs[1].returncode is not None and procs[2].returncode is None
             assert store.get_agy_session("1", "chat") is None
             assert store.get_agy_session("11", "chat") is not None
+
+            # Switch active account to 11 so scope=all clears active account 11 only.
+            transport.session_state = SessionState(
+                connected=True, authorized=True, account_id="11", nickname="Bot11", connection_id="conn-2"
+            )
             resp = await client.post("/api/memory/clear", headers=headers, json={"scope": "all", "confirm": True})
             assert resp.status == 200
             assert not agy._warm_pool and procs[2].returncode is not None

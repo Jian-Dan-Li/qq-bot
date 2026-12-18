@@ -75,6 +75,13 @@ class DailyDigest:
         qq = policy.digest_private_qq or min(allowed, default="")
         return qq if is_group_id(qq) and qq in allowed else ""
 
+    def delivery_target(self, group: str, policy: GroupPolicy) -> str:
+        """Return the effective destination identifier (group / private:<qq>)."""
+        if policy.digest_target == "group":
+            return "group"
+        recipient = self._recipient(group, policy)
+        return f"private:{recipient}" if recipient else ""
+
     def valid(self, task: DigestTask) -> bool:
         # Recheck inside the delivery lock, including changes made during generation.
         policy = self.settings.resolve_group_policy(task.group_id, self.config)
@@ -121,6 +128,7 @@ class DailyDigest:
 
     async def trigger(
         self, group: str, *, scheduled: datetime | None = None, checked_at: datetime | None = None,
+        expected_target: str | None = None,
     ) -> tuple[int, str]:
         session = self.worker._transport.session_state
         account = session.account_id
@@ -131,12 +139,14 @@ class DailyDigest:
         manual = scheduled is None
         key = account, group
         now = time.monotonic()
+        policy = self.settings.resolve_group_policy(group, self.config)
+        recipient = self._recipient(group, policy)
+        if expected_target is not None and self.delivery_target(group, policy) != expected_target:
+            return 409, "该群日报投递目标已变更，请刷新后重新确认。"
         if (key in self._claiming or self._status.get(key, {}).get("status") == "queued"
                 or manual and now < self._manual_next.get(key, 0)):
             return 429, "日报正在处理或距上次试发不足 30 秒。"
 
-        policy = self.settings.resolve_group_policy(group, self.config)
-        recipient = self._recipient(group, policy)
         checked_at = checked_at or datetime.now()
         day = (scheduled or checked_at).date().isoformat()
         task = DigestTask(

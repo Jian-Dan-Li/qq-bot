@@ -5,9 +5,12 @@ import logging
 from dataclasses import replace
 from enum import Enum
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
+from qq_voice_bridge._bilibili import BilibiliVideoSummary
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.handlers import (
     POKE_REPLIES,
@@ -19,6 +22,8 @@ from qq_voice_bridge.handlers import (
 )
 from qq_voice_bridge.models import CommandTask, SessionState
 from qq_voice_bridge.onebot_client import OneBotWSClient
+from qq_voice_bridge.settings import AccountSettingsStore
+from qq_voice_bridge.worker import BridgeWorker
 
 
 SESSION = SessionState(
@@ -637,3 +642,149 @@ async def test_mismatched_self_id_is_rejected_with_log(caplog) -> None:
         assert not await handler.handle_event(message, SESSION)
     assert not enqueued
     assert any("self_id" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_hot_muted_group_task_cancels_before_bilibili_and_llm(tmp_path) -> None:
+    cfg = replace(
+        _cfg(tmp_path),
+        allowed_group_ids=frozenset({"88888"}),
+        group_chime_enabled=False,
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_group_policy("88888", {"muted": True})
+    llm = FakeLLM()
+    transport = FakeTransport()
+    resolver = AsyncMock()
+    worker = BridgeWorker(
+        cfg, settings, llm, FakeTTS(cfg.outbox_dir), transport, bilibili_resolver=resolver
+    )
+    try:
+        task = replace(
+            _task("ask", "https://www.bilibili.com/video/BV1xx411c7mD"),
+            chat_type="group",
+            target_id="88888",
+            sender_id="20003",
+        )
+        await worker.process_one(task)
+        resolver.resolve_from_texts.assert_not_awaited()
+        assert llm.calls == []
+        assert transport.sent_texts == []
+        log = worker.recent_logs()[0]
+        assert (log["stage"], log["status"], log["detail"]) == (
+            "start", "cancelled", "group_muted"
+        )
+    finally:
+        worker.long_memory.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_mute_during_generation_blocks_delivery(tmp_path) -> None:
+    cfg = replace(_cfg(tmp_path), allowed_group_ids=frozenset({"88888"}))
+    settings = AccountSettingsStore(cfg.settings_file)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedLLM(FakeLLM):
+        async def generate_reply(
+            self, prompt, *, history=None, persona=None
+        ):
+            started.set()
+            await release.wait()
+            return await super().generate_reply(prompt, history=history, persona=persona)
+
+    transport = FakeTransport()
+    worker = BridgeWorker(
+        cfg, settings, GatedLLM(reply="答复"), FakeTTS(cfg.outbox_dir), transport
+    )
+    try:
+        task = replace(
+            _task("chat", "在吗"),
+            chat_type="group",
+            target_id="88888",
+            sender_id="20003",
+        )
+        processing = asyncio.create_task(worker.process_one(task))
+        await asyncio.wait_for(started.wait(), 2)
+        settings.set_group_policy("88888", {"muted": True})
+        release.set()
+        await processing
+        assert transport.sent_texts == []
+        log = worker.recent_logs()[0]
+        assert (log["stage"], log["status"], log["detail"]) == (
+            "pre_delivery_check", "cancelled", "group_muted"
+        )
+    finally:
+        release.set()
+        worker.long_memory.close()
+
+
+@pytest.mark.asyncio
+async def test_hot_mute_during_bilibili_lookup_skips_llm_and_send(tmp_path) -> None:
+    cfg = replace(_cfg(tmp_path), allowed_group_ids=frozenset({"88888"}))
+    settings = AccountSettingsStore(cfg.settings_file)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedResolver:
+        async def resolve_from_texts(self, *texts, scope_key=""):
+            started.set()
+            await release.wait()
+            return BilibiliVideoSummary(
+                "BV1xx411c7mD", "标题", "up", "生活", 1, 2, 3, 4, 5, 6, 7, "", (), "", ""
+            )
+
+    llm = FakeLLM()
+    transport = FakeTransport()
+    worker = BridgeWorker(
+        cfg,
+        settings,
+        llm,
+        FakeTTS(cfg.outbox_dir),
+        transport,
+        bilibili_resolver=GatedResolver(),
+    )
+    try:
+        task = replace(
+            _task("ask", "https://www.bilibili.com/video/BV1xx411c7mD"),
+            chat_type="group",
+            target_id="88888",
+            sender_id="20003",
+        )
+        processing = asyncio.create_task(worker.process_one(task))
+        await asyncio.wait_for(started.wait(), 2)
+        settings.set_group_policy("88888", {"muted": True})
+        release.set()
+        await processing
+        assert llm.calls == []
+        assert transport.sent_texts == []
+        log = worker.recent_logs()[0]
+        assert (log["stage"], log["status"], log["detail"]) == (
+            "pre_llm_check", "cancelled", "group_muted"
+        )
+    finally:
+        release.set()
+        worker.long_memory.close()
+
+
+@pytest.mark.asyncio
+async def test_owner_management_command_still_runs_in_muted_group(tmp_path) -> None:
+    cfg = replace(
+        _cfg(tmp_path),
+        allowed_private_qq=frozenset({"20002"}),
+        allowed_group_ids=frozenset({"88888"}),
+    )
+    settings = AccountSettingsStore(cfg.settings_file)
+    settings.set_group_policy("88888", {"muted": True})
+    transport = FakeTransport()
+    worker = BridgeWorker(cfg, settings, FakeLLM(), FakeTTS(cfg.outbox_dir), transport)
+    try:
+        task = replace(
+            _task("active"),
+            chat_type="group",
+            target_id="88888",
+            sender_id="20002",
+        )
+        await worker.process_one(task)
+        assert settings.resolve_group_policy("88888", cfg).muted is False
+        assert transport.sent_texts and "活跃" in transport.sent_texts[-1][2]
+    finally:
+        worker.long_memory.close()

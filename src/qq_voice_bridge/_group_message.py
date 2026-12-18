@@ -131,7 +131,7 @@ def _is_summary_noise(text: str) -> bool:
     if not stripped:
         return True
     if stripped.startswith(
-        ("/总结", "/summary", "/ping", "/clear", "/reset", "/role", "/人设", "/silent", "/静音", "/active", "/恢复", "/status", "/状态", "/model", "/模型")
+        ("/总结", "/summary", "/ping", "/clear", "/reset", "/role", "/人设", "/silent", "/静音", "/active", "/恢复", "/status", "/状态", "/model", "/模型", "/draw", "/画图")
     ):
         return True
     if len(stripped) <= 1 and _SUMMARY_NOISE_RE.match(stripped):
@@ -337,6 +337,7 @@ async def _handle_group_message(
 
     if is_draw:
         if not (is_owner or is_direct or policy.image_gen_enabled):
+            handler._group_repeat_state.pop(target_id, None)
             return False
         is_direct = True
 
@@ -469,9 +470,12 @@ async def _handle_group_message(
     if not await handler._enqueue(task):
         return False
     committed_at = handler._clock()
-    if is_chime_in or (not is_vip and command != "ping" and policy.other_cooldown_sec > 0):
+    cooldown_exempt = command == "ping" or (is_draw and is_owner)
+    if is_chime_in or (
+        not is_vip and not cooldown_exempt and policy.other_cooldown_sec > 0
+    ):
         handler._group_other_last_trigger[target_id] = committed_at
-    elif is_vip and command != "ping" and policy.vip_cooldown_sec > 0:
+    elif is_vip and not cooldown_exempt and policy.vip_cooldown_sec > 0:
         handler._group_vip_last_trigger[target_id] = committed_at
     handler._group_msgs_since_reply[target_id] = 0
     handler._group_last_chime[target_id] = committed_at

@@ -9,11 +9,13 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
-from qq_voice_bridge._bilibili import BILIBILI_CONTEXT_HEADER, BilibiliVideoSummary
+from qq_voice_bridge._bilibili import BILIBILI_CONTEXT_HEADER, BilibiliVideoSummary, is_allowed_cover_url
 from qq_voice_bridge._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenClient, ImageGenError
 from qq_voice_bridge.admin_server import AdminServer
+from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.handlers import MessageHandler
+from qq_voice_bridge.onebot_client import OneBotUncertainSendError
 from qq_voice_bridge.settings import AccountSettingsStore
 from qq_voice_bridge.worker import BridgeWorker
 
@@ -81,7 +83,13 @@ async def test_bilibili_routing_and_vision(bridge, message, monkeypatch):
     assert await message("/ask " + link, group=True, at=True, owner=False)
     resolve.assert_awaited_with(link, "", scope_key="group:88")
     assert BILIBILI_CONTEXT_HEADER in bridge._llm.calls[-1][0]
-    download.assert_awaited_once_with((cover,), max_images=1, max_bytes=78901, allowed_hosts=None)
+    download.assert_awaited_once_with(
+        (cover,),
+        max_images=1,
+        max_bytes=78901,
+        allowed_hosts=None,
+        url_validator=is_allowed_cover_url,
+    )
     for key in ("private:20002", "group:88"):
         history = str(bridge.memory.get_history("10001", key))
         assert link in history and "隔离标题" not in history and BILIBILI_CONTEXT_HEADER not in history
@@ -152,7 +160,9 @@ async def test_draw_limits_and_single_flight(bridge, message):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["upstream", "send", "timeout", "cancel", "revoked"])
+@pytest.mark.parametrize(
+    "failure", ["upstream", "send", "timeout", "uncertain", "cancel", "revoked"]
+)
 async def test_draw_rollback_and_cleanup(bridge, message, failure):
     bridge._settings.set_media_tools({"image_gen_enabled": True})
     client = bridge._image_gen
@@ -163,6 +173,10 @@ async def test_draw_rollback_and_cleanup(bridge, message, failure):
             bridge._settings.set_media_tools({"image_gen_enabled": False})
             return b"image", ".png"
         client.generate_bytes.side_effect = revoke
+    elif failure == "uncertain":
+        bridge._transport.send_image.side_effect = OneBotUncertainSendError(
+            "timeout waiting receipt"
+        )
     else:
         bridge._transport.send_image.side_effect = {
             "send": RuntimeError("private-test-key"), "timeout": TimeoutError(), "cancel": asyncio.CancelledError()
@@ -173,12 +187,30 @@ async def test_draw_rollback_and_cleanup(bridge, message, failure):
     else:
         assert await message("/draw 山", group=True)
     quota = bridge.image_gen_quota_snapshot()
-    assert quota["in_flight"] == quota["global_used"] == 0 and not quota["group_used"]
-    if failure != "upstream":
+    assert quota["in_flight"] == 0
+    generated = failure != "upstream"
+    if generated:
+        # Generation succeeded and is billable: later delivery failures keep quota.
+        assert quota["global_used"] == 1
+        assert quota["group_used"] == {"88": 1}
+    else:
+        # Upstream generation failed: quota and cooldown roll back normally.
+        assert quota["global_used"] == 0 and not quota["group_used"]
+    retained = failure in {"cancel", "uncertain"}
+    if failure == "upstream":
+        client.cleanup_file.assert_not_called()
+    elif retained:
+        # Uncertain/cancelled delivery keeps the file for TTL cleanup.
+        client.cleanup_file.assert_not_called()
+        files = list(bridge._config.outbox_dir.iterdir())
+        assert len(files) == 1 and files[0].name.startswith("draw-")
+    else:
         client.cleanup_file.assert_called_once()
         assert not list(bridge._config.outbox_dir.iterdir())
     if failure in {"upstream", "revoked"}:
         bridge._transport.send_image.assert_not_awaited()
+    if failure == "uncertain":
+        assert "未确认" in bridge._transport.sent_texts[-1][2]
     assert "private-test-key" not in str((bridge._transport.sent_texts, bridge.recent_logs()))
 
 
@@ -297,3 +329,105 @@ async def test_cancel_during_file_write(bridge, message):
     client.cleanup_file.assert_called_once()
     assert not list(bridge._config.outbox_dir.iterdir())
     bridge._transport.send_image.assert_not_awaited()
+
+
+def test_image_gen_key_inheritance_requires_same_origin(tmp_path):
+    cfg = replace(
+        _cfg(tmp_path),
+        image_gen_provider="gemini",
+        gemini_api_key="main-gemini-key",
+        openai_api_key="main-openai-key",
+    )
+    # Empty custom base URL inherits the provider key.
+    assert cfg.effective_image_gen_api_key() == "main-gemini-key"
+    # Same origin (including explicit default port / path) may inherit.
+    for url in (
+        "https://generativelanguage.googleapis.com",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "https://GENERATIVELANGUAGE.GOOGLEAPIS.COM:443/v1",
+    ):
+        assert replace(cfg, image_gen_base_url=url).effective_image_gen_api_key() == "main-gemini-key"
+    # Cross-origin custom URLs must never receive the main LLM key.
+    for url in (
+        "https://evil.example",
+        "https://generativelanguage.googleapis.com:8443",
+        "http://127.0.0.1:8080",
+        "http://example.com",
+    ):
+        assert replace(cfg, image_gen_base_url=url).effective_image_gen_api_key() == ""
+    # An explicit image key is always used for the configured endpoint.
+    explicit = replace(cfg, image_gen_base_url="https://evil.example", image_gen_api_key="custom-key")
+    assert explicit.effective_image_gen_api_key() == "custom-key"
+
+    openai_cfg = replace(
+        cfg,
+        image_gen_provider="openai",
+        openai_base_url="https://proxy.example/v1",
+    )
+    assert replace(openai_cfg, image_gen_base_url="https://proxy.example").effective_image_gen_api_key() == "main-openai-key"
+    assert replace(openai_cfg, image_gen_base_url="https://api.openai.com").effective_image_gen_api_key() == ""
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"image_gen_base_url": "http://example.com"},
+        {"image_gen_base_url": "ftp://example.com"},
+        {"image_gen_base_url": "api.openai.com/v1"},
+        {"image_gen_base_url": "https://example.com/\r\nX-Injected: 1"},
+        {"image_gen_base_url": "https://user:pass@example.com"},
+        {"image_gen_timeout_sec": 0},
+        {"image_gen_timeout_sec": float("inf")},
+        {"image_gen_timeout_sec": float("nan")},
+        {"image_gen_timeout_sec": True},
+        {"image_gen_global_daily_limit": -1},
+        {"image_gen_global_daily_limit": 501},
+        {"image_gen_global_daily_limit": True},
+        {"image_gen_global_daily_limit": 1.0},
+        {"image_gen_group_daily_limit": -1},
+        {"image_gen_group_daily_limit": 201},
+        {"image_gen_group_daily_limit": False},
+        {"image_gen_user_cooldown_sec": -1},
+        {"image_gen_user_cooldown_sec": 86401},
+        {"image_gen_user_cooldown_sec": float("nan")},
+        {"image_gen_user_cooldown_sec": float("inf")},
+        {"image_gen_user_cooldown_sec": True},
+    ],
+)
+def test_validate_rejects_invalid_image_gen_config(kwargs):
+    with pytest.raises(ValueError):
+        BridgeConfig(**kwargs).validate()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.openai.com/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:9000",
+        "http://[::1]:1234/v1",
+    ],
+)
+def test_validate_accepts_valid_image_gen_base_urls(url):
+    BridgeConfig(image_gen_base_url=url).validate()
+
+
+@pytest.mark.asyncio
+async def test_app_wires_persistent_image_gen_quota(tmp_path):
+    cfg = _cfg(tmp_path)
+    app = BridgeApplication(cfg)
+    try:
+        quota_path = cfg.settings_file.parent / "image_gen_quota.json"
+        guard = app._worker._image_gen_quota
+        assert guard._state_path == quota_path
+        lease, msg = guard.acquire(chat_type="private", target_id="u1", sender_id="u1")
+        assert lease is not None and msg == ""
+        guard.release(lease, success=True)
+        assert json.loads(quota_path.read_text(encoding="utf-8"))["global_used"] == 1
+        restarted = BridgeApplication(cfg)
+        try:
+            assert restarted._worker._image_gen_quota.snapshot()["global_used"] == 1
+        finally:
+            await restarted.stop()
+    finally:
+        await app.stop()

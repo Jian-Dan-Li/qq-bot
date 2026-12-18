@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 MessageCacheKey = tuple[str, str, str, str]
 MAX_REPLY_LOOKUPS = 2
+MAX_IMAGE_URL_CHARS = 4096
+MAX_SEEN_MESSAGE_CACHE_CHARS = 512 * 1024
 _VOICE_NEGATION_RE = re.compile(r"(别|不要|不用|别再|先别|不发).{0,4}语音")
 _VOICE_REQUEST_RE = re.compile(
     r"(发条?语音|发个语音|用语音|语音说|语音回|语音讲|语音聊|"
@@ -168,7 +170,7 @@ def _parse_message(
                 reply_ids[rid] = None
         elif seg_type == "image" and len(image_urls) < max_images:
             url = str(data.get("url") or "").strip()
-            if not url.startswith(("http://", "https://")):
+            if len(url) > MAX_IMAGE_URL_CHARS or not url.startswith(("http://", "https://")):
                 continue
             raw_size = data.get("file_size")
             if raw_size is not None:
@@ -357,6 +359,26 @@ def record_bot_message_id(
         handler._bot_sent_msg_ids.popitem(last=False)
 
 
+def _valid_image_url(url: str) -> bool:
+    return (
+        isinstance(url, str)
+        and len(url) <= MAX_IMAGE_URL_CHARS
+        and url.startswith(("http://", "https://"))
+    )
+
+
+def _message_cache_entry_size(
+    key: MessageCacheKey, entry: tuple[str, str, tuple[str, ...]]
+) -> int:
+    sender_id, text, image_urls = entry
+    return (
+        sum(len(part) for part in key)
+        + len(sender_id)
+        + len(text)
+        + sum(len(url) for url in image_urls)
+    )
+
+
 def _cache_seen_message(
     handler: MessageHandler,
     key: MessageCacheKey,
@@ -366,10 +388,18 @@ def _cache_seen_message(
 ) -> None:
     if not all(key):
         return
-    handler._seen_msg_index[key] = (sender_id, text[:200], tuple(image_urls))
+    safe_images = tuple(url for url in image_urls if _valid_image_url(url))
+    handler._seen_msg_index[key] = (sender_id, text[:200], safe_images)
     handler._seen_msg_index.move_to_end(key)
-    while len(handler._seen_msg_index) > 500:
-        handler._seen_msg_index.popitem(last=False)
+    total_chars = sum(
+        _message_cache_entry_size(entry_key, entry)
+        for entry_key, entry in handler._seen_msg_index.items()
+    )
+    while handler._seen_msg_index and (
+        len(handler._seen_msg_index) > 500 or total_chars > MAX_SEEN_MESSAGE_CACHE_CHARS
+    ):
+        evicted_key, evicted = handler._seen_msg_index.popitem(last=False)
+        total_chars -= _message_cache_entry_size(evicted_key, evicted)
 
 
 def _quote_belongs_to_chat(
@@ -415,6 +445,7 @@ async def _resolve_quoted(
         key = _message_cache_key(account_id, chat_type, target_id, rid)
         if key in handler._seen_msg_index:
             quoted_sender, quoted_text, quoted_imgs = handler._seen_msg_index[key]
+            quoted_imgs = tuple(url for url in quoted_imgs if _valid_image_url(url))
             is_reply_to_bot = quoted_sender == account_id
             break
         bot_preview = handler._bot_sent_msg_ids.get(key)

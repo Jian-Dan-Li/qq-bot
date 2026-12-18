@@ -145,7 +145,10 @@ async function clearMemory(scope, target) {
 }
 
 document.getElementById("clearAllMemoryBtn").addEventListener("click", () => {
-  if (window.confirm("确认清空所有账号的对话记忆？")) clearMemory({ scope: "all", confirm: true }, "所有账号");
+  if (!memoryAccount) return;
+  if (window.confirm(`确认清空当前活跃账号 ${memoryAccount} 的全部对话记忆？`)) {
+    clearMemory({ scope: "all", confirm: true }, `当前账号 ${memoryAccount}`);
+  }
 });
 
 const longMemoryCountMeta = document.getElementById("longMemoryCountMeta");
@@ -163,7 +166,9 @@ const LONG_MEMORY_CATEGORY_LABELS = {
   moment: "群趣事",
 };
 let longMemoryBusy = false;
+let longMemoryRequest = null;
 let longMemorySummarySig = "";
+let longMemoryAccount = null;
 let longMemoryChatOptions = [];
 let longMemoryFacts = [];
 
@@ -186,8 +191,11 @@ function updateLongMemoryControls() {
 }
 
 function clearLongMemoryUI() {
+  longMemoryRequest?.abort();
+  longMemoryRequest = null;
   longMemoryBusy = false;
   longMemorySummarySig = "";
+  longMemoryAccount = null;
   longMemoryChatOptions = [];
   longMemoryFacts = [];
   longMemoryCountMeta.textContent = "0 条";
@@ -260,6 +268,14 @@ function renderLongMemorySummary(data, forceLoad = false) {
     longMemoryChatSelect.value = keys.includes(prev) ? prev : (keys[0] || "");
   }
   const sig = `${memoryAccount || ""}|${JSON.stringify(summary)}`;
+  if (longMemoryAccount !== memoryAccount) {
+    longMemoryRequest?.abort();
+    longMemoryRequest = null;
+    longMemoryBusy = false;
+    longMemorySummarySig = "";
+    longMemoryAccount = memoryAccount;
+    renderLongMemoryFacts([]);
+  }
   if (!memoryAccount) {
     longMemoryCountMeta.textContent = "0 条";
     longMemoryList.replaceChildren(element("div", "meta", "在线授权后可查看长期事实记忆"));
@@ -273,34 +289,42 @@ function renderLongMemorySummary(data, forceLoad = false) {
     return;
   }
   if (forceLoad || sig !== longMemorySummarySig) {
-    longMemorySummarySig = sig;
-    loadLongMemoryFacts();
+    loadLongMemoryFacts(sig);
   } else {
     updateLongMemoryControls();
   }
 }
 
-async function loadLongMemoryFacts() {
+async function loadLongMemoryFacts(expectedSig = "") {
   if (!authenticated || !memoryAccount || longMemoryBusy) return;
   const generation = authGeneration;
+  const targetAccount = memoryAccount;
+  const request = new AbortController();
+  longMemoryRequest?.abort();
+  longMemoryRequest = request;
   longMemoryBusy = true;
   updateLongMemoryControls();
   try {
-    const res = await adminFetch("/api/long-memory");
-    if (generation !== authGeneration) return;
+    const res = await adminFetch("/api/long-memory", { signal: request.signal });
+    if (generation !== authGeneration || memoryAccount !== targetAccount || longMemoryRequest !== request) return;
     const body = await res.json();
-    if (generation !== authGeneration) return;
+    if (generation !== authGeneration || memoryAccount !== targetAccount || longMemoryRequest !== request) return;
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    if (body.account_id && body.account_id !== targetAccount) return;
+    if (expectedSig) longMemorySummarySig = expectedSig;
     renderLongMemoryFacts(body.facts || []);
   } catch (error) {
-    if (generation === authGeneration && error.name !== "AbortError") {
+    if (generation === authGeneration && memoryAccount === targetAccount && longMemoryRequest === request && error.name !== "AbortError") {
       longMemoryMsg.className = "msg err";
       longMemoryMsg.textContent = `加载长期记忆失败：${error.message || "请重试"}`;
     }
   } finally {
-    if (generation === authGeneration) {
-      longMemoryBusy = false;
-      updateLongMemoryControls();
+    if (longMemoryRequest === request) {
+      longMemoryRequest = null;
+      if (generation === authGeneration) {
+        longMemoryBusy = false;
+        updateLongMemoryControls();
+      }
     }
   }
 }

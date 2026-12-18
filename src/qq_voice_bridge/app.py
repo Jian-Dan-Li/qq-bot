@@ -19,7 +19,7 @@ from .llm_client import CloudLLMClient
 from .long_memory import LongTermMemoryStore
 from .models import ChatType, SessionState, utc_now_iso
 from .onebot_client import OneBotTransport, OneBotWSClient
-from ._image_gen import ImageGenClient
+from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
 from .tts_client import GPTSoVITSClient
@@ -217,6 +217,9 @@ class BridgeApplication:
         )
         self._worker = BridgeWorker(
             image_gen_client=self._image_gen,
+            image_gen_quota=ImageGenQuotaGuard(
+                state_path=config.settings_file.parent / "image_gen_quota.json"
+            ),
             config=config,
             settings=self._settings,
             llm_client=self._llm,

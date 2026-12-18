@@ -500,3 +500,73 @@ def test_tuning_and_presets_persist_atomically(tmp_path: Path, monkeypatch) -> N
     assert store.get_tts_tuning() == tuning
     assert store.get_persona_presets()["0"] == "updated"
     assert store.get_group_policies()["88"]["persona_preset"] == "0"
+
+
+def test_corrupt_media_tools_preserves_other_settings_and_blocks_writes(tmp_path, caplog):
+    path = tmp_path / "settings.json"
+    raw = json.dumps({
+        "media_tools": {"image_gen_enabled": 1},
+        "account_modes": {"123": "voice"},
+        "group_policies": {"88": {"muted": True}},
+        "persona": "kept persona",
+    })
+    path.write_text(raw, encoding="utf-8")
+    store = AccountSettingsStore(path, default_persona="fallback")
+    assert "Invalid media_tools" in caplog.text
+    assert store.snapshot() == {"123": "voice"}
+    assert store.get_group_policies() == {"88": {"muted": True}}
+    assert store.get_persona() == "kept persona"
+    config = BridgeConfig()
+    assert store.resolve_group_policy("88", config).muted is True
+    media = store.get_media_tools(config)
+    assert media["image_gen_enabled"] is False
+    assert media["bilibili_enabled"] is False
+    # Writes stay blocked so the corrupt media block is never overwritten.
+    with pytest.raises(OSError):
+        store.set_persona("new")
+    assert path.read_text(encoding="utf-8") == raw
+    # Fixing the file clears write protection on the next load attempt.
+    path.write_text(json.dumps({
+        "account_modes": {"123": "voice"},
+        "group_policies": {"88": {"muted": True}},
+        "persona": "kept persona",
+    }), encoding="utf-8")
+    store.set_persona("new")
+    reloaded = AccountSettingsStore(path)
+    assert reloaded.get_mode("123") == "voice"
+    assert reloaded.get_group_policies() == {"88": {"muted": True}}
+    assert reloaded.get_persona() == "new"
+
+
+@pytest.mark.parametrize("value", [
+    10**400, -(10**400), True, False, -1, 86401, float("inf"), float("nan"), "60",
+])
+def test_media_cooldown_rejects_invalid_without_overflow(tmp_path, value):
+    store = AccountSettingsStore(tmp_path / "settings.json")
+    with pytest.raises(ValueError):
+        store.set_media_tools({"image_gen_user_cooldown_sec": value})
+    assert not store.path.exists()
+
+
+def test_group_policy_bilibili_default_follows_media_tools(tmp_path):
+    path = tmp_path / "settings.json"
+    config = BridgeConfig(bilibili_enabled=True)
+    store = AccountSettingsStore(path)
+    assert store.get_group_policy_defaults(config)["bilibili_enabled"] is True
+    assert store.resolve_group_policy("88", config).bilibili_enabled is True
+    store.set_media_tools({"bilibili_enabled": False})
+    assert store.get_group_policy_defaults(config)["bilibili_enabled"] is False
+    assert store.resolve_group_policy("88", config).bilibili_enabled is False
+    store.set_group_policy("88", {"bilibili_enabled": True})
+    assert store.resolve_group_policy("88", config).bilibili_enabled is True
+    store.reset_group_policy("88")
+    assert store.resolve_group_policy("88", config).bilibili_enabled is False
+
+
+def test_deeply_nested_settings_blocks_writes_without_crashing(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    store = AccountSettingsStore(path)
+    assert store.snapshot() == {}
+    with pytest.raises(OSError):
+        store.set_persona("new")

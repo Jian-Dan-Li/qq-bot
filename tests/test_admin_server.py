@@ -458,25 +458,61 @@ async def test_clear_memory_rejects_ambiguous_requests(admin_parts, payload: str
 @pytest.mark.asyncio
 async def test_clear_memory_explicit_scopes_and_size_limit(admin_parts) -> None:
     admin, worker, _ = admin_parts
-    for account, chat in (("123", "private:42"), ("123", "private:43"), ("456", "private:42")):
+    active = "123456789"
+    for account, chat in ((active, "private:42"), (active, "private:43"), ("456", "private:42")):
         worker.memory.append_turn(account, chat, "hello", "hi")
     async with TestClient(TestServer(admin.app)) as client:
-        too_large = await client.post("/api/memory/clear", data=b" " * (20 * 1024 * 1024 + 1), headers=AUTH)
-        assert too_large.status == 413
+        # Cross-account clears are rejected and leave the other account untouched.
         for payload in (
-            {"account_id": 123, "chat_key": "private:42"},
-            {"account_id": "123", "scope": "account"},
-            {"scope": "all", "confirm": True},
+            {"account_id": "456", "chat_key": "private:42"},
+            {"account_id": "456", "scope": "account"},
         ):
             response = await client.post("/api/memory/clear", json=payload, headers=AUTH)
-            assert response.status == 200
-            assert await response.json() == {"cleared": 2}
-            if "chat_key" in payload:
-                status = await (await client.get("/api/status", headers=AUTH)).json()
-                assert {(r["account_id"], r["chat_key"], r["messages"]) for r in status["memories"]} == {
-                    ("123", "private:43", 2), ("456", "private:42", 2),
-                }
-    assert worker.memory.summary() == []
+            assert response.status == 409
+        status = await (await client.get("/api/status", headers=AUTH)).json()
+        assert {(r["account_id"], r["chat_key"], r["messages"]) for r in status["memories"]} == {
+            (active, "private:42", 2), (active, "private:43", 2),
+        }
+        response = await client.post(
+            "/api/memory/clear", json={"account_id": int(active), "chat_key": "private:42"}, headers=AUTH,
+        )
+        assert response.status == 200
+        assert await response.json() == {"cleared": 2}
+        response = await client.post(
+            "/api/memory/clear", json={"account_id": active, "scope": "account"}, headers=AUTH,
+        )
+        assert response.status == 200
+        assert await response.json() == {"cleared": 2}
+        # "all" only clears the active account; other accounts remain intact.
+        worker.memory.append_turn(active, "private:44", "again", "ok")
+        response = await client.post(
+            "/api/memory/clear", json={"scope": "all", "confirm": True}, headers=AUTH,
+        )
+        assert response.status == 200
+        assert await response.json() == {"cleared": 2}
+        remaining = worker.memory.summary()
+        assert [(r["account_id"], r["chat_key"]) for r in remaining] == [("456", "private:42")]
+        # Without an active account, status hides memories and clears return 409.
+        admin._transport.state = replace(admin._transport.session_state, authorized=False)
+        status = await (await client.get("/api/status", headers=AUTH)).json()
+        assert status["memories"] == []
+        for payload in (
+            {"account_id": active, "chat_key": "private:42"},
+            {"account_id": active, "scope": "account"},
+            {"scope": "all", "confirm": True},
+        ):
+            assert (await client.post("/api/memory/clear", json=payload, headers=AUTH)).status == 409
+        assert len(worker.memory.summary()) == 1
+
+
+@pytest.mark.asyncio
+async def test_clear_memory_rejects_oversized_body(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.post(
+            "/api/memory/clear", data=b" " * (20 * 1024 * 1024 + 1), headers=AUTH,
+        )
+        assert response.status == 413
 
 
 def upload_form(files: list[bytes]) -> FormData:
@@ -1338,3 +1374,94 @@ async def test_persona_presets_crud(admin_parts) -> None:
         response = await client.post(route, headers=AUTH, json=delete)
         assert (await response.json())["persona_presets"] == {}
         assert (await client.post(route, headers=AUTH, json=apply)).status == 400
+
+
+@pytest.mark.asyncio
+async def test_digest_trigger_expected_target_guard(config) -> None:
+    cfg = replace(
+        config,
+        allowed_group_ids=frozenset({"88"}),
+        allowed_private_qq=frozenset({"20001", "20002"}),
+    )
+    settings = AccountSettingsStore(cfg.settings_file, allowed_private_qq=cfg.allowed_private_qq)
+    transport = DummyTransport()
+    worker = BridgeWorker(cfg, settings, DummyLLM(), DummyTTS(), transport)
+    admin = AdminServer(cfg, settings, transport, worker)
+    route = "/api/group-digest/trigger"
+    async with TestClient(TestServer(admin.app)) as client:
+        assert (await client.post("/api/group-policy", json={
+            "group_id": "88", "policy": {"digest_target": "private", "digest_private_qq": "20002"},
+        }, headers=AUTH)).status == 200
+        for invalid in (
+            {"group_id": "88", "expected_target": 123},
+            {"group_id": "88", "expected_target": "private:"},
+            {"group_id": "88", "expected_target": "private:abc"},
+            {"group_id": "88", "expected_target": "private:20002", "extra": True},
+        ):
+            assert (await client.post(route, json=invalid, headers=AUTH)).status == 400
+        for expected in ("group", "private:20001"):
+            response = await client.post(
+                route, json={"group_id": "88", "expected_target": expected}, headers=AUTH,
+            )
+            assert response.status == 409
+            assert await response.json() == {"error": "该群日报投递目标已变更，请刷新后重新确认。"}
+        assert not worker.pending_count
+        # Backward-compatible payload without expected_target still succeeds.
+        response = await client.post(route, json={"group_id": "88"}, headers=AUTH)
+        assert response.status == 200
+        assert worker._queue[0].target_id == "20002"
+        # Matching expected_target also succeeds once the trial state is cleared.
+        worker._queue.clear()
+        worker.daily_digest._manual_next.clear()
+        worker.daily_digest._status.clear()
+        response = await client.post(
+            route, json={"group_id": "88", "expected_target": "private:20002"}, headers=AUTH,
+        )
+        assert response.status == 200
+        assert worker._queue[0].target_id == "20002"
+        # Changing the policy target flips the effective target and triggers 409.
+        assert (await client.post("/api/group-policy", json={
+            "group_id": "88", "policy": {"digest_target": "group"},
+        }, headers=AUTH)).status == 200
+        worker._queue.clear()
+        worker.daily_digest._manual_next.clear()
+        worker.daily_digest._status.clear()
+        response = await client.post(
+            route, json={"group_id": "88", "expected_target": "private:20002"}, headers=AUTH,
+        )
+        assert response.status == 409
+        response = await client.post(
+            route, json={"group_id": "88", "expected_target": "group"}, headers=AUTH,
+        )
+        assert response.status == 200
+
+
+@pytest.mark.asyncio
+async def test_admin_rejects_overflow_and_bool_probabilities(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    huge = 10**400
+    async with TestClient(TestServer(admin.app)) as client:
+        for value in (True, False, huge):
+            assert (await client.post("/api/mode", json={
+                "account_id": "123456789", "mode": "text", "occasional_voice_prob": value,
+            }, headers=AUTH)).status == 400
+            assert (await client.post("/api/stickers/settings", json={
+                "enabled": True, "prob": value,
+            }, headers=AUTH)).status == 400
+        response = await client.post(
+            "/api/media-tools", json={"image_gen_user_cooldown_sec": huge}, headers=AUTH,
+        )
+        assert response.status == 400
+        assert admin._settings.get_media_tools(admin._config)["image_gen_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_config_write_routes_enforce_json_size_limits(admin_parts) -> None:
+    admin, _, _ = admin_parts
+    headers = {**AUTH, "Content-Type": "application/json"}
+    async with TestClient(TestServer(admin.app)) as client:
+        for route in ("/api/mode", "/api/group-policy", "/api/memory/clear", "/api/stickers/settings"):
+            response = await client.post(route, data=b" " * (64 * 1024 + 1), headers=headers)
+            assert response.status == 413, route
+        response = await client.post("/api/persona", data=b" " * (32 * 1024 + 1), headers=headers)
+        assert response.status == 413

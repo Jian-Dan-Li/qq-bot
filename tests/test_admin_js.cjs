@@ -224,7 +224,7 @@ async function testAuthenticationLifecycle() {
   const trigger = requests.shift();
   assert.equal(trigger.url, "/api/group-digest/trigger");
   assert.equal(trigger.options.headers.get("Authorization"), "Bearer token-A");
-  assert.deepEqual(JSON.parse(trigger.options.body), { group_id: "88" });
+  assert.deepEqual(JSON.parse(trigger.options.body), { group_id: "88", expected_target: "private:456" });
   trigger.resolve({ ok: true, status: 200, json: async () => ({ status: "queued" }) });
   await triggering;
   assert.match(getNode("digestStatus").textContent, /排队/);
@@ -1022,24 +1022,30 @@ async function testPhase4MediaToolsAndGroupPolicies() {
   assert.equal(run('groupPolicyInputs.get("bilibili_enabled").value'), "");
   assert.equal(run('groupPolicyInputs.get("image_gen_enabled").value'), "true");
 
-  // Save updated media tools
+  // Empty numeric input must be rejected (never silently converted to 0)
+  getNode("imageGenGlobalLimitInput").value = "";
+  await getNode("saveMediaToolsBtn").listeners.click();
+  assert.equal(requests.length, 0);
+  assert.match(getNode("mediaToolsMsg").textContent, /不能为空/);
+  getNode("imageGenGlobalLimitInput").value = "20";
+
+  // Save updated media tools (only changed fields are submitted, preserving other tabs' edits)
   getNode("bilibiliCoverVisionInput").checked = true;
   getNode("imageGenEnabledInput").checked = true;
   getNode("imageGenScopeSelect").value = "owner_only";
   getNode("imageGenGlobalLimitInput").value = "12";
   getNode("imageGenGroupLimitInput").value = "3";
-  getNode("imageGenCooldownInput").value = "90";
+  getNode("imageGenCooldownInput").value = "90.5";
   const saving = getNode("saveMediaToolsBtn").listeners.click();
   const postReq = requests.shift();
   assert.equal(postReq.url, "/api/media-tools");
   assert.deepEqual(JSON.parse(postReq.options.body), {
-    bilibili_enabled: true,
     bilibili_cover_vision_enabled: true,
     image_gen_enabled: true,
     image_gen_scope: "owner_only",
     image_gen_global_daily_limit: 12,
     image_gen_group_daily_limit: 3,
-    image_gen_user_cooldown_sec: 90,
+    image_gen_user_cooldown_sec: 90.5,
   });
   postReq.resolve({
     ok: true,
@@ -1054,7 +1060,7 @@ async function testPhase4MediaToolsAndGroupPolicies() {
         image_gen_configured: true,
         image_gen_global_daily_limit: 12,
         image_gen_group_daily_limit: 3,
-        image_gen_user_cooldown_sec: 90,
+        image_gen_user_cooldown_sec: 90.5,
       },
       image_gen_quota: { day: "2026-12-17", global_used: 3, global_limit: 12, in_flight: 0, group_used: {} },
     }),
@@ -1063,14 +1069,22 @@ async function testPhase4MediaToolsAndGroupPolicies() {
   assert.equal(getNode("mediaQuotaBadge").textContent, "今日生图 3/12");
   assert.match(getNode("mediaToolsMsg").textContent, /已保存/);
 
-  // Cross-tab logout aborts in-flight /api/media-tools and clears controls
+  // Unsaved single-field media draft survives status sync and only sends that field
+  getNode("bilibiliCoverVisionInput").checked = false;
+  getNode("bilibiliCoverVisionInput").listeners.change();
+  run('renderMediaTools({ media_tools: { bilibili_enabled: false, bilibili_cover_vision_enabled: true, image_gen_enabled: false, image_gen_scope: "owner_only", image_gen_global_daily_limit: 12, image_gen_group_daily_limit: 3, image_gen_user_cooldown_sec: 90.5 }, image_gen_quota: { global_used: 3, global_limit: 12, in_flight: 0 } }, false)');
+  assert.equal(getNode("bilibiliCoverVisionInput").checked, false);
+  assert.equal(getNode("bilibiliEnabledInput").checked, false);
+  assert.equal(getNode("imageGenEnabledInput").checked, false);
+
+  // Cross-tab logout aborts in-flight /api/media-tools and clears controls (including non-remembered session via logout marker)
   const staleSave = getNode("saveMediaToolsBtn").listeners.click();
   const staleReq = requests.shift();
+  assert.deepEqual(JSON.parse(staleReq.options.body), { bilibili_cover_vision_enabled: false });
   let finishStale;
   staleReq.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { finishStale = resolve; }) });
   await tick();
-  localStorage.removeItem(tokenKey);
-  listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  listeners.storage({ storageArea: localStorage, key: `${tokenKey}:logout`, newValue: "1700000-abc" });
   assert.ok(staleReq.options.signal.aborted);
   finishStale({ media_tools: { image_gen_enabled: true }, image_gen_quota: { global_used: 9, global_limit: 9 } });
   await staleSave;

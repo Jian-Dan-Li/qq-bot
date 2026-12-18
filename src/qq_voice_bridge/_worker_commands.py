@@ -63,7 +63,9 @@ async def handle_draw(
         return await notice(reason)
 
     image_path = None
+    generated = False
     succeeded = False
+    cleanup_image = True
     stage = "draw"
     try:
         # Cancellation cannot stop a disk write already running in asyncio.to_thread.
@@ -80,6 +82,9 @@ async def handle_draw(
             worker._discarded_draws.add(generation)
             generation.add_done_callback(discard_result)
             raise
+        # Upstream generation succeeded and is billable; later delivery failures
+        # must not roll back the daily quota or cooldown.
+        generated = True
         stage = "send_image"
         async with worker._delivery_window():
             valid, reason = worker._is_task_still_valid(task, mode_version)
@@ -88,17 +93,25 @@ async def handle_draw(
                 worker._record_log(task, mode=mode, stage=stage, status="cancelled",
                                    start_ts=start_ts, detail=reason or "生图权限已变更")
                 return
-            receipt = await worker._transport.send_image(
-                task.chat_type, task.target_id, image_path, as_sticker=False
-            )
+            try:
+                receipt = await worker._transport.send_image(
+                    task.chat_type, task.target_id, image_path, as_sticker=False
+                )
+            except OneBotUncertainSendError:
+                # QQ may still be reading file://; keep the file for TTL cleanup.
+                cleanup_image = False
+                raise
+            except asyncio.CancelledError:
+                cleanup_image = False
+                raise
             succeeded = True
             worker._notify_sent_receipt(task, receipt)
     except Exception:
         # Never forward upstream exception messages, URLs or local paths.
         worker._record_log(task, mode=mode, stage=stage, status="failed", start_ts=start_ts)
     finally:
-        worker._image_gen_quota.release(lease, success=succeeded)
-        if image_path is not None:
+        worker._image_gen_quota.release(lease, success=generated)
+        if image_path is not None and cleanup_image:
             client.cleanup_file(image_path)
 
     if succeeded:

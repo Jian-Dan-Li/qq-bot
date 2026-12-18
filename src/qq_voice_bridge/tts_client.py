@@ -348,6 +348,7 @@ class GPTSoVITSClient:
         self._config = config
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
+        self._persist_tasks: set[asyncio.Task[Path]] = set()
         self._refs_cache_mtime_ns: int | None = None
         self._refs_cache: dict[str, VoiceRefProfile] = {}
 
@@ -559,7 +560,22 @@ class GPTSoVITSClient:
         tuning: dict[str, Any] | None = None,
     ) -> Path:
         audio_bytes = await self.synthesize_bytes(text, text_lang=text_lang, emotion=emotion, tuning=tuning)
-        return await asyncio.to_thread(self._persist_wav_atomic, audio_bytes)
+        persist_task = asyncio.create_task(
+            asyncio.to_thread(self._persist_wav_atomic, audio_bytes)
+        )
+        self._persist_tasks.add(persist_task)
+        persist_task.add_done_callback(self._persist_tasks.discard)
+        try:
+            return await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            def discard_result(completed: asyncio.Task[Path]) -> None:
+                if completed.cancelled():
+                    return
+                if completed.exception() is None:
+                    self.cleanup_file(completed.result())
+
+            persist_task.add_done_callback(discard_result)
+            raise
 
     def _persist_wav_atomic(self, audio_bytes: bytes) -> Path:
         tmp_path: Path | None = None

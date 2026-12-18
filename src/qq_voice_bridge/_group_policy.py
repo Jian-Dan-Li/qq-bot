@@ -36,10 +36,14 @@ class GroupPolicy:
     image_gen_enabled: bool = False
 
     @classmethod
-    def from_config(cls, config: BridgeConfig) -> GroupPolicy:
+    def from_config(
+        cls, config: BridgeConfig, *, bilibili_enabled: bool | None = None,
+    ) -> GroupPolicy:
         return cls(
             muted=False,
-            bilibili_enabled=config.bilibili_enabled,
+            bilibili_enabled=(
+                config.bilibili_enabled if bilibili_enabled is None else bool(bilibili_enabled)
+            ),
             image_gen_enabled=False,
             keyword_enabled=True,
             chime_enabled=config.group_chime_enabled,

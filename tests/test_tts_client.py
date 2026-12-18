@@ -346,6 +346,46 @@ async def test_synthesize_persists_wav_bytes(tts_config: BridgeConfig) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_synthesize_cleans_orphan_wav_after_persist(
+    tts_config: BridgeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    real_persist = GPTSoVITSClient._persist_wav_atomic
+
+    def blocking_persist(self: GPTSoVITSClient, audio_bytes: bytes) -> Path:
+        started.set()
+        assert release.wait(timeout=5)
+        return real_persist(self, audio_bytes)
+
+    monkeypatch.setattr(GPTSoVITSClient, "_persist_wav_atomic", blocking_persist)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=WAV_BYTES)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = GPTSoVITSClient(tts_config, http_client=http)
+        task = asyncio.create_task(client.synthesize("Hello"))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert client._persist_tasks
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+        for _ in range(200):
+            if not client._persist_tasks and not list(tts_config.outbox_dir.glob("tts-*.wav")):
+                break
+            await asyncio.sleep(0.01)
+
+        assert not client._persist_tasks
+        assert list(tts_config.outbox_dir.glob("tts-*.wav")) == []
+        assert list(tts_config.outbox_dir.glob(".*.tmp")) == []
+
+
+@pytest.mark.asyncio
 async def test_synthesize_writes_atomically_via_to_thread(
     tts_config: BridgeConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

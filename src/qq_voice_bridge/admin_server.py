@@ -383,12 +383,25 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             return auth_err
         body = await _read_json_object(request, max_bytes=1024)
         group_id = body.get("group_id")
-        if (body.keys() != {"group_id"} or not is_group_id(group_id)
+        if (body.keys() - {"group_id", "expected_target"} or not is_group_id(group_id)
                 or group_id not in self._config.allowed_group_ids):
             return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
+        expected_target: str | None = None
+        if "expected_target" in body:
+            raw_expected = body["expected_target"]
+            if not isinstance(raw_expected, str) or not (
+                raw_expected == "group"
+                or (raw_expected.startswith("private:") and is_group_id(raw_expected[8:]))
+            ):
+                return web.json_response(
+                    {"error": "expected_target 必须为 group 或 private:<QQ>。"}, status=400,
+                )
+            expected_target = raw_expected
         if self._demo_simulate is not None:
             return web.json_response({"error": "演示模式不可发送。"}, status=409)
-        code, result = await self._worker.daily_digest.trigger(group_id)
+        code, result = await self._worker.daily_digest.trigger(
+            group_id, expected_target=expected_target,
+        )
         if code != 200:
             return web.json_response({"error": result}, status=code)
         return web.json_response({"group_id": group_id, "status": result})
@@ -404,6 +417,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             await asyncio.to_thread(self._worker.long_memory.summary, active_account)
             if (self._worker.long_memory is not None and active_account)
             else {"total_facts": 0, "chats": [], "agy_sessions": []}
+        )
+        memories = (
+            await asyncio.to_thread(self._worker.memory.summary, active_account)
+            if active_account else []
         )
         session: SessionState = self._transport.session_state
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
@@ -433,7 +450,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "account_modes": self._settings.snapshot(),
             "allowed_group_ids": sorted(self._config.allowed_group_ids),
             "allowed_private_qq": sorted(self._config.allowed_private_qq),
-            "digest_status": self._worker.daily_digest.status(self._active_account()),
+            "digest_status": self._worker.daily_digest.status(active_account),
             **self._media_status(),
             "group_policy_defaults": self._settings.get_group_policy_defaults(self._config),
             "group_policies": self._settings.get_group_policies(),
@@ -453,7 +470,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
                 "pending": self._worker.pending_count,
                 "max_pending": self._config.max_pending_queue,
             },
-            "memories": self._worker.memory.summary(),
+            "memories": memories,
             "logs": self._worker.recent_logs(),
             "demo_mode": self._demo_simulate is not None,
         }
