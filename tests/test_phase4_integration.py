@@ -414,7 +414,12 @@ def test_validate_accepts_valid_image_gen_base_urls(url):
 
 @pytest.mark.asyncio
 async def test_app_wires_persistent_image_gen_quota(tmp_path):
-    cfg = _cfg(tmp_path)
+    cfg = replace(
+        _cfg(tmp_path),
+        stickers_dir=tmp_path / "stickers",
+        long_memory_file=tmp_path / "long_memory.db",
+        tts_emotion_refs_file=tmp_path / "refs.json",
+    )
     app = BridgeApplication(cfg)
     try:
         quota_path = cfg.settings_file.parent / "image_gen_quota.json"
