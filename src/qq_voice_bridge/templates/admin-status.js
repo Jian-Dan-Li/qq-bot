@@ -24,6 +24,10 @@ async function loadStatus(syncForms = false, force = false) {
     const res = await adminFetch("/api/status", { signal: controller.signal }, token);
     if (generation !== authGeneration || controller.signal.aborted) return;
     if (res.status === 401 || res.status === 403) return;
+    if (res.status === 429) {
+      showAuthMessage("认证尝试过于频繁，稍后会自动重试。");
+      return;
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (generation !== authGeneration || controller.signal.aborted) return;
@@ -97,6 +101,8 @@ diagnosticsBtn.addEventListener("click", async () => {
 });
 
 const AGY_PRESET_MODELS = new Set([
+  "gemini-helium-low",
+  "gemini-helium-medium",
   "gemini-4-hydrogen-medium",
   "gemini-4-hydrogen-low",
   "gemini-4-neon-low",

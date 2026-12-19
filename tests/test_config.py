@@ -231,3 +231,30 @@ def test_admin_allowed_hosts_rejects_invalid_entries(monkeypatch, entry):
     monkeypatch.setenv("ADMIN_ALLOWED_HOSTS", f"valid.test,{entry}")
     with pytest.raises(ValueError, match="ADMIN_ALLOWED_HOSTS"):
         BridgeConfig.from_env()
+
+
+@pytest.mark.parametrize("url,token,allowed", [
+    ("ws://gateway.example/onebot", "synthetic-token", False),
+    ("ws://localhost.example/onebot", "synthetic-token", False),
+    ("ws://gateway.example/onebot", "", True),
+    ("wss://gateway.example/onebot", "synthetic-token", True),
+    ("ws://127.0.0.1:3001", "synthetic-token", True),
+    ("ws://localhost:3001", "synthetic-token", True),
+    ("ws://[::1]:3001", "synthetic-token", True),
+])
+def test_onebot_bearer_transport_config(monkeypatch, url, token, allowed):
+    monkeypatch.setenv("ONEBOT_WS_URL", url)
+    monkeypatch.setenv("ONEBOT_TOKEN", token)
+    if allowed:
+        assert BridgeConfig.from_env().onebot_ws_url == url
+    else:
+        with pytest.raises(ValueError, match="wss:// or a loopback") as error:
+            BridgeConfig.from_env()
+        assert token not in str(error.value)
+
+
+def test_from_env_validates_agy_model_even_when_disabled(monkeypatch):
+    monkeypatch.setenv("AGY_MODEL", "invalid model")
+    monkeypatch.setenv("AGY_ENABLED", "false")
+    with pytest.raises(ValueError, match="AGY_MODEL"):
+        BridgeConfig.from_env()

@@ -12,6 +12,7 @@ from . import _worker_commands, _worker_reply
 from ._bilibili import BilibiliResolver
 from ._group_message import OWNER_ONLY_COMMANDS
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
+from ._rich_message import FORWARD_UNAVAILABLE
 from .agy_client import AgyCliClient
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
@@ -435,7 +436,7 @@ class BridgeWorker(WorkerDelivery):
                     stage="worker",
                     status="failed",
                     start_ts=time.monotonic(),
-                    detail=str(exc),
+                    detail=type(exc).__name__,
                 )
             finally:
                 self._in_flight = None
@@ -502,6 +503,13 @@ class BridgeWorker(WorkerDelivery):
 
         if task.command == "draw":
             await _worker_commands.handle_draw(self, task, mode, mode_version, start_ts)
+            return
+
+        if task.command == "forward_notice":
+            if await self._deliver_text(
+                task, FORWARD_UNAVAILABLE, mode, mode_version, start_ts, stage="forward_notice",
+            ):
+                self._record_reply(task)
             return
 
         if task.command == "clear":
@@ -787,7 +795,7 @@ class BridgeWorker(WorkerDelivery):
             async with asyncio.timeout(min(self._config.llm_timeout_sec, 15.0)):
                 raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)  # type: ignore[attr-defined]
         except Exception as exc:
-            logger.debug("Background long-memory extraction skipped for %s: %s", chat_key, sanitize_error_detail(str(exc)))
+            logger.debug("Background long-memory extraction skipped (%s).", type(exc).__name__)
             return
         if self._stop_event.is_set():
             return

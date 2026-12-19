@@ -18,7 +18,7 @@ from ._message_content import (
     extract_message_content,
     parse_command,
 )
-from ._rich_message import FORWARD_CONTEXT_HEADER
+from ._rich_message import FORWARD_CONTEXT_HEADER, FORWARD_UNAVAILABLE
 from .models import CommandTask, SessionState
 from .tts_client import parse_say_emotion_prefix
 
@@ -391,6 +391,8 @@ async def _handle_group_message(
                 return False
             if combined_images and handler._config.vision_enabled:
                 command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
+            elif quoted_context == FORWARD_UNAVAILABLE:
+                command, argument = ("forward_notice", FORWARD_UNAVAILABLE)
             elif quoted_context:
                 if quoted_context.startswith(FORWARD_CONTEXT_HEADER):
                     command, argument = ("chat", "请看看我转发的这段聊天记录，直接自然回应一下。")

@@ -142,6 +142,10 @@ class ImageGenError(RuntimeError):
     """
 
 
+class ImageGenRefundableError(ImageGenError):
+    """The request was never sent or was rejected before generation."""
+
+
 def _local_today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
@@ -488,9 +492,9 @@ class ImageGenClient:
         )
         cleaned = re.sub(r"\s+", " ", filtered).strip()
         if not cleaned:
-            raise ImageGenError("Image prompt is empty.") from None
+            raise ImageGenRefundableError("Image prompt is empty.") from None
         if len(cleaned) > self._max_prompt_chars:
-            raise ImageGenError(
+            raise ImageGenRefundableError(
                 f"Image prompt is too long (max {self._max_prompt_chars} characters)."
             ) from None
         return cleaned
@@ -519,9 +523,9 @@ class ImageGenClient:
 
     def _request_headers(self, *, provider: str) -> dict[str, str]:
         if _has_control_chars(self._api_key):
-            raise ImageGenError("Image generation API key contains invalid characters.") from None
+            raise ImageGenRefundableError("Image generation API key contains invalid characters.") from None
         if _has_control_chars(self._cf_aig_token):
-            raise ImageGenError("Image generation token contains invalid characters.") from None
+            raise ImageGenRefundableError("Image generation token contains invalid characters.") from None
         if provider == "openai":
             headers = {"Authorization": f"Bearer {self._api_key}"}
         else:
@@ -541,13 +545,21 @@ class ImageGenClient:
     ) -> Any:
         # Base64 inflates payloads by ~4/3; cap the raw HTTP body accordingly.
         response_limit = int(self._max_bytes * 1.4) + 65536
-        async with client.stream(
-            "POST",
-            url,
-            headers=headers,
-            json=payload,
-            timeout=self._timeout_sec,
-        ) as resp:
+        try:
+            request = client.build_request(
+                "POST", url, headers=headers, json=payload, timeout=self._timeout_sec,
+            )
+        except (httpx.InvalidURL, ValueError):
+            raise ImageGenRefundableError("Invalid image generation request.") from None
+        try:
+            resp = await client.send(request, stream=True, follow_redirects=False)
+        except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ImageGenRefundableError("Image generation request timed out.") from None
+        except httpx.ConnectError:
+            raise ImageGenRefundableError("Image generation request failed.") from None
+        try:
+            if resp.status_code == 401:
+                raise ImageGenRefundableError("Image generation backend rejected authentication.")
             if resp.status_code != 200:
                 raise ImageGenError(
                     f"Image generation backend returned HTTP {resp.status_code}."
@@ -568,6 +580,8 @@ class ImageGenClient:
                 if len(body) + len(chunk) > response_limit:
                     raise ImageGenError("Image generation response too large.") from None
                 body.extend(chunk)
+        finally:
+            await resp.aclose()
         try:
             return json.loads(bytes(body))
         except (ValueError, UnicodeDecodeError):
@@ -631,18 +645,14 @@ class ImageGenClient:
         clean = self.clean_prompt(prompt)
         provider = self._provider
         if provider not in VALID_IMAGE_GEN_PROVIDERS:
-            raise ImageGenError("Unsupported image generation provider.") from None
+            raise ImageGenRefundableError("Unsupported image generation provider.") from None
         if not self._api_key or not self._model:
-            raise ImageGenError("Image generation backend is not configured.") from None
-        if _has_control_chars(self._api_key):
-            raise ImageGenError("Image generation API key contains invalid characters.") from None
-        if _has_control_chars(self._cf_aig_token):
-            raise ImageGenError("Image generation token contains invalid characters.") from None
+            raise ImageGenRefundableError("Image generation backend is not configured.") from None
         if self._base_url:
             try:
                 validate_image_gen_base_url(self._base_url)
             except ValueError:
-                raise ImageGenError("Image generation base URL is invalid.") from None
+                raise ImageGenRefundableError("Image generation base URL is invalid.") from None
 
         _install_image_gen_log_filters()
         token = _image_gen_request.set(True)

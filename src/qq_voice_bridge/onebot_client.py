@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 import aiohttp
 
-from .config import BridgeConfig
+from .config import BridgeConfig, validate_onebot_ws_url
 from ._rich_message import MAX_FORWARD_NODES_VISITED, sanitize_forward_id
 from .handlers import _event_chat_key
 from .models import ChatType, SessionState
@@ -94,6 +94,7 @@ class OneBotWSClient:
     async def start(self) -> None:
         if self._runner_task is not None:
             return
+        validate_onebot_ws_url(self._config.onebot_ws_url, self._config.onebot_token)
         self._stop_event.clear()
         self._session = aiohttp.ClientSession()
         self._runner_task = asyncio.create_task(self._run_loop(), name="onebot-ws-loop")
@@ -166,7 +167,8 @@ class OneBotWSClient:
         if self._config.onebot_token:
             headers["Authorization"] = f"Bearer {self._config.onebot_token}"
 
-        logger.info("Connecting to OneBot WS: %s", self._config.onebot_ws_url)
+        endpoint = validate_onebot_ws_url(self._config.onebot_ws_url, self._config.onebot_token)
+        logger.info("Connecting to OneBot WS: %s", endpoint)
         async with self._session.ws_connect(
             self._config.onebot_ws_url,
             headers=headers,
@@ -287,8 +289,8 @@ class OneBotWSClient:
     async def _safe_dispatch_event(self, payload: dict[str, Any], state: SessionState) -> None:
         try:
             await self._on_event(payload, state)
-        except Exception:
-            logger.exception("Unhandled error while processing OneBot event.")
+        except Exception as exc:
+            logger.error("Unhandled error while processing OneBot event (%s).", type(exc).__name__)
 
     def _fail_all_pending(self, exc: Exception) -> None:
         for echo, fut in list(self._pending.items()):
@@ -438,7 +440,7 @@ class OneBotWSClient:
         try:
             resp = await self.call_action("get_msg", {"message_id": _as_numeric_or_str(mid)})
         except (OneBotSendError, OneBotUncertainSendError) as exc:
-            logger.debug("get_msg(%s) failed: %s", mid, exc)
+            logger.debug("OneBot get_msg failed (%s).", type(exc).__name__)
             return None
         data = resp.get("data")
         return data if isinstance(data, dict) else None
@@ -470,16 +472,24 @@ class OneBotWSClient:
             return []
         return [m for m in messages if isinstance(m, dict)]
 
-    async def get_forward_msg(self, forward_id: str) -> list[dict[str, Any]]:
+    async def get_forward_record(self, forward_id: str) -> dict[str, Any] | list[Any] | None:
+        """Preserve upstream ownership metadata for conversation-scoped callers."""
         fid = sanitize_forward_id(forward_id)
         if not fid:
-            return []
+            return None
+        state = self._state
         try:
             resp = await self.call_action("get_forward_msg", {"id": fid})
         except (OneBotSendError, OneBotUncertainSendError) as exc:
-            logger.debug("get_forward_msg(%s) failed (%s).", fid[:32], type(exc).__name__)
-            return []
+            logger.debug("OneBot get_forward_msg failed (%s).", type(exc).__name__)
+            return None
+        if self._state != state:
+            return None
         data = resp.get("data")
+        return data if isinstance(data, (dict, list)) else None
+
+    async def get_forward_msg(self, forward_id: str) -> list[dict[str, Any]]:
+        data = await self.get_forward_record(forward_id)
         if isinstance(data, list):
             return [m for m in data[:MAX_FORWARD_NODES_VISITED] if isinstance(m, dict)]
         if not isinstance(data, dict):

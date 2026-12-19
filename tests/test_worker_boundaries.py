@@ -141,8 +141,7 @@ async def test_unexpected_worker_error_is_sanitized_in_task_and_process_logs(
 
     detail = worker.recent_logs()[0]["detail"]
     assert isinstance(detail, str) and detail.isprintable()
-    assert detail.startswith("failed")
-    assert len(detail) <= 200
+    assert detail == "RuntimeError"
     assert "worker-secret" not in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
 

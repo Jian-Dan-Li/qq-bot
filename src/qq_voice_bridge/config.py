@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
@@ -20,8 +21,31 @@ from ._image_gen import (
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 
+DEFAULT_AGY_MODEL = "gemini-helium-low"
+
 TTS_TOP_K_MAX = 100
 TTS_SAMPLE_STEPS_MAX = 100
+
+
+def validate_onebot_ws_url(url: str, token: str) -> str:
+    """Validate the transport and return the endpoint safe to include in logs."""
+    try:
+        endpoint = urlsplit(url)
+        host, port = endpoint.hostname, endpoint.port
+    except ValueError:
+        raise ValueError("ONEBOT_WS_URL has an invalid host or port.") from None
+    if endpoint.scheme not in {"ws", "wss"} or not host:
+        raise ValueError("ONEBOT_WS_URL must use ws:// or wss:// and include a host.")
+    if (
+        endpoint.scheme == "ws"
+        and host not in {"127.0.0.1", "localhost", "::1"}
+        and (token or endpoint.username is not None)
+    ):
+        raise ValueError("OneBot credentials require wss:// or a loopback WebSocket tunnel.")
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    return urlunsplit((endpoint.scheme, authority, endpoint.path, "", ""))
 
 
 def normalize_admin_hostname(host: str) -> str:
@@ -222,7 +246,7 @@ class BridgeConfig:
     # Antigravity CLI headless persistent agent sessions (hybrid routing for private / core groups)
     agy_enabled: bool = False
     agy_bin_path: str = ""
-    agy_model: str = "gemini-4-neon-low"
+    agy_model: str = DEFAULT_AGY_MODEL
     agy_effort: str = ""
     agy_sandbox_dir: Path = field(default_factory=lambda: Path("./data/agy-sandbox"))
     agy_private_enabled: bool = True
@@ -327,6 +351,13 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
+        from .settings import validate_agy_model
+
+        validate_onebot_ws_url(self.onebot_ws_url, self.onebot_token)
+        try:
+            validate_agy_model(self.agy_model)
+        except ValueError:
+            raise ValueError("AGY_MODEL is not a valid model identifier.") from None
         if self.image_gen_provider not in VALID_IMAGE_GEN_PROVIDERS:
             raise ValueError("IMAGE_GEN_PROVIDER must be openai or gemini.")
         if self.image_gen_scope not in VALID_IMAGE_GEN_SCOPES:
@@ -566,7 +597,7 @@ class BridgeConfig:
             ),
             agy_enabled=_parse_bool(os.getenv("AGY_ENABLED"), False),
             agy_bin_path=os.getenv("AGY_BIN_PATH", "").strip(),
-            agy_model=os.getenv("AGY_MODEL", "gemini-4-neon-low").strip() or "gemini-4-neon-low",
+            agy_model=os.getenv("AGY_MODEL", DEFAULT_AGY_MODEL).strip() or DEFAULT_AGY_MODEL,
             agy_effort=os.getenv("AGY_EFFORT", "").strip().lower(),
             agy_sandbox_dir=Path(
                 os.getenv("AGY_SANDBOX_DIR", "./data/agy-sandbox").strip() or "./data/agy-sandbox"

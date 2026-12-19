@@ -382,7 +382,6 @@ async def test_admin_api_agy_model_and_circuit_endpoints(tmp_path: Path) -> None
     cfg = BridgeConfig(
         admin_token="secret-token",
         agy_enabled=True,
-        agy_model="gemini-4-neon-low",
         settings_file=tmp_path / "settings.json",
         memory_file=tmp_path / "memory.json",
         long_memory_file=tmp_path / "long_memory.db",
@@ -413,7 +412,7 @@ async def test_admin_api_agy_model_and_circuit_endpoints(tmp_path: Path) -> None
         assert r_status.status == 200
         st = await r_status.json()
         assert st["agy_circuit"]["open"] is True
-        assert st["agy_model"] == "gemini-4-neon-low"
+        assert st["agy_model"] == "gemini-helium-low"
 
         # Invalid model name rejected with 400
         r_bad = await client.post("/api/agy/model", json={"model": "--bad"}, headers=headers)
@@ -431,7 +430,7 @@ async def test_admin_api_agy_model_and_circuit_endpoints(tmp_path: Path) -> None
         r_reset = await client.post("/api/agy/model", json={"reset": True}, headers=headers)
         assert r_reset.status == 200
         body2 = await r_reset.json()
-        assert body2["agy_model"] == "gemini-4-neon-low"
+        assert body2["agy_model"] == "gemini-helium-low"
         assert body2["agy_model_override"] == ""
 
         # Explicit circuit reset rejects extra keys and works on empty body

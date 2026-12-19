@@ -158,12 +158,20 @@ def test_sandbox_guard_hook_fail_closed_and_web_search_policy(tmp_path: Path) ->
     outside = tmp_path / "secret.png"
     outside.write_bytes(b"\x89PNG\r\n\x1a\n")
     assert _run_hook({"tool_name": "view_file", "tool_input": {"Path": str(outside)}})["decision"] == "deny"
-    # Allowed: image inside sandbox tmp_media
+    # Only the listed attachment is readable, even inside tmp_media.
     inside_dir = sandbox / "tmp_media" / "turn1"
     inside_dir.mkdir(parents=True)
     inside_img = inside_dir / "img_1.png"
     inside_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    inside_read = {"tool_name": "view_file", "tool_input": {"Path": str(inside_img)}}
+    assert _run_hook(inside_read)["decision"] == "deny"
+    allowlist = sandbox / "tmp_media" / ".read-test.json"
+    allowlist.write_text(json.dumps([os.path.normcase(str(inside_img))]), encoding="utf-8")
+    env["QQ_BOT_AGY_MEDIA_ALLOWLIST"] = str(allowlist)
     assert _run_hook({"tool_name": "view_file", "tool_input": {"Path": str(inside_img)}})["decision"] == "allow"
+    other_image = sandbox / "tmp_media" / "other-turn.png"
+    other_image.write_bytes(inside_img.read_bytes())
+    assert _run_hook({"tool_name": "view_file", "tool_input": {"Path": str(other_image)}})["decision"] == "deny"
     # Denied: non-image file inside tmp_media
     inside_txt = inside_dir / "note.txt"
     inside_txt.write_text("hi", encoding="utf-8")
@@ -188,6 +196,8 @@ def test_sandbox_guard_hook_fail_closed_and_web_search_policy(tmp_path: Path) ->
         pass  # Windows can require elevated symlink privileges.
     else:
         assert _run_hook({"tool_name": "view_file", "args": {"path": str(link)}})["decision"] == "deny"
+    allowlist.unlink()
+    assert _run_hook(inside_read)["decision"] == "deny"
 
 
 @pytest.mark.asyncio
@@ -195,7 +205,6 @@ async def test_agy_client_warm_session_rotation_and_oneshot_fallback(tmp_path: P
     cfg = BridgeConfig(
         agy_enabled=True,
         agy_bin_path="fake-agy",
-        agy_model="gemini-4-neon-low",
         agy_sandbox_dir=tmp_path / "sandbox",
         agy_max_turns_per_session=2,
         agy_warm_pool_size=2,
@@ -211,9 +220,18 @@ async def test_agy_client_warm_session_rotation_and_oneshot_fallback(tmp_path: P
         {"event": "result", "result": {"conversation_id": "conv-2", "status": "SUCCESS", "response": "轮换新会话回复"}},
     ])
 
+    grants = []
+
     async def fake_spawn(*args, **kwargs):
         proc = warm1 if len(spawned) == 0 else warm2
         spawned.append((args, kwargs))
+        allowlist = Path(kwargs["env"]["QQ_BOT_AGY_MEDIA_ALLOWLIST"])
+
+        def capture_grant(data):
+            grants.append(json.loads(allowlist.read_text(encoding="utf-8")) if allowlist.exists() else [])
+            proc._handle_write(data)
+
+        proc.stdin = _FakeStreamWriter(capture_grant)
         return proc
 
     client = AgyCliClient(cfg, long_memory=long_mem, subprocess_factory=fake_spawn)
@@ -236,7 +254,7 @@ async def test_agy_client_warm_session_rotation_and_oneshot_fallback(tmp_path: P
         assert len(spawned) == 1
         assert "--input-format" in spawned[0][0]
         assert re.search(r"tmp_media[\\/][0-9a-f]{32}[\\/]img_1", warm1._writes[0]["message"]["content"])
-        assert "--model=gemini-4-neon-low" in spawned[0][0]
+        assert "--model=gemini-helium-low" in spawned[0][0]
         assert "--settings" not in spawned[0][0]
         assert "--effort" not in spawned[0][0]  # model already has -low suffix
         # Staged images must be cleaned up
@@ -250,6 +268,8 @@ async def test_agy_client_warm_session_rotation_and_oneshot_fallback(tmp_path: P
         )
         assert reply2 == "第二轮回复"
         assert len(spawned) == 1
+        assert len(grants[0]) == 1 and Path(grants[0][0]).name.startswith("img_1.")
+        assert grants[1] == []
         rec = long_mem.get_agy_session("10001", "private:20001")
         assert rec is not None and rec.turn_count == 2
 
@@ -341,6 +361,116 @@ class _StubAgy:
     async def reset_session(self, account_id: str, chat_key: str) -> bool:
         self.reset_calls.append((account_id, chat_key))
         return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", ["line", "bytes", "events", "text"])
+@pytest.mark.parametrize("pool_size", [0, 1])
+async def test_agy_stream_limit_discards_process_and_worker_recovers(tmp_path, monkeypatch, budget, pool_size):
+    from qq_voice_bridge import agy_client
+
+    cfg = BridgeConfig(
+        agy_enabled=True, agy_private_enabled=True, agy_bin_path="fake-agy",
+        agy_warm_pool_size=pool_size, agy_sandbox_dir=tmp_path / "sandbox",
+        allowed_private_qq=frozenset({"20001"}), settings_file=tmp_path / "settings.json",
+        memory_file=tmp_path / "memory.json", long_memory_file=tmp_path / "memory.db",
+    )
+    result = {"event": "result", "result": {"status": "SUCCESS", "response": "Recovered"}}
+    delta = {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "abc"}}
+    fields = {
+        "line": ("MAX_AGY_LINE_BYTES", 128, [b" " * 129]),
+        "bytes": ("MAX_AGY_TURN_BYTES", 200, [b" " * 101] * 2),
+        "events": ("MAX_AGY_TURN_EVENTS", 2, [b"{}\n"] * 3),
+        "text": ("MAX_AGY_TEXT_DELTA_CHARS", 5, [(json.dumps(delta) + "\n").encode()] * 2),
+    }
+    limit_name, limit, lines = fields[budget]
+    monkeypatch.setattr(agy_client, limit_name, limit)
+    bad_proc = _FakeWarmProc([])
+    def write_bad_output(_):
+        for line in lines:
+            bad_proc._queue.put_nowait(line)
+
+    bad_proc.stdin = _FakeStreamWriter(write_bad_output)
+    good_proc = _FakeWarmProc([result])
+    processes = iter([bad_proc, good_proc])
+
+    async def spawn(*args, **kwargs):
+        return next(processes)
+
+    transport = _StubTransport()
+    agy = AgyCliClient(cfg, subprocess_factory=spawn)
+    worker = BridgeWorker(
+        cfg, AccountSettingsStore(cfg.settings_file), _StubCloudLLM(), _StubTTS(), transport,
+        agy_client=agy,
+    )
+
+    async def send(message_id):
+        await worker.process_one(CommandTask(
+            request_id=message_id, account_id="10001", connection_id="conn-1", chat_type="private",
+            target_id="20001", sender_id="20001", message_id=message_id, command="chat", argument="Hello",
+        ))
+
+    try:
+        await send("m1")
+        assert bad_proc.returncode is not None
+        assert not agy._warm_pool
+        assert transport.sent[-1][2] == "云端回复"
+        assert not good_proc._writes
+        await send("m2")
+        assert transport.sent[-1][2] == "Recovered"
+    finally:
+        await agy.close()
+        worker.long_memory.close()
+
+
+def test_attachment_write_failure_removes_partial_turn(tmp_path, monkeypatch):
+    sandbox = ensure_agy_sandbox(tmp_path / "sandbox")
+    client = AgyCliClient(BridgeConfig(agy_sandbox_dir=sandbox))
+    image = ImageAttachment(
+        mime_type="image/png",
+        data_b64=base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode("ascii"),
+    )
+    write_bytes = Path.write_bytes
+
+    def partial_write(path, raw):
+        if path.stem == "img_2":
+            write_bytes(path, raw[:2])
+            raise OSError("synthetic write failure")
+        return write_bytes(path, raw)
+
+    monkeypatch.setattr(Path, "write_bytes", partial_write)
+    with pytest.raises(AgyError, match="stage agy attachments"):
+        client._stage_turn_images(sandbox, [image, image])
+    assert list((sandbox / "tmp_media").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_agy_retry_shares_turn_event_budget(tmp_path, monkeypatch):
+    from qq_voice_bridge import agy_client
+
+    monkeypatch.setattr(agy_client, "MAX_AGY_TURN_EVENTS", 2)
+    warm = _FakeWarmProc([])
+    retry = _FakeWarmProc([{"event": "result", "response": "retry"}])
+
+    def warm_output(_):
+        warm._queue.put_nowait(b"{}\n")
+        warm._queue.put_nowait(b'{"event":"error"}\n')
+
+    warm.stdin = _FakeStreamWriter(warm_output)
+    processes = iter([warm, retry])
+
+    async def spawn(*args, **kwargs):
+        return next(processes)
+
+    cfg = BridgeConfig(agy_bin_path="fake", agy_sandbox_dir=tmp_path, agy_warm_pool_size=1)
+    client = AgyCliClient(cfg, subprocess_factory=spawn)
+    try:
+        with pytest.raises(agy_client.AgyOutputLimitError, match="event limit"):
+            await client.generate_reply_with_sticker("Hello", account_id="1", chat_key="private:2")
+        assert warm.returncode is not None and retry.returncode is not None
+        assert not client._warm_pool
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -504,7 +634,7 @@ async def test_admin_long_memory_endpoints(tmp_path: Path) -> None:
             r_status = await client.get("/api/status", headers=headers)
             assert r_status.status == 200
             status_body = await r_status.json()
-            assert status_body["agy_model"] == "gemini-4-neon-low"
+            assert status_body["agy_model"] == "gemini-helium-low"
             assert "long_memory_summary" in status_body
             assert status_body["group_policy_defaults"]["llm_route"] == "default"
             assert status_body["group_policy_defaults"]["long_memory_enabled"] is False
@@ -544,7 +674,7 @@ def test_sandbox_roots_boundary_and_stale_cleanup(tmp_path: Path, monkeypatch) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [ValueError(), asyncio.LimitOverrunError("limit", 1), OSError()])
+@pytest.mark.parametrize("error", [OSError()])
 async def test_stream_failure_retries_over_stdin(tmp_path: Path, error: Exception) -> None:
     cfg = BridgeConfig(agy_bin_path="fake", agy_sandbox_dir=tmp_path, agy_warm_pool_size=1)
     warm = _FakeWarmProc([{}])

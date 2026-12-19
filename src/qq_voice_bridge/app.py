@@ -259,7 +259,7 @@ class BridgeApplication:
                 self._ws_client.get_group_msg_history if self._ws_client is not None else None
             ),
             fetch_forward_msg=(
-                self._ws_client.get_forward_msg if self._ws_client is not None else None
+                self._ws_client.get_forward_record if self._ws_client is not None else None
             ),
         )
         self._digest.handler = self._handler

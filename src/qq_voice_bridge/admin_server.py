@@ -4,8 +4,10 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import re
+from collections import OrderedDict
 from dataclasses import asdict
 from dataclasses import replace
 from pathlib import Path
@@ -59,6 +61,9 @@ _DIAGNOSTICS_READ_TIMEOUT_SECONDS = 2
 _JSON_READ_TIMEOUT_SECONDS = 5
 _UPLOAD_READ_TIMEOUT_SECONDS = 60
 _UPLOAD_SAVE_TIMEOUT_SECONDS = 30
+_AUTH_FAILURE_WINDOW = 60
+_AUTH_FAILURE_LIMIT = 12
+_MAX_AUTH_FAILURE_SOURCES = 1024
 
 _APP_ICON = """<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
 <rect width="64" height="64" rx="14" fill="#5346A8"/>
@@ -170,6 +175,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         self._demo_messages = demo_messages
         self._allowed_hosts = {"127.0.0.1", "localhost", "::1", *config.admin_allowed_hosts}
         self._upload_slots = asyncio.Semaphore(2)
+        self._auth_failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self._app = self._build_app()
@@ -229,7 +235,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             if isinstance(exc, web.HTTPException) and exc.status < 500:
                 raise
             request_id = uuid4().hex
-            logger.exception("Admin request failed: method=%s request_id=%s", request.method, request_id)
+            logger.error(
+                "Admin request failed stage=handler status=500 error=%s request_id=%s",
+                type(exc).__name__, request_id,
+            )
             return web.json_response(
                 {"code": "internal_error", "error": "服务器处理请求失败。", "request_id": request_id},
                 status=500,
@@ -296,6 +305,22 @@ class AdminServer(SettingsHandlers, StickerHandlers):
                 status=403,
             )
 
+        # Fixed windows stay in expiry order. Only the socket peer is trusted.
+        source = request.remote or ""
+        now = monotonic()
+        failures = self._auth_failures
+        while failures and next(iter(failures.values()))[0] <= now:
+            failures.popitem(last=False)
+        expires, count = failures.get(source, (now + _AUTH_FAILURE_WINDOW, 0))
+        if source not in failures and len(failures) >= _MAX_AUTH_FAILURE_SOURCES:
+            expires, count = next(iter(failures.values()))[0], _AUTH_FAILURE_LIMIT
+        if count >= _AUTH_FAILURE_LIMIT:
+            return web.json_response(
+                {"error": "认证失败次数过多，请稍后再试。"},
+                status=429,
+                headers={"Retry-After": str(math.ceil(expires - now))},
+            )
+
         provided = ""
         auth_header = request.headers.get("Authorization", "")
         if auth_header.lower().startswith("bearer "):
@@ -308,6 +333,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         except UnicodeEncodeError:
             matches = False
         if not matches:
+            failures[source] = expires, count + 1
             return web.json_response({"error": "管理凭据无效。"}, status=401)
         return None
 

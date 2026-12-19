@@ -13,6 +13,7 @@ CommandName = Literal[
     "say",
     "ask",
     "draw",
+    "forward_notice",
     "clear",
     "poke",
     "summary",

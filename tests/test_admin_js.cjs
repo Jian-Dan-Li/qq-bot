@@ -106,6 +106,12 @@ async function testAuthenticationLifecycle() {
   tokenInput.value = "token-A";
   getNode("rememberDevice").checked = true;
   tokenInput.listeners.input();
+  const limitedLogin = run("loadStatus(true)");
+  requests.shift().resolve({ ok: false, status: 429 });
+  await limitedLogin;
+  assert.equal(run("authenticated"), false);
+  assert.equal(tokenInput.value, "token-A");
+
   const login = run("loadStatus(true)");
   requests.shift().resolve({ ok: true, status: 200, json: async () => ({}) });
   await login;
@@ -657,8 +663,8 @@ async function testAgyModelHotSwitchAndCircuit() {
       llm_provider: "gemini",
       llm_model: "gemini-2.5-flash",
       agy_enabled: true,
-      agy_model: "gemini-4-neon-low",
-      agy_model_default: "gemini-4-neon-low",
+      agy_model: "gemini-helium-low",
+      agy_model_default: "gemini-helium-low",
       agy_model_override: "",
       agy_circuit: { open: true, remaining_sec: 120, consecutive_failures: 1, reason: "rate_limited" },
       worker: { busy: false, pending: 0, max_pending: 8 },
@@ -697,25 +703,25 @@ async function testAgyModelHotSwitchAndCircuit() {
   requests.shift();
 
   // Switch model via preset select and click save
-  getNode("agyModelPreset").value = "gemini-4-hydrogen-medium";
+  getNode("agyModelPreset").value = "gemini-helium-medium";
   getNode("agyModelPreset").listeners.change();
-  assert.equal(getNode("agyModelCustom").value, "gemini-4-hydrogen-medium");
+  assert.equal(getNode("agyModelCustom").value, "gemini-helium-medium");
   const savePromise = getNode("agyModelSaveBtn").listeners.click();
   const modelReq = requests.shift();
   assert.equal(modelReq.url, "/api/agy/model");
-  assert.deepEqual(JSON.parse(modelReq.options.body), { model: "gemini-4-hydrogen-medium" });
+  assert.deepEqual(JSON.parse(modelReq.options.body), { model: "gemini-helium-medium" });
   modelReq.resolve({
     ok: true,
     status: 200,
     json: async () => ({
-      agy_model: "gemini-4-hydrogen-medium",
-      agy_model_override: "gemini-4-hydrogen-medium",
-      agy_model_default: "gemini-4-neon-low",
+      agy_model: "gemini-helium-medium",
+      agy_model_override: "gemini-helium-medium",
+      agy_model_default: "gemini-helium-low",
       agy_circuit: { open: false, remaining_sec: 0, consecutive_failures: 0, reason: "" },
     }),
   });
   await savePromise;
-  assert.match(getNode("agyModelMsg").textContent, /gemini-4-hydrogen-medium/);
+  assert.match(getNode("agyModelMsg").textContent, /gemini-helium-medium/);
   assert.equal(getNode("agyCircuitResetBtn").disabled, true);
 
   // Logout clears AGY panel & hint text cleanly

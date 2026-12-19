@@ -29,7 +29,7 @@ from ._llm_prompts import (
     sanitize_error_detail,
     sanitize_spoken_text,
 )
-from .config import BridgeConfig
+from .config import DEFAULT_AGY_MODEL, BridgeConfig
 from .long_memory import (
     LongTermMemoryStore,
     build_fallback_handoff_summary,
@@ -52,6 +52,10 @@ _RATE_LIMIT_RE = re.compile(
 DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 180.0
 DEFAULT_FAILURE_THRESHOLD = 3
 DEFAULT_FAILURE_COOLDOWN_SEC = 60.0
+MAX_AGY_LINE_BYTES = 2 * 1024 * 1024
+MAX_AGY_TURN_BYTES = 8 * 1024 * 1024
+MAX_AGY_TURN_EVENTS = 4096
+MAX_AGY_TEXT_DELTA_CHARS = 256 * 1024
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _LOCAL_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\[^\s'\",;)}\]]+|(?<![A-Za-z0-9:/])/(?:home|root|Users|etc|var|tmp|opt|usr|mnt|srv)/[^\s'\",;)}\]]+)"
@@ -89,6 +93,7 @@ except ValueError:
     MAX_WEB_SEARCHES = 2
 MEDIA_ROOT_RAW = os.environ.get("QQ_BOT_AGY_MEDIA_ROOT", "").strip()
 MEDIA_ROOT = os.path.normcase(os.path.normpath(MEDIA_ROOT_RAW))
+MEDIA_ALLOWLIST_RAW = os.environ.get("QQ_BOT_AGY_MEDIA_ALLOWLIST", "").strip()
 SEARCH_BUDGET_RAW = os.environ.get("QQ_BOT_AGY_SEARCH_BUDGET_FILE", "").strip()
 ALLOWED_IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 READ_TOOLS = {"view_file", "read_file"}
@@ -174,7 +179,7 @@ def decide(payload: dict) -> dict:
             return _deny("Per-turn web search limit reached. Do NOT call any more tools; reply directly in plain chat text.")
         return {"decision": "allow"}
 
-    if tool_name in READ_TOOLS and os.path.isabs(MEDIA_ROOT_RAW):
+    if tool_name in READ_TOOLS and os.path.isabs(MEDIA_ROOT_RAW) and os.path.isabs(MEDIA_ALLOWLIST_RAW):
         args = _extract_args(payload)
         paths = [args[key] for key in PATH_KEYS if key in args]
         if len(paths) != 1 or not isinstance(paths[0], str):
@@ -186,11 +191,18 @@ def decide(payload: dict) -> dict:
         normalized = os.path.normcase(os.path.normpath(raw_path))
         if normalized == MEDIA_ROOT or os.path.commonpath([MEDIA_ROOT, normalized]) != MEDIA_ROOT:
             return _deny("Outside media directory. Do NOT retry tools; reply directly in plain chat text.")
+        with Path(MEDIA_ALLOWLIST_RAW).open("rb") as handle:
+            raw = handle.read(65537)
+        if len(raw) > 65536:
+            return _deny("Attachment allowlist exceeds its size limit.")
+        allowed = json.loads(raw)
+        if not isinstance(allowed, list) or normalized not in allowed:
+            return _deny("File access restricted to current chat image attachments only.")
         path = Path(raw_path)
         if ".." in path.parts or path.is_symlink():
             return _deny("Invalid media path. Do NOT retry tools; reply directly in plain chat text.")
         target = path.resolve(strict=True)
-        if (target.is_relative_to(Path(MEDIA_ROOT_RAW)) and target.suffix.lower() in ALLOWED_IMG_EXTS
+        if (os.path.normcase(str(target)) == normalized and target.suffix.lower() in ALLOWED_IMG_EXTS
                 and stat.S_ISREG(target.stat().st_mode)):
             return {"decision": "allow"}
         return _deny("File access restricted to current chat image attachments only. Do NOT retry tools; reply directly in plain chat text.")
@@ -240,6 +252,10 @@ class AgyError(RuntimeError):
 
 class AgyCircuitOpenError(AgyError):
     """Raised when the Antigravity circuit breaker is temporarily open."""
+
+
+class AgyOutputLimitError(AgyError):
+    """The process exceeded its stream budget and must be discarded."""
 
 
 def _is_rate_limit_error(message: str) -> bool:
@@ -420,12 +436,20 @@ def _extract_event_text(event: dict[str, Any]) -> tuple[str | None, str | None, 
 
 
 @dataclass
+class _TurnStreamBudget:
+    bytes_read: int = 0
+    events_read: int = 0
+    delta_chars: int = 0
+
+
+@dataclass
 class _WarmEntry:
     session_key: str
     proc: asyncio.subprocess.Process
     conversation_id: str
     config_sig: str
     last_used: float = field(default_factory=time.monotonic)
+    media_allowlist: Path | None = None
     stderr_tail: bytearray = field(default_factory=bytearray)
     stderr_task: asyncio.Task[None] | None = None
 
@@ -482,7 +506,7 @@ class AgyCliClient:
         self._active_turns: dict[str, asyncio.Event] = {}
 
     def active_model(self) -> str:
-        default_model = self._config.agy_model.strip() or "gemini-4-neon-low"
+        default_model = self._config.agy_model.strip() or DEFAULT_AGY_MODEL
         if self._settings is not None and hasattr(self._settings, "get_agy_model"):
             resolved = str(self._settings.get_agy_model(default_model) or "").strip()
             if resolved:
@@ -698,28 +722,29 @@ class AgyCliClient:
             return []
         max_bytes = max(1, int(self._config.vision_max_bytes))
         turn_dir = sandbox_root / "tmp_media" / uuid.uuid4().hex
-        turn_dir.mkdir(parents=True)
         staged: list[Path] = []
-        for idx, img in enumerate(images, start=1):
-            try:
-                raw_bytes = base64.b64decode(img.data_b64, validate=False)
-            except Exception:
-                continue
-            if not raw_bytes or len(raw_bytes) > max_bytes:
-                continue
-            ext = detect_image_extension(raw_bytes)
-            if not ext:
-                continue
-            if not ext.startswith("."):
-                ext = f".{ext}"
-            target = turn_dir / f"img_{idx}{ext}"
-            target.write_bytes(raw_bytes)
-            staged.append(target)
-        if not staged:
-            try:
+        try:
+            turn_dir.mkdir()
+            for idx, img in enumerate(images, start=1):
+                try:
+                    raw_bytes = base64.b64decode(img.data_b64, validate=False)
+                except (ValueError, TypeError):
+                    continue
+                if not raw_bytes or len(raw_bytes) > max_bytes:
+                    continue
+                ext = detect_image_extension(raw_bytes)
+                if not ext:
+                    continue
+                if not ext.startswith("."):
+                    ext = f".{ext}"
+                target = turn_dir / f"img_{idx}{ext}"
+                staged.append(target)
+                target.write_bytes(raw_bytes)
+            if not staged:
                 turn_dir.rmdir()
-            except OSError:
-                pass
+        except OSError:
+            self._cleanup_staged_images(staged)
+            raise AgyError("Unable to stage agy attachments.") from None
         return staged
 
     @staticmethod
@@ -747,34 +772,49 @@ class AgyCliClient:
         env = build_agy_subprocess_env(
             sandbox_dir=sandbox_root, allow_web_search=self._config.agy_allow_web_search,
         )
+        media_allowlist = sandbox_root / "tmp_media" / f".read-{uuid.uuid4().hex}.json"
+        env["QQ_BOT_AGY_MEDIA_ALLOWLIST"] = str(media_allowlist)
         try:
             proc = await self._spawn(
                 binary, *args, cwd=str(sandbox_root), env=env,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=2 * 1024 * 1024,
+                stderr=asyncio.subprocess.PIPE, limit=MAX_AGY_LINE_BYTES,
             )
         except (ValueError, OSError) as exc:
             raise AgyError("Unable to start agy.") from exc
-        entry = _WarmEntry(session_key, proc, conversation_id or "", config_sig, self._clock())
+        entry = _WarmEntry(
+            session_key, proc, conversation_id or "", config_sig, self._clock(),
+            media_allowlist=media_allowlist,
+        )
         entry.stderr_task = asyncio.create_task(entry.drain_stderr())
         return entry
 
     async def _exchange(
         self, entry: _WarmEntry, prompt_text: str, timeout_sec: float, *, oneshot: bool,
+        staged_images: Sequence[Path] = (),
+        stream_budget: _TurnStreamBudget | None = None,
     ) -> tuple[str, str]:
         proc = entry.proc
         assert proc.stdin is not None and proc.stdout is not None
         payload = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False)
         resolved_conv = entry.conversation_id
         text_deltas: list[str] = []
+        budget = stream_budget if stream_budget is not None else _TurnStreamBudget()
+        allowlist = entry.media_allowlist if staged_images else None
         try:
+            if allowlist is not None:
+                with allowlist.open("x", encoding="utf-8") as handle:
+                    json.dump([os.path.normcase(str(path.resolve())) for path in staged_images], handle)
             async with asyncio.timeout(timeout_sec):
                 proc.stdin.write((payload + "\n").encode("utf-8"))
                 await proc.stdin.drain()
                 if oneshot:
                     proc.stdin.close()
                 while True:
-                    raw_line = await proc.stdout.readline()
+                    try:
+                        raw_line = await proc.stdout.readline()
+                    except (ValueError, asyncio.LimitOverrunError):
+                        raise AgyOutputLimitError("agy stream line exceeds byte limit.") from None
                     if not raw_line:
                         if oneshot and text_deltas and await proc.wait() == 0:
                             merged = "".join(text_deltas).strip()
@@ -784,12 +824,18 @@ class AgyCliClient:
                             await asyncio.wait({entry.stderr_task}, timeout=0.5)
                         detail = entry.stderr_tail.decode("utf-8", errors="replace")
                         raise AgyError(f"agy closed unexpectedly (rc={proc.returncode}): {detail or 'eof'}")
+                    budget.bytes_read += len(raw_line)
+                    if len(raw_line) > MAX_AGY_LINE_BYTES or budget.bytes_read > MAX_AGY_TURN_BYTES:
+                        raise AgyOutputLimitError("agy stream exceeds byte limit.")
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
+                    budget.events_read += 1
+                    if budget.events_read > MAX_AGY_TURN_EVENTS:
+                        raise AgyOutputLimitError("agy stream exceeds event limit.")
                     try:
                         obj = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(obj, dict):
                         continue
@@ -799,8 +845,12 @@ class AgyCliClient:
                             raw_cid = su.get("conversation_id")
                             if isinstance(raw_cid, str) and _SAFE_CONV_ID_RE.fullmatch(raw_cid.strip()):
                                 resolved_conv = raw_cid.strip()
-                            if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
-                                text_deltas.append(su["text_delta"])
+                            delta = su.get("text_delta")
+                            if su.get("step_type") == "agent_response" and isinstance(delta, str):
+                                budget.delta_chars += len(delta)
+                                if budget.delta_chars > MAX_AGY_TEXT_DELTA_CHARS:
+                                    raise AgyOutputLimitError("agy stream exceeds text delta limit.")
+                                text_deltas.append(delta)
                         continue
                     cid, result_text, status = _extract_event_text(obj)
                     if cid and _SAFE_CONV_ID_RE.fullmatch(cid):
@@ -818,12 +868,24 @@ class AgyCliClient:
                         return final_text, resolved_conv
         except TimeoutError:
             raise
-        except (ValueError, asyncio.LimitOverrunError, OSError) as exc:
-            raise AgyError("Failed to exchange stream-json with agy.") from exc
+        except (ValueError, OSError):
+            raise AgyError("Failed to exchange stream-json with agy.") from None
+        finally:
+            if allowlist is not None:
+                already_failed = sys.exc_info()[0] is not None
+                try:
+                    allowlist.unlink(missing_ok=True)
+                except OSError:
+                    # An entry that cannot revoke its grant must never be reused.
+                    if not already_failed:
+                        raise AgyError("Unable to revoke agy attachment access.") from None
+                    logger.warning("Unable to remove agy attachment allowlist.")
 
     async def _run_warm_turn(
         self, session_key: str, prompt_text: str, *, conversation_id: str | None,
         sandbox_root: Path, binary: str, model: str, effort: str, timeout_sec: float,
+        staged_images: Sequence[Path] = (),
+        stream_budget: _TurnStreamBudget | None = None,
     ) -> tuple[str, str]:
         config_sig = f"{binary}|{model}|{effort}|{int(self._config.agy_allow_web_search)}"
         async with self._pool_lock:
@@ -848,7 +910,10 @@ class AgyCliClient:
                 )
                 self._warm_pool[session_key] = entry
         try:
-            return await self._exchange(entry, prompt_text, timeout_sec, oneshot=False)
+            return await self._exchange(
+                entry, prompt_text, timeout_sec, oneshot=False,
+                staged_images=staged_images, stream_budget=stream_budget,
+            )
         except BaseException:
             async with self._pool_lock:
                 if self._warm_pool.get(session_key) is entry:
@@ -858,13 +923,18 @@ class AgyCliClient:
     async def _run_oneshot_turn(
         self, prompt_text: str, *, conversation_id: str | None,
         sandbox_root: Path, binary: str, model: str, effort: str, timeout_sec: float,
+        staged_images: Sequence[Path] = (),
+        stream_budget: _TurnStreamBudget | None = None,
     ) -> tuple[str, str]:
         entry = await self._start_entry(
             "", "", conversation_id=conversation_id, sandbox_root=sandbox_root,
             binary=binary, model=model, effort=effort,
         )
         try:
-            return await self._exchange(entry, prompt_text, timeout_sec, oneshot=True)
+            return await self._exchange(
+                entry, prompt_text, timeout_sec, oneshot=True,
+                staged_images=staged_images, stream_budget=stream_budget,
+            )
         finally:
             await self._stop_entry(entry)
 
@@ -1020,6 +1090,7 @@ class AgyCliClient:
                         handoff_summary=active_handoff if is_fresh else "",
                     )
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
+                    stream_budget = _TurnStreamBudget()
                     use_warm = self._config.agy_warm_pool_size > 0
                     raw_reply = ""
                     new_conv_id = conv_id or ""
@@ -1034,7 +1105,11 @@ class AgyCliClient:
                                 model=model,
                                 effort=effort,
                                 timeout_sec=timeout_sec,
+                                staged_images=staged_images,
+                                stream_budget=stream_budget,
                             )
+                        except AgyOutputLimitError:
+                            raise
                         except AgyError as exc:
                             if invalidated.is_set():
                                 raise AgyError("Session was reset.") from exc
@@ -1051,6 +1126,8 @@ class AgyCliClient:
                                 model=model,
                                 effort=effort,
                                 timeout_sec=timeout_sec,
+                                staged_images=staged_images,
+                                stream_budget=stream_budget,
                             )
                     else:
                         raw_reply, new_conv_id = await self._run_oneshot_turn(
@@ -1061,6 +1138,8 @@ class AgyCliClient:
                             model=model,
                             effort=effort,
                             timeout_sec=timeout_sec,
+                            staged_images=staged_images,
+                            stream_budget=stream_budget,
                         )
 
                     if invalidated.is_set():

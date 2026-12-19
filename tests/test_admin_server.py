@@ -944,7 +944,38 @@ async def test_internal_failures_return_a_correlatable_redacted_error(
             assert body["request_id"] in caplog.text
             ids.add(body["request_id"])
         assert len(ids) == len(responses)
-        assert detail in caplog.text
+        assert detail not in caplog.text
+        assert f"stage=handler status=500 error={error_type.__name__}" in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_limit_uses_peer_and_allows_valid_login(admin_parts, monkeypatch):
+    from types import SimpleNamespace
+
+    admin, _, _ = admin_parts
+    now = [100.0]
+    monkeypatch.setattr(admin_server, "monotonic", lambda: now[0])
+    monkeypatch.setattr(admin_server, "_AUTH_FAILURE_LIMIT", 2)
+    monkeypatch.setattr(admin_server, "_MAX_AUTH_FAILURE_SOURCES", 2)
+    async with TestClient(TestServer(admin.app)) as client:
+        assert (await client.get("/api/status", headers=AUTH)).status == 200
+        for address in ("192.0.2.1", "192.0.2.2"):
+            response = await client.get("/api/status", headers={"X-Forwarded-For": address})
+            assert response.status == 401
+        response = await client.get("/api/status", headers={"X-Forwarded-For": "192.0.2.3"})
+        assert response.status == 429
+        assert int(response.headers["Retry-After"]) > 0
+        assert (await client.get("/api/status", headers=AUTH)).status == 429
+        other = SimpleNamespace(remote="192.0.2.9", headers=AUTH)
+        assert admin._check_auth(other) is None
+        assert admin._check_auth(SimpleNamespace(remote=other.remote, headers={})).status == 401
+        assert admin._check_auth(SimpleNamespace(remote="192.0.2.10", headers={})).status == 429
+        assert len(admin._auth_failures) == 2
+        now[0] += admin_server._AUTH_FAILURE_WINDOW
+        assert (await client.get("/api/status", headers=AUTH)).status == 200
+        assert (await client.get("/api/status")).status == 401
+        assert len(admin._auth_failures) == 1
 
 
 @pytest.mark.parametrize("asset", ["admin.html", *(name for _, name in admin_server._ADMIN_ASSET_FILES.values())])

@@ -625,21 +625,25 @@ def _render_forward_content(content: Any) -> tuple[str, list[str], list[dict[str
     return joined, nested_ids, inline_nodes
 
 
-FetchForwardCallback = Callable[[str], Awaitable[list[dict[str, Any]]]]
+FetchForwardCallback = Callable[[str], Awaitable[dict[str, Any] | list[Any] | None]]
+FORWARD_UNAVAILABLE = "（无法确认转发记录属于当前会话，已跳过展开。）"
 
 
 async def resolve_forward_context(
     forward_ids: Sequence[str],
     fetch_forward: FetchForwardCallback | None,
     *,
+    owns_record: Callable[[dict[str, Any]], bool],
     max_depth: int = MAX_FORWARD_DEPTH,
     max_items: int = MAX_FORWARD_ITEMS,
     max_chars: int = MAX_FORWARD_CHARS,
     max_lookups: int = MAX_FORWARD_LOOKUPS,
 ) -> str:
     """Resolve OneBot forward IDs into a bounded, readable context snippet."""
-    if not forward_ids or fetch_forward is None:
+    if not forward_ids:
         return ""
+    if fetch_forward is None:
+        return FORWARD_UNAVAILABLE
 
     lines: list[str] = []
     total_chars = 0
@@ -647,6 +651,19 @@ async def resolve_forward_context(
     seen_ids: set[str] = set()
     rpc_calls = 0
     visited_nodes = 0
+
+    async def _fetch_visible_nodes(fid: str) -> list[dict[str, Any]]:
+        try:
+            record = await fetch_forward(fid)
+        except Exception as exc:
+            logger.debug("OneBot forward lookup failed (%s).", type(exc).__name__)
+            return []
+        if not isinstance(record, dict) or not owns_record(record):
+            return []
+        nodes = record.get("messages")
+        if not isinstance(nodes, list):
+            nodes = record.get("message")
+        return nodes if isinstance(nodes, list) else []
 
     def _append_line(line: str) -> bool:
         nonlocal total_chars, truncated
@@ -695,13 +712,11 @@ async def resolve_forward_context(
                         continue
                     seen_ids.add(nested_fid)
                     rpc_calls += 1
-                    try:
-                        child_nodes = await fetch_forward(nested_fid)
-                    except Exception:
-                        logger.debug("Nested get_forward_msg(%s) failed", nested_fid[:32])
-                        continue
+                    child_nodes = await _fetch_visible_nodes(nested_fid)
                     if child_nodes:
                         await _walk_nodes(child_nodes, depth + 1)
+                    else:
+                        _append_line(FORWARD_UNAVAILABLE)
 
     for raw_fid in forward_ids:
         fid = sanitize_forward_id(raw_fid)
@@ -709,16 +724,16 @@ async def resolve_forward_context(
             continue
         seen_ids.add(fid)
         rpc_calls += 1
-        try:
-            nodes = await fetch_forward(fid)
-        except Exception:
-            logger.debug("get_forward_msg(%s) failed", fid[:32])
-            continue
+        nodes = await _fetch_visible_nodes(fid)
         if nodes:
             await _walk_nodes(nodes, 1)
+        else:
+            _append_line(FORWARD_UNAVAILABLE)
 
     if not lines:
         return ""
+    if all(line == FORWARD_UNAVAILABLE for line in lines):
+        return FORWARD_UNAVAILABLE
     body = "\n".join(lines)
     if truncated:
         body += "\n…（其余转发记录已省略）"

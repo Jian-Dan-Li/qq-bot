@@ -6,11 +6,14 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import httpx
 from aiohttp.test_utils import TestClient, TestServer
 
 from conftest import FakeLLM, FakeTransport, FakeTTS, _cfg, _task
 from qq_voice_bridge._bilibili import BILIBILI_CONTEXT_HEADER, BilibiliVideoSummary, is_allowed_cover_url
-from qq_voice_bridge._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenClient, ImageGenError
+from qq_voice_bridge._image_gen import (
+    MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenClient, ImageGenError, ImageGenRefundableError,
+)
 from qq_voice_bridge.admin_server import AdminServer
 from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
@@ -106,6 +109,24 @@ async def test_bilibili_routing_and_vision(bridge, message, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unverified_forward_only_sends_a_notice_without_using_a_model(bridge):
+    from qq_voice_bridge._rich_message import FORWARD_UNAVAILABLE
+
+    lookup = AsyncMock(return_value={"messages": [{"message": "unverified"}]})
+    handler = MessageHandler(
+        bridge._config, bridge.enqueue, settings=bridge._settings, fetch_forward_msg=lookup,
+    )
+    event = {
+        "post_type": "message", "message_type": "private", "user_id": 20002,
+        "message": [{"type": "forward", "data": {"id": "forward-test"}}],
+    }
+    assert await handler.handle_event(event, bridge._transport.session_state)
+    await bridge.process_one(bridge._queue.popleft())
+    assert bridge._transport.sent_texts == [("private", "20002", FORWARD_UNAVAILABLE)]
+    assert not bridge._llm.calls
+
+
+@pytest.mark.asyncio
 async def test_draw_routing(bridge, message):
     settings = bridge._settings
     upstream = bridge._image_gen.generate_bytes
@@ -161,12 +182,14 @@ async def test_draw_limits_and_single_flight(bridge, message):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["upstream", "send", "timeout", "uncertain", "cancel", "revoked"]
+    "failure", ["preflight", "upstream", "send", "timeout", "uncertain", "cancel", "revoked"]
 )
 async def test_draw_rollback_and_cleanup(bridge, message, failure):
     bridge._settings.set_media_tools({"image_gen_enabled": True})
     client = bridge._image_gen
-    if failure == "upstream":
+    if failure == "preflight":
+        client.generate_bytes.side_effect = ImageGenRefundableError("private-test-key")
+    elif failure == "upstream":
         client.generate_bytes.side_effect = ImageGenError("private-test-key")
     elif failure == "revoked":
         async def revoke(prompt):
@@ -188,16 +211,16 @@ async def test_draw_rollback_and_cleanup(bridge, message, failure):
         assert await message("/draw 山", group=True)
     quota = bridge.image_gen_quota_snapshot()
     assert quota["in_flight"] == 0
-    generated = failure != "upstream"
-    if generated:
-        # Generation succeeded and is billable: later delivery failures keep quota.
+    kept = failure != "preflight"
+    if kept:
+        # An upstream attempt may be billable even when no file is delivered.
         assert quota["global_used"] == 1
         assert quota["group_used"] == {"88": 1}
     else:
-        # Upstream generation failed: quota and cooldown roll back normally.
+        # A preflight failure releases both daily reservations and cooldown.
         assert quota["global_used"] == 0 and not quota["group_used"]
     retained = failure in {"cancel", "uncertain"}
-    if failure == "upstream":
+    if failure in {"preflight", "upstream"}:
         client.cleanup_file.assert_not_called()
     elif retained:
         # Uncertain/cancelled delivery keeps the file for TTL cleanup.
@@ -207,11 +230,60 @@ async def test_draw_rollback_and_cleanup(bridge, message, failure):
     else:
         client.cleanup_file.assert_called_once()
         assert not list(bridge._config.outbox_dir.iterdir())
-    if failure in {"upstream", "revoked"}:
+    if failure in {"preflight", "upstream", "revoked"}:
         bridge._transport.send_image.assert_not_awaited()
     if failure == "uncertain":
         assert "未确认" in bridge._transport.sent_texts[-1][2]
     assert "private-test-key" not in str((bridge._transport.sent_texts, bridge.recent_logs()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["preflight", "auth", "connect", "timeout", "invalid-image", "disk", "server-error"],
+)
+async def test_draw_refunds_only_demonstrably_unbilled_attempts(bridge, message, monkeypatch, failure):
+    bridge._settings.set_media_tools({"image_gen_enabled": True, "image_gen_scope": "group_opt_in"})
+    bridge._settings.set_group_policy("88", {"image_gen_enabled": True})
+    calls = 0
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        if failure == "connect":
+            raise httpx.ConnectTimeout("synthetic connection timeout")
+        if failure == "timeout":
+            raise httpx.ReadTimeout("synthetic timeout")
+        if failure == "auth":
+            return httpx.Response(401)
+        if failure == "server-error":
+            return httpx.Response(502)
+        return httpx.Response(200, json={
+            "data": [{"b64_json": "invalid!" if failure == "invalid-image" else "iVBORw0KGgoAAA=="}],
+        })
+
+    def reject_write(*args):
+        raise OSError("synthetic disk failure")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        image_gen = ImageGenClient(
+            api_key="" if failure == "preflight" else "test-key",
+            model="test", http_client=http, outbox_dir=bridge._config.outbox_dir,
+        )
+        bridge._image_gen = image_gen
+        if failure == "disk":
+            monkeypatch.setattr(type(bridge._config.outbox_dir), "write_bytes", reject_write)
+        assert await message("/draw test", group=True, owner=False)
+        quota = bridge.image_gen_quota_snapshot()
+        refunded = failure in {"preflight", "auth", "connect"}
+        assert quota["global_used"] == (0 if refunded else 1)
+        assert quota["group_used"] == ({} if refunded else {"88": 1})
+        assert quota["in_flight"] == 0
+        assert calls == (0 if failure == "preflight" else 1)
+        assert await message("/draw test again", group=True, owner=False)
+        assert ("冷却" in bridge._transport.sent_texts[-1][2]) == (not refunded)
+        if failure in {"auth", "connect"}:
+            assert calls == 2
+        bridge._transport.send_image.assert_not_awaited()
 
 
 def test_media_persistence(tmp_path):
@@ -320,12 +392,14 @@ async def test_cancel_during_file_write(bridge, message):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert bridge.image_gen_quota_snapshot()["in_flight"] == 0
+        assert bridge.image_gen_quota_snapshot()["in_flight"] == 1
         assert await message("/draw 海")
         client.generate_bytes.assert_awaited_once()
     finally:
         resume.set()
         await bridge.stop()
+    assert bridge.image_gen_quota_snapshot()["in_flight"] == 0
+    assert bridge.image_gen_quota_snapshot()["global_used"] == 1
     client.cleanup_file.assert_called_once()
     assert not list(bridge._config.outbox_dir.iterdir())
     bridge._transport.send_image.assert_not_awaited()

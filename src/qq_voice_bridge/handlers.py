@@ -34,7 +34,7 @@ from ._message_content import (
     parse_command,
 )
 from ._poke_notice import POKE_REPLIES, POKE_SPAM_WARNINGS
-from ._rich_message import FetchForwardCallback, resolve_forward_context
+from ._rich_message import FORWARD_UNAVAILABLE, FetchForwardCallback, resolve_forward_context
 
 logger = logging.getLogger(__name__)
 
@@ -329,7 +329,14 @@ class MessageHandler:
         )
         forward_context = ""
         if forward_ids and is_direct_for_forward and allow_lookup:
-            forward_context = await resolve_forward_context(forward_ids, self._fetch_forward_msg)
+            forward_context = await resolve_forward_context(
+                forward_ids,
+                self._fetch_forward_msg,
+                owns_record=lambda record: (
+                    "self_id" in record
+                    and _message_content._quote_belongs_to_chat(record, account_id, chat_type, target_id)
+                ),
+            )
         if forward_context:
             quoted_context = (
                 f"{quoted_context}\n{forward_context}" if quoted_context else forward_context
@@ -391,7 +398,9 @@ class MessageHandler:
             if not rich_text:
                 if not self._config.natural_chat_enabled:
                     return False
-                if forward_context:
+                if quoted_context == FORWARD_UNAVAILABLE and not (combined_images and self._config.vision_enabled):
+                    command, argument = ("forward_notice", FORWARD_UNAVAILABLE)
+                elif forward_context:
                     command, argument = ("chat", "请看看我转发的这段聊天记录，自然评价或回应一下。")
                 else:
                     command, argument = ("chat", "请看看这张图，自然评价或回应一下。")

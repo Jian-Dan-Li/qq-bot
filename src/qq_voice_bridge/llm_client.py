@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import socket
-from typing import Collection, Protocol, Sequence
+from typing import Any, Collection, Protocol, Sequence
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -50,6 +50,7 @@ from .stickers import detect_image_extension
 from .tts_client import EMOTION_LABELS_ZH, normalize_voice_emotion, remaining_generation_time
 
 logger = logging.getLogger(__name__)
+MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class LLMError(RuntimeError):
@@ -68,13 +69,13 @@ class LLMRateLimitError(LLMRetryableError):
 
 
 def _check_http_response(
-    response: httpx.Response,
+    status: int,
+    detail: str,
     provider: str,
     *,
     secrets: Sequence[str],
     retry_server_errors: bool = False,
 ) -> None:
-    status = response.status_code
     if status < 400:
         return
     error_type: type[LLMError] = LLMError
@@ -82,7 +83,58 @@ def _check_http_response(
         error_type = LLMRateLimitError
     elif status >= 500 and retry_server_errors:
         error_type = LLMRetryableError
-    raise error_type(f"{provider} HTTP {status}: {response.text}", secrets=secrets)
+    raise error_type(f"{provider} HTTP {status}: {detail}", secrets=secrets)
+
+
+async def _post_llm_json(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    provider: str,
+    api_key: str,
+    *,
+    retry_server_errors: bool = False,
+) -> dict[str, Any]:
+    headers = {**headers, "Accept-Encoding": "identity"}
+    secrets = (api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer "))
+    try:
+        async with client.stream("POST", url, headers=headers, json=payload) as response:
+            def reject(detail: str) -> None:
+                _check_http_response(
+                    response.status_code, detail, provider,
+                    secrets=secrets, retry_server_errors=retry_server_errors,
+                )
+                raise LLMError(f"{provider}: {detail}")
+
+            # Avoid decompression before applying the byte budget.
+            if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                reject("unsupported response encoding")
+            declared = response.headers.get("Content-Length", "")
+            if len(declared) <= 20 and declared.isascii() and declared.isdecimal():
+                if int(declared) > MAX_LLM_RESPONSE_BYTES:
+                    reject("response exceeds byte limit")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > MAX_LLM_RESPONSE_BYTES:
+                    reject("response exceeds byte limit")
+                body.extend(chunk)
+            _check_http_response(
+                response.status_code, body.decode(response.encoding or "utf-8", errors="replace")
+                if response.is_error else "", provider,
+                secrets=secrets, retry_server_errors=retry_server_errors,
+            )
+    except httpx.HTTPError as exc:
+        error_type = LLMRetryableError if retry_server_errors else LLMError
+        raise error_type(f"{provider} request failed: {type(exc).__name__}") from None
+
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise LLMError(f"{provider} returned invalid JSON.") from None
+    if not isinstance(data, dict):
+        raise LLMError(f"{provider} returned an invalid response.")
+    return data
 
 
 class LLMProviderProtocol(Protocol):
@@ -312,7 +364,7 @@ class CloudLLMClient:
         """Run a lightweight non-conversational completion for background fact extraction."""
         if not system_prompt.strip() or not user_prompt.strip():
             return "[]"
-        return await self._generate_with_fallback(
+        return await self._dispatch(
             system_prompt,
             [],
             user_prompt,
@@ -362,23 +414,9 @@ class CloudLLMClient:
             if token.lower().startswith("bearer "):
                 token = token[7:].strip()
             headers["cf-aig-authorization"] = f"Bearer {token}"
-        try:
-            resp = await client.post(
-                url,
-                headers=headers,
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            raise LLMRetryableError(f"Gemini request failed: {type(exc).__name__}") from None
-
-        _check_http_response(
-            resp,
-            "Gemini",
-            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
-            retry_server_errors=True,
+        data = await _post_llm_json(
+            client, url, headers, payload, "Gemini", api_key, retry_server_errors=True,
         )
-
-        data = resp.json()
         candidates = data.get("candidates") or []
         parts: list[str] = []
         if candidates:
@@ -418,22 +456,9 @@ class CloudLLMClient:
             if token.lower().startswith("bearer "):
                 token = token[7:].strip()
             headers["cf-aig-authorization"] = f"Bearer {token}"
-        try:
-            resp = await client.post(
-                url,
-                headers=headers,
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            raise LLMError(f"OpenAI request failed: {type(exc).__name__}") from None
-
-        _check_http_response(
-            resp,
-            "OpenAI",
-            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
+        data = await _post_llm_json(
+            client, url, headers, payload, "OpenAI", api_key,
         )
-
-        data = resp.json()
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
             return data["output_text"]
 
@@ -478,22 +503,9 @@ class CloudLLMClient:
             if token.lower().startswith("bearer "):
                 token = token[7:].strip()
             headers["cf-aig-authorization"] = f"Bearer {token}"
-        try:
-            resp = await client.post(
-                url,
-                headers=headers,
-                json=payload,
-            )
-        except httpx.HTTPError as exc:
-            raise LLMError(f"DeepSeek request failed: {type(exc).__name__}") from None
-
-        _check_http_response(
-            resp,
-            "DeepSeek",
-            secrets=(api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer ")),
+        data = await _post_llm_json(
+            client, url, headers, payload, "DeepSeek", api_key,
         )
-
-        data = resp.json()
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):
             message = choices[0].get("message") or {}

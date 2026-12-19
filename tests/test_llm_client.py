@@ -5,9 +5,51 @@ import httpx
 import pytest
 
 from qq_voice_bridge._health_stats import HealthStats
+from qq_voice_bridge import llm_client
 from qq_voice_bridge.config import BridgeConfig
 from qq_voice_bridge.llm_client import CloudLLMClient, LLMError
 from qq_voice_bridge.models import ChatMessage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "openai", "deepseek"])
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize("mode", ["chunked", "declared", "compressed"])
+async def test_http_response_budget_closes_stream_early(monkeypatch, provider, status, mode) -> None:
+    monkeypatch.setattr(llm_client, "MAX_LLM_RESPONSE_BYTES", 10)
+
+    class ResponseStream(httpx.AsyncByteStream):
+        chunks_read = 0
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(4):
+                self.chunks_read += 1
+                yield b"secret"
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = ResponseStream()
+
+    def respond(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        headers = {
+            "chunked": {}, "declared": {"Content-Length": "100"},
+            "compressed": {"Content-Encoding": "gzip"},
+        }[mode]
+        return httpx.Response(status, headers=headers, stream=stream)
+
+    config = BridgeConfig(
+        llm_provider=provider, llm_model="test-model", gemini_api_key="test-key",
+        openai_api_key="test-key", deepseek_api_key="test-key",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(LLMError, match="byte limit|response encoding") as error:
+            await CloudLLMClient(config, http).generate_reply("hello")
+    assert "secret" not in str(error.value)
+    assert stream.closed
+    assert stream.chunks_read == (2 if mode == "chunked" else 0)
 
 
 @pytest.mark.asyncio

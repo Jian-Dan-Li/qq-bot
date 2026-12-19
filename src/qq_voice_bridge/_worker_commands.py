@@ -5,7 +5,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS
+from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenRefundableError
 from .llm_client import LLMError
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
@@ -63,7 +63,8 @@ async def handle_draw(
         return await notice(reason)
 
     image_path = None
-    generated = False
+    keep_quota = True
+    deferred_release = False
     succeeded = False
     cleanup_image = True
     stage = "draw"
@@ -76,15 +77,17 @@ async def handle_draw(
         except asyncio.CancelledError:
             def discard_result(completed: asyncio.Task) -> None:
                 worker._discarded_draws.discard(completed)
-                if not completed.cancelled() and completed.exception() is None:
+                error = None if completed.cancelled() else completed.exception()
+                worker._image_gen_quota.release(
+                    lease, success=not isinstance(error, ImageGenRefundableError),
+                )
+                if not completed.cancelled() and error is None:
                     client.cleanup_file(completed.result())
 
+            deferred_release = True
             worker._discarded_draws.add(generation)
             generation.add_done_callback(discard_result)
             raise
-        # Upstream generation succeeded and is billable; later delivery failures
-        # must not roll back the daily quota or cooldown.
-        generated = True
         stage = "send_image"
         async with worker._delivery_window():
             valid, reason = worker._is_task_still_valid(task, mode_version)
@@ -106,11 +109,15 @@ async def handle_draw(
                 raise
             succeeded = True
             worker._notify_sent_receipt(task, receipt)
+    except ImageGenRefundableError:
+        keep_quota = stage != "draw"
+        worker._record_log(task, mode=mode, stage=stage, status="failed", start_ts=start_ts)
     except Exception:
         # Never forward upstream exception messages, URLs or local paths.
         worker._record_log(task, mode=mode, stage=stage, status="failed", start_ts=start_ts)
     finally:
-        worker._image_gen_quota.release(lease, success=generated)
+        if not deferred_release:
+            worker._image_gen_quota.release(lease, success=keep_quota)
         if image_path is not None and cleanup_image:
             client.cleanup_file(image_path)
 
@@ -382,7 +389,7 @@ async def handle_owner_command(
                 reply = (
                     f"当前 AGY 模型：{active}（{src}）\n"
                     f"熔断状态：{c_text}\n"
-                    "切换用法：/model gemini-4-hydrogen-medium 或 /model default"
+                    "切换用法：/model gemini-helium-low 或 /model default"
                 )
             elif arg.lower() in {"default", "reset"} or arg == "默认":
                 await asyncio.to_thread(worker._settings.set_agy_model, "")

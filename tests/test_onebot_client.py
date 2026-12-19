@@ -87,6 +87,37 @@ async def next_item(queue):
     return await asyncio.wait_for(queue.get(), timeout=2)
 
 
+@pytest.mark.asyncio
+async def test_websocket_log_omits_url_credentials_and_query(caplog):
+    url = "ws://user:password@127.0.0.1:3001/onebot?token=secret#fragment"
+    socket = FakeWebSocket()
+    session = FakeSession([socket])
+    async def close_after_login(old, new):
+        await socket.close()
+
+    client = OneBotWSClient(BridgeConfig(onebot_ws_url=url), AsyncMock(), close_after_login)
+    client._session = session
+    with caplog.at_level("INFO"):
+        await client._connect_once()
+    assert session.calls[0][0] == url
+    assert "Connecting to OneBot WS: ws://127.0.0.1:3001/onebot" in caplog.text
+    assert all(value not in caplog.text for value in ("password", "secret", "fragment"))
+
+
+@pytest.mark.asyncio
+async def test_websocket_start_rejects_insecure_bearer_before_creating_session(monkeypatch):
+    def unexpected_session():
+        pytest.fail("insecure configuration attempted to create a session")
+
+    monkeypatch.setattr(onebot_client.aiohttp, "ClientSession", unexpected_session)
+    client = OneBotWSClient(
+        BridgeConfig(onebot_ws_url="ws://gateway.example", onebot_token="synthetic-token"),
+        AsyncMock(),
+    )
+    with pytest.raises(ValueError, match="wss:// or a loopback"):
+        await client.start()
+
+
 @pytest.fixture
 async def start_client(monkeypatch):
     clients = []
@@ -119,7 +150,7 @@ async def start_client(monkeypatch):
 async def test_login_sets_account_state_and_sends_bearer_if_configured(start_client, expected_qq):
     ws = FakeWebSocket()
     token = "fixture-token" if expected_qq else ""
-    url = "ws://onebot.invalid/socket"
+    url = "wss://onebot.invalid/socket"
     client, session, transitions = await start_client(
         ws, expected_self_qq=expected_qq, onebot_token=token, onebot_ws_url=url
     )
