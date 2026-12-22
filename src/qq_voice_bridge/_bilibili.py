@@ -239,7 +239,7 @@ class BilibiliResolver:
             return _clean(" ".join(row["content"] for row in payload["body"]), self._chars)
         return ""
 
-    async def _summary(self, bv: str, deadline: float) -> BilibiliVideoSummary:
+    async def _summary(self, bv: str, deadline: float) -> tuple[BilibiliVideoSummary, bool]:
         async with asyncio.timeout_at(deadline):
             data = await self._json(f"{_API}/web-interface/view?bvid={bv}")
         title = _clean(data.get("title"), 160)
@@ -247,13 +247,16 @@ class BilibiliResolver:
             raise ValueError("missing title")
         stat = data.get("stat") or {}
         owner = data.get("owner") or {}
+        partial_failure = False
 
         # Share one deadline while preserving either branch if the other times out.
         async def optional(request, default):
+            nonlocal partial_failure
             try:
                 async with asyncio.timeout_at(deadline):
                     return await request
             except Exception:
+                partial_failure = True
                 return default
 
         comments, excerpt = await asyncio.gather(
@@ -268,7 +271,7 @@ class BilibiliResolver:
             danmaku=_number(stat.get("danmaku")), replies=_number(stat.get("reply")),
             desc=_clean(data.get("desc"), 400), hot_comments=comments,
             subtitle_excerpt=excerpt, cover_url=_cover(data.get("pic")),
-        )
+        ), partial_failure
 
     def _cached(self, bv: str) -> BilibiliVideoSummary | None:
         if bv in self._cache:
@@ -315,8 +318,9 @@ class BilibiliResolver:
                     self._aliases.popitem(last=False)
                 if cached := self._cached(bv):
                     return cached
-            summary = await self._summary(bv, deadline)
-            self._cache[bv] = self._clock() + self._ttl, summary
+            summary, partial_failure = await self._summary(bv, deadline)
+            ttl = min(self._ttl, 60.0) if partial_failure else self._ttl
+            self._cache[bv] = self._clock() + ttl, summary
             self._cache.move_to_end(bv)
             if len(self._cache) > self._size:
                 self._cache.popitem(last=False)

@@ -36,6 +36,7 @@ class ConversationMemoryStore:
         self._clear_generation = 0
         self._account_clear_generations: dict[str, int] = {}
         self._chat_clear_generations: dict[tuple[str, str], int] = {}
+        self._has_unpersisted_prune = False
         self._load()
 
     @staticmethod
@@ -81,15 +82,20 @@ class ConversationMemoryStore:
                         and not isinstance(ts, bool)
                         and -sys.float_info.max <= ts <= sys.float_info.max
                     ):
-                        clean_items.append({
+                        entry: dict[str, Any] = {
                             "role": item["role"], "content": item["content"], "ts": float(ts),
                             "timestamp": str(item.get("timestamp", utc_now_iso())),
-                        })
+                        }
+                        ph = item.get("persona_hash")
+                        if isinstance(ph, str) and ph.strip():
+                            entry["persona_hash"] = ph.strip()[:32]
+                        clean_items.append(entry)
                         continue
                 logger.warning("Ignoring invalid memory item %s in session %r", index, key)
             if clean_items:
                 parsed[str(key)] = clean_items[-self._max_messages :]
-        self._prune_expired_locked(parsed, time.time())
+        if self._prune_expired_locked(parsed, time.time()):
+            self._has_unpersisted_prune = True
         return parsed
 
     def _prune_expired_locked(self, sessions: Sessions, now: float) -> bool:
@@ -107,19 +113,32 @@ class ConversationMemoryStore:
                 changed = True
         return changed
 
-    def get_history(self, account_id: str, chat_key: str) -> list[ChatMessage]:
+    def get_history(
+        self, account_id: str, chat_key: str, *, persona_hash: str | None = None
+    ) -> list[ChatMessage]:
         key = self._session_key(account_id, chat_key)
+        expected_ph = (persona_hash or "").strip()
         with self._lock:
-            self._prune_expired_locked(self._sessions, time.time())
+            if self._prune_expired_locked(self._sessions, time.time()):
+                self._has_unpersisted_prune = True
             items = self._sessions.get(key, [])
-            return [
-                ChatMessage(
-                    role=cast(Literal["user", "assistant"], item["role"]),
-                    content=str(item["content"]),
-                    timestamp=str(item.get("timestamp", "")),
+            result: list[ChatMessage] = []
+            for item in items:
+                if (
+                    expected_ph
+                    and item.get("role") == "assistant"
+                    and item.get("persona_hash")
+                    and item.get("persona_hash") != expected_ph
+                ):
+                    continue
+                result.append(
+                    ChatMessage(
+                        role=cast(Literal["user", "assistant"], item["role"]),
+                        content=str(item["content"]),
+                        timestamp=str(item.get("timestamp", "")),
+                    )
                 )
-                for item in items
-            ]
+            return result
 
     def append_turn(
         self,
@@ -129,6 +148,7 @@ class ConversationMemoryStore:
         assistant_text: str,
         *,
         expected_generation: tuple[int, int, int] | None = None,
+        persona_hash: str = "",
     ) -> None:
         u = user_text.strip()
         a = assistant_text.strip()
@@ -138,6 +158,7 @@ class ConversationMemoryStore:
         key = self._session_key(account_id, chat_key)
         now = time.time()
         ts_str = utc_now_iso()
+        clean_ph = persona_hash.strip()[:32]
         with self._lock:
             if (
                 expected_generation is not None
@@ -149,7 +170,12 @@ class ConversationMemoryStore:
             self._prune_expired_locked(candidate, now)
             items = list(candidate.get(key, []))
             items.append({"role": "user", "content": u, "ts": now, "timestamp": ts_str})
-            items.append({"role": "assistant", "content": a, "ts": now, "timestamp": ts_str})
+            assistant_item: dict[str, Any] = {
+                "role": "assistant", "content": a, "ts": now, "timestamp": ts_str,
+            }
+            if clean_ph:
+                assistant_item["persona_hash"] = clean_ph
+            items.append(assistant_item)
             candidate[key] = items[-self._max_messages :]
             self._write_atomic_locked(candidate)
 
@@ -208,8 +234,9 @@ class ConversationMemoryStore:
         with self._lock:
             self._ensure_loaded_locked()
             candidate = self._sessions.copy()
+            pruned = self._prune_expired_locked(candidate, time.time())
             removed = len(candidate.pop(key, []))
-            if removed:
+            if removed or pruned or self._has_unpersisted_prune:
                 self._write_atomic_locked(candidate)
             self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
             return removed
@@ -218,12 +245,14 @@ class ConversationMemoryStore:
         with self._lock:
             self._ensure_loaded_locked()
             account = account_id.strip() if account_id is not None else None
+            base = self._sessions.copy()
+            pruned = self._prune_expired_locked(base, time.time())
             candidate = {
-                key: items for key, items in self._sessions.items()
+                key: items for key, items in base.items()
                 if account is not None and not key.startswith(f"{account}:")
             }
-            removed = sum(len(items) for key, items in self._sessions.items() if key not in candidate)
-            if removed:
+            removed = sum(len(items) for key, items in base.items() if key not in candidate)
+            if removed or pruned or self._has_unpersisted_prune:
                 self._write_atomic_locked(candidate)
             if account is None:
                 self._clear_generation += 1
@@ -237,7 +266,8 @@ class ConversationMemoryStore:
 
     def summary(self, account_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
-            self._prune_expired_locked(self._sessions, time.time())
+            if self._prune_expired_locked(self._sessions, time.time()):
+                self._has_unpersisted_prune = True
             rows: list[dict[str, Any]] = []
             prefix = f"{account_id.strip()}:" if account_id else None
             for key, items in self._sessions.items():
@@ -282,3 +312,4 @@ class ConversationMemoryStore:
                 pass
             raise
         self._sessions = candidate
+        self._has_unpersisted_prune = False

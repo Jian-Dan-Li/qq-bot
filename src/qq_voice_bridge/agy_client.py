@@ -108,19 +108,22 @@ def _consume_web_search_budget(payload: dict) -> bool:
     if MAX_WEB_SEARCHES <= 0:
         return False
     if not SEARCH_BUDGET_RAW:
-        return True
+        return False
     conv = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     last_input = str(payload.get("lastUserInput") or payload.get("last_user_input") or "").strip()
     turn_key = hashlib.sha256(f"{conv}|{last_input}".encode("utf-8")).hexdigest()[:16]
     budget_path = Path(SEARCH_BUDGET_RAW)
+    if budget_path.is_symlink():
+        return False
     data = {}
-    try:
-        if budget_path.is_file() and not budget_path.is_symlink():
+    if budget_path.exists():
+        try:
             loaded = json.loads(budget_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = {str(k): int(v) for k, v in loaded.items() if isinstance(v, int) and not isinstance(v, bool)}
-    except Exception:
-        data = {}
+            if not isinstance(loaded, dict):
+                return False
+            data = {str(k): int(v) for k, v in loaded.items() if isinstance(v, int) and not isinstance(v, bool)}
+        except Exception:
+            return False
     used = data.get(turn_key, 0)
     if used >= MAX_WEB_SEARCHES:
         return False
@@ -128,12 +131,18 @@ def _consume_web_search_budget(payload: dict) -> bool:
     if len(data) > 32:
         for old_key in list(data.keys())[:-32]:
             data.pop(old_key, None)
+    tmp_path = budget_path.parent / f".{budget_path.name}.{os.getpid()}.tmp"
     try:
-        budget_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         if os.name == "posix":
-            os.chmod(budget_path, 0o600)
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, budget_path)
     except Exception:
-        pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
     return True
 
 
@@ -660,7 +669,7 @@ class AgyCliClient:
         if entry is not None:
             await self._stop_entry(entry)
 
-    async def _prune_warm_pool_locked(self, *, keep_key: str = "") -> None:
+    async def _prune_warm_pool_locked(self, *, keep_key: str = "", make_room: bool = False) -> None:
         now = self._clock()
         idle_limit = max(60.0, float(self._config.agy_warm_idle_sec))
         expired = [
@@ -673,7 +682,8 @@ class AgyCliClient:
             await self._evict_warm_locked(key)
 
         max_pool = max(0, int(self._config.agy_warm_pool_size))
-        while max_pool > 0 and len(self._warm_pool) >= max_pool:
+        limit = max_pool if make_room else (max_pool + 1)
+        while max_pool > 0 and len(self._warm_pool) >= limit:
             candidates = [
                 (entry.last_used, key)
                 for key, entry in self._warm_pool.items()
@@ -892,7 +902,7 @@ class AgyCliClient:
             invalidated = self._active_turns.get(session_key)
             if invalidated is not None and invalidated.is_set():
                 raise AgyError("Session was reset.")
-            await self._prune_warm_pool_locked(keep_key=session_key)
+            await self._prune_warm_pool_locked(keep_key=session_key, make_room=False)
             existing = self._warm_pool.get(session_key)
             if (
                 existing is not None
@@ -904,6 +914,7 @@ class AgyCliClient:
                 entry = existing
             else:
                 await self._evict_warm_locked(session_key)
+                await self._prune_warm_pool_locked(keep_key=session_key, make_room=True)
                 entry = await self._start_entry(
                     session_key, config_sig, conversation_id=conversation_id,
                     sandbox_root=sandbox_root, binary=binary, model=model, effort=effort,
@@ -1090,6 +1101,7 @@ class AgyCliClient:
                         handoff_summary=active_handoff if is_fresh else "",
                     )
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
+                    turn_deadline = self._clock() + timeout_sec
                     stream_budget = _TurnStreamBudget()
                     use_warm = self._config.agy_warm_pool_size > 0
                     raw_reply = ""
@@ -1113,6 +1125,11 @@ class AgyCliClient:
                         except AgyError as exc:
                             if invalidated.is_set():
                                 raise AgyError("Session was reset.") from exc
+                            if _is_rate_limit_error(str(exc)):
+                                raise
+                            remaining_sec = turn_deadline - self._clock()
+                            if remaining_sec <= 0.5:
+                                raise TimeoutError("Antigravity CLI request timed out.") from exc
                             logger.warning(
                                 "Warm agy turn failed for %s (%s); retrying oneshot.",
                                 chat_key,
@@ -1125,7 +1142,7 @@ class AgyCliClient:
                                 binary=binary,
                                 model=model,
                                 effort=effort,
-                                timeout_sec=timeout_sec,
+                                timeout_sec=remaining_sec,
                                 staged_images=staged_images,
                                 stream_budget=stream_budget,
                             )

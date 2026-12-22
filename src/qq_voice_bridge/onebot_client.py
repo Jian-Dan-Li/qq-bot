@@ -101,29 +101,40 @@ class OneBotWSClient:
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._ws is not None and not self._ws.closed:
-            await self._ws.close()
-        if self._runner_task is not None:
-            self._runner_task.cancel()
+        try:
+            if self._ws is not None and not self._ws.closed:
+                try:
+                    await self._ws.close()
+                except Exception as exc:
+                    logger.warning("OneBot WebSocket close error: %s", type(exc).__name__)
+            if self._runner_task is not None:
+                runner = self._runner_task
+                self._runner_task = None
+                runner.cancel()
+                try:
+                    await runner
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.warning("OneBot runner stop error: %s", type(exc).__name__)
+        finally:
             try:
-                await self._runner_task
-            except asyncio.CancelledError:
-                pass
-            self._runner_task = None
-        await self._cancel_event_tasks()
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
-        await self._set_state(
-            SessionState(
-                connected=False,
-                authorized=False,
-                account_id=None,
-                nickname="",
-                connection_id=None,
-                reason="stopped",
-            )
-        )
+                await self._cancel_event_tasks()
+            finally:
+                if self._session is not None:
+                    session = self._session
+                    self._session = None
+                    await session.close()
+                await self._set_state(
+                    SessionState(
+                        connected=False,
+                        authorized=False,
+                        account_id=None,
+                        nickname="",
+                        connection_id=None,
+                        reason="stopped",
+                    )
+                )
 
     async def _set_state(self, new_state: SessionState) -> None:
         old_state = self._state

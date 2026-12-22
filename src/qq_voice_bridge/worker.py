@@ -126,6 +126,7 @@ class BridgeWorker(WorkerDelivery):
         self._extract_tasks: set[asyncio.Task[None]] = set()
         self._random = random_fn or random.random
         self._crowd_checker = crowd_checker
+        self._ban_checker: Callable[[str], bool] | None = None
         self._on_bot_message_sent = on_bot_message_sent
         self._stickers = sticker_store
         self._image_downloader = image_downloader
@@ -133,6 +134,7 @@ class BridgeWorker(WorkerDelivery):
             frozenset(vision_allowed_hosts) if vision_allowed_hosts is not None else None
         )
         self._sticker_last_sent: dict[str, float] = {}
+        self._task_enqueue_mem_gen: dict[str, tuple[int, int, int]] = {}
 
         self._queue: deque[CommandTask] = deque()
         self._queue_event = asyncio.Event()
@@ -299,10 +301,20 @@ class BridgeWorker(WorkerDelivery):
                 pass
             self._runner_task = None
         if self._discarded_draws:
-            await asyncio.gather(*self._discarded_draws, return_exceptions=True)
+            draws = tuple(self._discarded_draws)
+            done, pending = await asyncio.wait(draws, timeout=2.0)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                if not t.cancelled():
+                    t.exception()
         for item in self._queue:
+            self._task_enqueue_mem_gen.pop(item.request_id, None)
             self.daily_digest.dropped(item)
         self._queue = deque(item for item in self._queue if not isinstance(item, DigestTask))
+        await self.daily_digest.drain_rollbacks()
         notices = tuple(self._busy_notices.values())
         for notice in notices:
             notice.cancel()
@@ -342,6 +354,7 @@ class BridgeWorker(WorkerDelivery):
                 kept.append(item)
             else:
                 dropped += 1
+                self._task_enqueue_mem_gen.pop(item.request_id, None)
                 self.daily_digest.dropped(item)
                 self._record_log(
                     item,
@@ -371,6 +384,7 @@ class BridgeWorker(WorkerDelivery):
             and self._queue_priority(self._queue[-1], vip_ids) == 2
         ):
             dropped = self._queue.pop()
+            self._task_enqueue_mem_gen.pop(dropped.request_id, None)
             self.daily_digest.dropped(dropped)
             self._record_log(
                 dropped,
@@ -399,6 +413,12 @@ class BridgeWorker(WorkerDelivery):
                 break
         else:
             self._queue.append(task)
+        if task.command in {"chat", "ask"}:
+            self._task_enqueue_mem_gen[task.request_id] = self._memory.get_clear_generation(
+                task.account_id, task.chat_key
+            )
+            if len(self._task_enqueue_mem_gen) > 256:
+                self._task_enqueue_mem_gen.pop(next(iter(self._task_enqueue_mem_gen)), None)
         self._queue_event.set()
         return True
 
@@ -459,8 +479,20 @@ class BridgeWorker(WorkerDelivery):
         if isinstance(task, DigestTask):
             if not self.daily_digest.valid(task):
                 return False, "digest_policy_changed"
+            if (
+                task.chat_type == "group"
+                and self._ban_checker is not None
+                and self._ban_checker(task.target_id)
+            ):
+                return False, "group_banned"
         elif self._group_muted_for_task(task):
             return False, "group_muted"
+        elif (
+            task.chat_type == "group"
+            and self._ban_checker is not None
+            and self._ban_checker(task.target_id)
+        ):
+            return False, "group_banned"
         current_version = self._settings.get_version(task.account_id)
         if current_version != expected_mode_version:
             return False, "mode_switched_during_processing"
@@ -487,6 +519,7 @@ class BridgeWorker(WorkerDelivery):
             generation_deadline.reset(token)
 
     async def _process_one(self, task: CommandTask, start_ts: float, budget: float) -> None:
+        enqueue_mem_gen = self._task_enqueue_mem_gen.pop(task.request_id, None)
         mode, mode_version = self._settings.get_mode_and_version(task.account_id)
 
         valid, reason = self._is_task_still_valid(task, mode_version)
@@ -498,6 +531,21 @@ class BridgeWorker(WorkerDelivery):
                 status="cancelled",
                 start_ts=start_ts,
                 detail=reason,
+            )
+            return
+
+        if (
+            enqueue_mem_gen is not None
+            and task.command in {"chat", "ask"}
+            and enqueue_mem_gen != self._memory.get_clear_generation(task.account_id, task.chat_key)
+        ):
+            self._record_log(
+                task,
+                mode=mode,
+                stage="start",
+                status="cancelled",
+                start_ts=start_ts,
+                detail="memory_cleared_while_queued",
             )
             return
 
@@ -544,6 +592,11 @@ class BridgeWorker(WorkerDelivery):
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.
         memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
+        long_memory_generation = (
+            self._long_memory.get_clear_generation(task.account_id, task.chat_key)
+            if self._long_memory is not None
+            else None
+        )
         send_text = _mode_sends_text(mode)
         send_voice, voice_reason = self._should_attach_voice(mode, task)
         async with asyncio.timeout(remaining_generation_time(budget)):
@@ -600,6 +653,7 @@ class BridgeWorker(WorkerDelivery):
             return
 
         delivered_any = False
+        delivered_text = ""
         sticker_only_turn = bool(
             send_text and not send_voice and not reply.text and reply.chosen_sticker
         )
@@ -607,7 +661,7 @@ class BridgeWorker(WorkerDelivery):
         # 2. Deliver text first when mode includes text (text / both / text_mostly)
         if send_text and not sticker_only_turn:
             delivery_start = time.monotonic()
-            text_ok = await self._deliver_text_bubbles(
+            text_ok, sent_text = await self._deliver_text_bubbles_with_text(
                 task,
                 reply.text,
                 mode,
@@ -623,6 +677,7 @@ class BridgeWorker(WorkerDelivery):
                 generation_deadline.set(deadline + (time.monotonic() - delivery_start))
             if text_ok:
                 delivered_any = True
+                delivered_text = sent_text
             elif mode == "text":
                 return
 
@@ -691,19 +746,31 @@ class BridgeWorker(WorkerDelivery):
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
         if delivered_any and reply.memory_user_text:
+            effective_assistant_text = delivered_text or reply.text
             assistant_memory_text = (
-                reply.text
-                if reply.text
+                effective_assistant_text
+                if effective_assistant_text
                 else f"[表情包:{reply.chosen_sticker}]"
             )
+            append_kwargs: dict[str, Any] = {"expected_generation": memory_generation}
+            if reply.persona_hash and _worker_reply._accepts_keyword(
+                self._memory.append_turn, "persona_hash"
+            ):
+                append_kwargs["persona_hash"] = reply.persona_hash
             self._memory.append_turn(
                 task.account_id,
                 task.chat_key,
                 reply.memory_user_text,
                 assistant_memory_text,
-                expected_generation=memory_generation,
+                **append_kwargs,
             )
-            self._maybe_update_long_memory(task, reply.memory_user_text, memory_generation)
+            await self._maybe_update_long_memory(
+                task,
+                reply.memory_user_text,
+                memory_generation,
+                long_memory_generation=long_memory_generation,
+                used_agy=reply.used_agy,
+            )
 
     def _is_long_memory_active(self, task: CommandTask) -> bool:
         if self._long_memory is None:
@@ -715,43 +782,62 @@ class BridgeWorker(WorkerDelivery):
             return policy.long_memory_enabled
         return False
 
-    def _maybe_update_long_memory(
+    async def _maybe_update_long_memory(
         self,
         task: CommandTask,
         user_text: str,
         memory_generation: tuple[int, int, int],
+        *,
+        long_memory_generation: tuple[int, int, int] | None = None,
+        used_agy: bool = False,
     ) -> None:
         if self._long_memory is None or not self._is_long_memory_active(task):
             return
         if memory_generation != self._memory.get_clear_generation(task.account_id, task.chat_key):
             return
+        expected_long_gen = (
+            long_memory_generation
+            if long_memory_generation is not None
+            else self._long_memory.get_clear_generation(task.account_id, task.chat_key)
+        )
         # 1. Zero-token rule extraction (scoped: private->owner/fact, group->public/member|slang)
-        for fact_text, importance, category in extract_scoped_rule_facts(
+        rule_facts = extract_scoped_rule_facts(
             user_text, chat_type=task.chat_type, speaker_id=task.sender_id
-        ):
-            self._long_memory.add_fact(
-                task.account_id,
-                task.chat_key,
-                fact_text,
-                speaker_id=task.sender_id,
-                importance=importance,
-                source="auto",
-                category=category,
-            )
+        )
+        if rule_facts:
+            def _write_rule_facts() -> None:
+                assert self._long_memory is not None
+                for fact_text, importance, category in rule_facts:
+                    self._long_memory.add_fact(
+                        task.account_id,
+                        task.chat_key,
+                        fact_text,
+                        speaker_id=task.sender_id,
+                        importance=importance,
+                        source="auto",
+                        category=category,
+                        expected_generation=expected_long_gen,
+                    )
+
+            try:
+                await asyncio.to_thread(_write_rule_facts)
+            except Exception as exc:
+                logger.warning("Rule long-memory write skipped (%s).", type(exc).__name__)
         # 2. Periodic async LLM extraction every 4 turns (non-blocking, bounded)
         scope = (task.account_id, task.chat_key)
         count = self._extract_counters.get(scope, 0) + 1
         self._extract_counters[scope] = count
+        if len(self._extract_counters) > 512:
+            self._extract_counters.pop(next(iter(self._extract_counters)), None)
+        allow_cloud_extract = (not used_agy) or self._config.agy_fallback_to_cloud
         if (
-            count % 4 == 0
+            allow_cloud_extract
+            and count % 4 == 0
             and not self._stop_event.is_set()
             and hasattr(self._llm, "extract_long_term_facts")
             and len(self._extract_tasks) < 4
         ):
             history_snapshot = self._memory.get_history(task.account_id, task.chat_key)[-8:]
-            long_memory_generation = self._long_memory.get_clear_generation(
-                task.account_id, task.chat_key
-            )
             bg_task = asyncio.create_task(
                 self._extract_facts_background(
                     task.account_id,
@@ -759,7 +845,7 @@ class BridgeWorker(WorkerDelivery):
                     task.sender_id,
                     history_snapshot,
                     memory_generation,
-                    long_memory_generation,
+                    expected_long_gen,
                     chat_type=task.chat_type,
                 ),
                 name=f"long-memory-extract:{task.chat_key}",
@@ -783,9 +869,14 @@ class BridgeWorker(WorkerDelivery):
         eff_chat_type = chat_type or ("group" if chat_key.startswith("group:") else "private")
         if expected_long_generation is None:
             expected_long_generation = self._long_memory.get_clear_generation(account_id, chat_key)
-        existing = [
-            f.content for f in self._long_memory.list_facts(account_id, chat_key=chat_key, limit=15)
-        ]
+        try:
+            existing_facts = await asyncio.to_thread(
+                self._long_memory.list_facts, account_id, chat_key=chat_key, limit=15
+            )
+        except Exception as exc:
+            logger.debug("Background long-memory list skipped (%s).", type(exc).__name__)
+            return
+        existing = [f.content for f in existing_facts]
         sys_prompt, user_prompt = build_fact_extraction_prompts(
             turns, existing, chat_type=eff_chat_type
         )
@@ -801,15 +892,25 @@ class BridgeWorker(WorkerDelivery):
             return
         if expected_generation != self._memory.get_clear_generation(account_id, chat_key):
             return
-        if expected_long_generation != self._long_memory.get_clear_generation(account_id, chat_key):
+        extracted = parse_extracted_scoped_facts(raw)
+        if not extracted:
             return
-        for fact_text, importance, category in parse_extracted_scoped_facts(raw):
-            self._long_memory.add_fact(
-                account_id,
-                chat_key,
-                fact_text,
-                speaker_id=speaker_id,
-                importance=importance,
-                source="auto",
-                category=category,
-            )
+
+        def _commit_extracted() -> None:
+            assert self._long_memory is not None
+            for fact_text, importance, category in extracted:
+                self._long_memory.add_fact(
+                    account_id,
+                    chat_key,
+                    fact_text,
+                    speaker_id=speaker_id,
+                    importance=importance,
+                    source="auto",
+                    category=category,
+                    expected_generation=expected_long_generation,
+                )
+
+        try:
+            await asyncio.to_thread(_commit_extracted)
+        except Exception as exc:
+            logger.debug("Background long-memory commit skipped (%s).", type(exc).__name__)

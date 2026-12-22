@@ -174,6 +174,7 @@ class BridgeConfig:
     allowed_private_qq: frozenset[str] = field(default_factory=frozenset)
     allowed_group_ids: frozenset[str] = field(default_factory=frozenset)
     group_vip_qq: frozenset[str] = field(default_factory=frozenset)
+    ignored_bot_qq: frozenset[str] = field(default_factory=frozenset)
     natural_chat_enabled: bool = True
     group_cooldown_sec: float = 3.0
     group_other_cooldown_sec: float = 25.0
@@ -210,6 +211,8 @@ class BridgeConfig:
     deepseek_base_url: str = "https://api.deepseek.com"
     cf_aig_token: str = ""
     llm_timeout_sec: float = 30.0
+    llm_max_context_chars: int = 12000
+    llm_max_output_tokens: int = 1024
     max_reply_chars: int = 100
     bot_persona: str = DEFAULT_PERSONA
 
@@ -250,6 +253,7 @@ class BridgeConfig:
     agy_effort: str = ""
     agy_sandbox_dir: Path = field(default_factory=lambda: Path("./data/agy-sandbox"))
     agy_private_enabled: bool = True
+    agy_fallback_to_cloud: bool = True
     agy_allow_web_search: bool = True
     agy_max_turns_per_session: int = 15
     agy_max_context_chars: int = 24000
@@ -439,6 +443,10 @@ class BridgeConfig:
             raise ValueError("AGY_MAX_CONTEXT_CHARS must be an integer >= 2000.")
         if type(self.agy_warm_pool_size) is not int or self.agy_warm_pool_size < 0:
             raise ValueError("AGY_WARM_POOL_SIZE must be an integer >= 0.")
+        if type(self.llm_max_context_chars) is not int or self.llm_max_context_chars < 1000:
+            raise ValueError("LLM_MAX_CONTEXT_CHARS must be an integer >= 1000.")
+        if type(self.llm_max_output_tokens) is not int or not 64 <= self.llm_max_output_tokens <= 8192:
+            raise ValueError("LLM_MAX_OUTPUT_TOKENS must be an integer from 64 to 8192.")
 
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> BridgeConfig:
@@ -470,6 +478,7 @@ class BridgeConfig:
             allowed_private_qq=_parse_id_set(os.getenv("ALLOWED_PRIVATE_QQ")),
             allowed_group_ids=_parse_id_set(os.getenv("ALLOWED_GROUP_IDS")),
             group_vip_qq=_parse_id_set(os.getenv("GROUP_VIP_QQ")),
+            ignored_bot_qq=_parse_id_set(os.getenv("IGNORED_BOT_QQ")),
             natural_chat_enabled=_parse_bool(os.getenv("NATURAL_CHAT_ENABLED"), True),
             group_cooldown_sec=_parse_float(os.getenv("GROUP_COOLDOWN_SEC"), 3.0, minimum=0.0),
             group_other_cooldown_sec=_parse_float(
@@ -534,6 +543,8 @@ class BridgeConfig:
             deepseek_base_url=deepseek_base.rstrip("/"),
             cf_aig_token=os.getenv("CF_AIG_TOKEN", "").strip(),
             llm_timeout_sec=_parse_float(os.getenv("LLM_TIMEOUT_SEC"), 30.0, minimum=1.0),
+            llm_max_context_chars=_parse_int(os.getenv("LLM_MAX_CONTEXT_CHARS"), 12000, minimum=1000),
+            llm_max_output_tokens=_parse_int(os.getenv("LLM_MAX_OUTPUT_TOKENS"), 1024, minimum=64, maximum=8192),
             max_reply_chars=_parse_int(os.getenv("MAX_REPLY_CHARS"), 100, minimum=20),
             bot_persona=persona,
             occasional_voice_prob=_parse_float(
@@ -603,6 +614,7 @@ class BridgeConfig:
                 os.getenv("AGY_SANDBOX_DIR", "./data/agy-sandbox").strip() or "./data/agy-sandbox"
             ),
             agy_private_enabled=_parse_bool(os.getenv("AGY_PRIVATE_ENABLED"), True),
+            agy_fallback_to_cloud=_parse_bool(os.getenv("AGY_FALLBACK_TO_CLOUD"), True),
             agy_allow_web_search=_parse_bool(os.getenv("AGY_ALLOW_WEB_SEARCH"), True),
             agy_max_turns_per_session=_parse_int(os.getenv("AGY_MAX_TURNS_PER_SESSION"), 15, minimum=1),
             agy_max_context_chars=_parse_int(os.getenv("AGY_MAX_CONTEXT_CHARS"), 24000, minimum=2000),

@@ -669,7 +669,7 @@ async def _collect_group_summary_lines(
             if mid and mid in seen_ids:
                 continue
             sid = _extract_sender_id(item)
-            if not sid or sid == account_id:
+            if not sid or sid == account_id or sid in handler._config.ignored_bot_qq:
                 continue
             txt, _, _, _ = extract_message_content(
                 item.get("message"),

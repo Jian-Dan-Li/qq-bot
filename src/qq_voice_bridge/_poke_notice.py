@@ -147,7 +147,7 @@ async def _handle_notice_event(
 
     raw_sender = event.get("user_id")
     sender_id = str(raw_sender).strip() if raw_sender is not None else ""
-    if not sender_id or sender_id == account_id:
+    if not sender_id or sender_id == account_id or sender_id in handler._config.ignored_bot_qq:
         return False
 
     raw_group = event.get("group_id")
@@ -235,8 +235,17 @@ async def _handle_notice_event(
         handler._poke_last_trigger[cooldown_key] = now
         handler._poke_last_sender[cooldown_key] = sender_id
     handler._poke_warned_in_cooldown[cooldown_key] = is_spam_warning
+    if len(handler._poke_last_trigger) > 512:
+        oldest_key = next(iter(handler._poke_last_trigger))
+        handler._poke_last_trigger.pop(oldest_key, None)
+        handler._poke_last_sender.pop(oldest_key, None)
+        handler._poke_warned_in_cooldown.pop(oldest_key, None)
     if should_poke_back:
         handler._poke_back_last_trigger[chat_key] = now
+        if len(handler._poke_back_last_trigger) > 512:
+            handler._poke_back_last_trigger.pop(next(iter(handler._poke_back_last_trigger)), None)
+    if len(handler._poke_last_reply) > 512:
+        handler._poke_last_reply.pop(next(iter(handler._poke_last_reply)), None)
     if chat_type == "group":
         handler._group_msgs_since_reply[target_id] = 0
         handler._group_last_chime[target_id] = now

@@ -157,15 +157,20 @@ class AccountSettingsStore:
         self._mode_versions: dict[str, int] = {}
         self._tts_tuning: dict[str, Any] = {}
         self._persona_presets: dict[str, str] = {}
-        self._persona: str = default_persona
-        self._occasional_voice_prob: float = default_voice_prob
-        self._voice_language: VoiceLanguage = (
+        self._default_persona: str = default_persona
+        self._default_voice_prob: float = default_voice_prob
+        self._default_voice_language: VoiceLanguage = (
             cast(VoiceLanguage, default_voice_language)
             if default_voice_language in VALID_VOICE_LANGUAGES
             else DEFAULT_VOICE_LANGUAGE
         )
-        self._sticker_enabled: bool = default_sticker_enabled
-        self._sticker_prob: float = default_sticker_prob
+        self._default_sticker_enabled: bool = default_sticker_enabled
+        self._default_sticker_prob: float = default_sticker_prob
+        self._persona: str = self._default_persona
+        self._occasional_voice_prob: float = self._default_voice_prob
+        self._voice_language: VoiceLanguage = self._default_voice_language
+        self._sticker_enabled: bool = self._default_sticker_enabled
+        self._sticker_prob: float = self._default_sticker_prob
         self._default_multi_bubble_enabled: bool = bool(default_multi_bubble_enabled)
         self._multi_bubble_override: bool | None = None
         self._agy_model: str = ""
@@ -222,6 +227,19 @@ class AccountSettingsStore:
                 self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 healthy = False
             try:
+                # Reset to constructor defaults before applying the freshly loaded file so
+                # retrying after a corrupt file never carries stale presets or digest markers.
+                self._digest_days = {}
+                self._tts_tuning = {}
+                self._persona_presets = {}
+                self._persona = self._default_persona
+                self._occasional_voice_prob = self._default_voice_prob
+                self._voice_language = self._default_voice_language
+                self._sticker_enabled = self._default_sticker_enabled
+                self._sticker_prob = self._default_sticker_prob
+                self._multi_bubble_override = None
+                self._agy_model = ""
+
                 days = raw.get("digest_days")
                 if isinstance(days, dict):
                     self._digest_days = {k: v for k, v in days.items() if isinstance(v, str)}

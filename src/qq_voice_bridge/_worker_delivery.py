@@ -252,13 +252,37 @@ class WorkerDelivery:
         extra_detail: str = "",
         allow_split: bool = False,
     ) -> bool:
+        ok, _ = await self._deliver_text_bubbles_with_text(
+            task,
+            text,
+            mode,
+            mode_version,
+            start_ts,
+            stage=stage,
+            extra_detail=extra_detail,
+            allow_split=allow_split,
+        )
+        return ok
+
+    async def _deliver_text_bubbles_with_text(
+        self,
+        task: CommandTask,
+        text: str,
+        mode: ReplyMode,
+        mode_version: int,
+        start_ts: float,
+        *,
+        stage: str,
+        extra_detail: str = "",
+        allow_split: bool = False,
+    ) -> tuple[bool, str]:
         if (
             not allow_split
             or stage != "send_text"
             or task.command not in {"chat", "ask"}
             or not self._settings.get_multi_bubble_enabled()
         ):
-            return await self._deliver_text(
+            ok = await self._deliver_text(
                 task,
                 text,
                 mode,
@@ -267,13 +291,14 @@ class WorkerDelivery:
                 stage=stage,
                 extra_detail=extra_detail,
             )
+            return ok, (text if ok else "")
 
         bubbles = split_natural_bubbles(
             text,
             max_parts=self._config.multi_bubble_max_parts,
         )
         if len(bubbles) <= 1:
-            return await self._deliver_text(
+            ok = await self._deliver_text(
                 task,
                 text,
                 mode,
@@ -282,6 +307,7 @@ class WorkerDelivery:
                 stage=stage,
                 extra_detail=extra_detail,
             )
+            return ok, (text if ok else "")
 
         at_user_id: str | None = None
         if (
@@ -292,7 +318,7 @@ class WorkerDelivery:
         ):
             at_user_id = task.sender_id
 
-        sent_count = 0
+        sent_bubbles: list[str] = []
         total_chars = 0
         delay_sec = max(0.0, float(self._config.multi_bubble_delay_sec))
         for idx, bubble in enumerate(bubbles):
@@ -309,7 +335,7 @@ class WorkerDelivery:
                             stage="pre_send_check",
                             status="cancelled",
                             start_ts=start_ts,
-                            detail=f"{reason}; sent_bubbles={sent_count}/{len(bubbles)}",
+                            detail=f"{reason}; sent_bubbles={len(sent_bubbles)}/{len(bubbles)}",
                         )
                         break
                     sending = True
@@ -322,11 +348,11 @@ class WorkerDelivery:
                             task.chat_type, task.target_id, bubble
                         )
                     self._notify_sent_receipt(task, receipt, bubble)
-                    sent_count += 1
+                    sent_bubbles.append(bubble)
                     total_chars += len(bubble)
             except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
                 if isinstance(exc, DeliveryTimeout) and not sending:
-                    if sent_count > 0:
+                    if sent_bubbles:
                         self._record_reply(task)
                     raise
                 self._record_log(
@@ -339,11 +365,11 @@ class WorkerDelivery:
                 )
                 break
 
-        if sent_count == 0:
-            return False
+        if not sent_bubbles:
+            return False, ""
         self._record_reply(task)
         at_note = ",@sender" if at_user_id else ""
-        bubble_note = f",bubbles={sent_count}/{len(bubbles)}"
+        bubble_note = f",bubbles={len(sent_bubbles)}/{len(bubbles)}"
         detail = f"chars={total_chars}{bubble_note}{at_note}" + (f" ({extra_detail})" if extra_detail else "")
         self._record_log(
             task,
@@ -353,7 +379,7 @@ class WorkerDelivery:
             start_ts=start_ts,
             detail=detail,
         )
-        return True
+        return True, " ".join(sent_bubbles)
 
     def _sticker_cooldown_key_and_sec(self, task: CommandTask) -> tuple[str, float]:
         is_vip = (task.chat_type == "private") or (
@@ -424,6 +450,8 @@ class WorkerDelivery:
 
         cd_key, _ = self._sticker_cooldown_key_and_sec(task)
         self._sticker_last_sent[cd_key] = self._delivery_clock()
+        if len(self._sticker_last_sent) > 512:
+            self._sticker_last_sent.pop(next(iter(self._sticker_last_sent)), None)
         self._record_log(
             task,
             mode=mode,

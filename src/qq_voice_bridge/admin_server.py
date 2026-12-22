@@ -438,17 +438,31 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             return auth_err
 
         stickers = await asyncio.to_thread(self._stickers.summary)
-        active_account = self._active_account()
-        long_memory_summary = (
-            await asyncio.to_thread(self._worker.long_memory.summary, active_account)
-            if (self._worker.long_memory is not None and active_account)
-            else {"total_facts": 0, "chats": [], "agy_sessions": []}
-        )
-        memories = (
-            await asyncio.to_thread(self._worker.memory.summary, active_account)
-            if active_account else []
-        )
-        session: SessionState = self._transport.session_state
+        for _ in range(2):
+            session: SessionState = self._transport.session_state
+            active_account = (
+                session.account_id
+                if (session.connected and session.authorized and session.account_id)
+                else None
+            )
+            long_memory_summary = (
+                await asyncio.to_thread(self._worker.long_memory.summary, active_account)
+                if (self._worker.long_memory is not None and active_account)
+                else {"total_facts": 0, "chats": [], "agy_sessions": []}
+            )
+            memories = (
+                await asyncio.to_thread(self._worker.memory.summary, active_account)
+                if active_account else []
+            )
+            after: SessionState = self._transport.session_state
+            if (
+                after.account_id == session.account_id
+                and after.connection_id == session.connection_id
+                and after.connected == session.connected
+                and after.authorized == session.authorized
+            ):
+                break
+            session = after
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
         payload: dict[str, Any] = {
             "health_stats": self._health_stats.snapshot(),

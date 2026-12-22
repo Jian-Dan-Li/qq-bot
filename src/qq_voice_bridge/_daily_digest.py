@@ -25,6 +25,8 @@ class DigestTask(CommandTask):
     group_id: str
     manual: bool
     policy: GroupPolicy
+    reserved_day: str | None = None
+    previous_day: str | None = None
 
     @property
     def chat_key(self) -> str:
@@ -42,6 +44,7 @@ class DailyDigest:
         self._status: dict[tuple[str, str], dict[str, str]] = {}
         self._claiming: set[tuple[str, str]] = set()
         self._manual_next: dict[tuple[str, str], float] = {}
+        self._rollback_tasks: set[asyncio.Task[None]] = set()
 
     def status(self, account: str | None) -> dict[str, dict[str, str]]:
         return {group: result.copy() for (owner, group), result in self._status.items()
@@ -64,7 +67,29 @@ class DailyDigest:
 
     def dropped(self, task: CommandTask) -> None:
         if isinstance(task, DigestTask):
+            if task.reserved_day is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    try:
+                        self.settings.release_digest_day(
+                            task.account_id, task.group_id, task.previous_day, expected=task.reserved_day
+                        )
+                    except OSError:
+                        logger.warning("Daily digest reservation rollback failed.")
+                else:
+                    rb = loop.create_task(
+                        self._release_digest_day(
+                            task.account_id, task.group_id, task.previous_day, task.reserved_day
+                        )
+                    )
+                    self._rollback_tasks.add(rb)
+                    rb.add_done_callback(self._rollback_tasks.discard)
             self._record(task, "skipped", "任务被移出队列")
+
+    async def drain_rollbacks(self) -> None:
+        if self._rollback_tasks:
+            await asyncio.gather(*tuple(self._rollback_tasks), return_exceptions=True)
 
     def _recipient(self, group: str, policy: GroupPolicy) -> str:
         if policy.digest_private_qq and policy.digest_private_qq not in self.config.allowed_private_qq:
@@ -176,6 +201,14 @@ class DailyDigest:
             if not claimed:
                 return 409, "今日已触发。"
             reserved_day = checked_at.date().isoformat()
+            task = DigestTask(
+                request_id=task.request_id, account_id=task.account_id, connection_id=task.connection_id,
+                chat_type=task.chat_type, target_id=task.target_id, sender_id=task.sender_id,
+                message_id=task.message_id, command=task.command, argument=task.argument,
+                enqueued_monotonic=task.enqueued_monotonic,
+                group_id=task.group_id, manual=task.manual, policy=task.policy,
+                reserved_day=reserved_day, previous_day=previous_day,
+            )
             if not self.worker._is_task_still_valid(task, self.settings.get_version(account))[0]:
                 await self._release_digest_day(account, group, previous_day, reserved_day)
                 self._record(task, "skipped", "会话或分群设置已变更")

@@ -171,6 +171,37 @@ class CloudLLMClient:
             await self._owned_client.aclose()
             self._owned_client = None
 
+    @staticmethod
+    def _trim_context_budget(
+        system_prompt: str,
+        history: list[ChatMessage],
+        prompt: str,
+        max_context_chars: int,
+    ) -> tuple[list[ChatMessage], str]:
+        """Bound per-turn input context characters, preserving current prompt and newest complete turns."""
+        budget = max(1000, int(max_context_chars))
+        sys_len = len(system_prompt)
+        remaining = max(512, budget - min(sys_len, budget // 2))
+        trimmed_prompt = prompt
+        if len(trimmed_prompt) > remaining:
+            trimmed_prompt = trimmed_prompt[: remaining - 1].rstrip() + "…"
+        hist_budget = remaining - len(trimmed_prompt)
+        if not history or hist_budget <= 0:
+            return [], trimmed_prompt
+        kept_rev: list[ChatMessage] = []
+        used = 0
+        for msg in reversed(history):
+            msg_len = len(msg.content)
+            if used + msg_len > hist_budget:
+                break
+            kept_rev.append(msg)
+            used += msg_len
+        kept = list(reversed(kept_rev))
+        # Avoid starting trimmed history with an orphan assistant turn if we dropped its user message.
+        while kept and kept[0].role == "assistant" and len(kept) < len(history):
+            kept.pop(0)
+        return kept, trimmed_prompt
+
     async def _dispatch_with_model(
         self,
         model: str,
@@ -179,12 +210,18 @@ class CloudLLMClient:
         prompt: str,
         images: Sequence[ImageAttachment] | None = None,
         temperature: float = 0.75,
+        max_output_tokens: int | None = None,
     ) -> str:
         provider = self._config.llm_provider.lower()
         api_key = self._config.active_llm_api_key()
         if not api_key:
             raise LLMError(f"Missing API key for LLM_PROVIDER={provider!r}.")
 
+        eff_max_tokens = (
+            max(64, int(max_output_tokens))
+            if max_output_tokens is not None
+            else self._config.llm_max_output_tokens
+        )
         if provider == "gemini":
             return await self._call_gemini(
                 api_key,
@@ -194,12 +231,26 @@ class CloudLLMClient:
                 prompt,
                 images=images,
                 temperature=temperature,
+                max_output_tokens=eff_max_tokens,
             )
         if provider == "openai":
-            return await self._call_openai(api_key, model, system_prompt, history, prompt)
+            return await self._call_openai(
+                api_key,
+                model,
+                system_prompt,
+                history,
+                prompt,
+                max_output_tokens=eff_max_tokens,
+            )
         if provider == "deepseek":
             return await self._call_deepseek(
-                api_key, model, system_prompt, history, prompt, temperature=temperature
+                api_key,
+                model,
+                system_prompt,
+                history,
+                prompt,
+                temperature=temperature,
+                max_output_tokens=eff_max_tokens,
             )
         raise LLMError(f"Unsupported LLM_PROVIDER: {provider!r}")
 
@@ -210,15 +261,25 @@ class CloudLLMClient:
         prompt: str,
         images: Sequence[ImageAttachment] | None = None,
         temperature: float = 0.75,
+        max_output_tokens: int | None = None,
     ) -> str:
         primary = self._config.llm_model
         fallback = self._config.llm_fallback_model
+        bounded_history, bounded_prompt = self._trim_context_budget(
+            system_prompt, history, prompt, self._config.llm_max_context_chars,
+        )
 
         async def attempt(model: str) -> str:
             try:
                 async with asyncio.timeout(remaining_generation_time(self._config.llm_timeout_sec)):
                     result = await self._dispatch_with_model(
-                        model, system_prompt, history, prompt, images=images, temperature=temperature
+                        model,
+                        system_prompt,
+                        bounded_history,
+                        bounded_prompt,
+                        images=images,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
                     )
             except TimeoutError as exc:
                 if self._health_stats:
@@ -380,6 +441,7 @@ class CloudLLMClient:
         prompt: str,
         images: Sequence[ImageAttachment] | None = None,
         temperature: float = 0.75,
+        max_output_tokens: int | None = None,
     ) -> str:
         url = (
             f"{self._config.gemini_base_url}/v1beta/models/"
@@ -402,10 +464,13 @@ class CloudLLMClient:
                 )
         contents.append({"role": "user", "parts": user_parts})
 
+        gen_cfg: dict[str, object] = {"temperature": temperature}
+        if max_output_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_output_tokens
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "generationConfig": {"temperature": temperature},
+            "generationConfig": gen_cfg,
         }
         client = await self._client()
         headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
@@ -434,6 +499,7 @@ class CloudLLMClient:
         system_prompt: str,
         history: list[ChatMessage],
         prompt: str,
+        max_output_tokens: int | None = None,
     ) -> str:
         url = f"{self._config.openai_base_url}/v1/responses"
         input_items: list[dict[str, str]] = [
@@ -441,11 +507,13 @@ class CloudLLMClient:
         ]
         input_items.append({"role": "user", "content": prompt})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "instructions": system_prompt,
             "input": input_items,
         }
+        if max_output_tokens is not None:
+            payload["max_output_tokens"] = max_output_tokens
         client = await self._client()
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -457,7 +525,7 @@ class CloudLLMClient:
                 token = token[7:].strip()
             headers["cf-aig-authorization"] = f"Bearer {token}"
         data = await _post_llm_json(
-            client, url, headers, payload, "OpenAI", api_key,
+            client, url, headers, payload, "OpenAI", api_key, retry_server_errors=True,
         )
         if isinstance(data.get("output_text"), str) and data["output_text"].strip():
             return data["output_text"]
@@ -479,6 +547,7 @@ class CloudLLMClient:
         history: list[ChatMessage],
         prompt: str,
         temperature: float = 0.75,
+        max_output_tokens: int | None = None,
     ) -> str:
         base = self._config.deepseek_base_url.rstrip("/")
         url = f"{base}/chat/completions"
@@ -487,12 +556,14 @@ class CloudLLMClient:
             messages.append({"role": msg.role, "content": msg.content})
         messages.append({"role": "user", "content": prompt})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "stream": False,
         }
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
         client = await self._client()
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -504,7 +575,7 @@ class CloudLLMClient:
                 token = token[7:].strip()
             headers["cf-aig-authorization"] = f"Bearer {token}"
         data = await _post_llm_json(
-            client, url, headers, payload, "DeepSeek", api_key,
+            client, url, headers, payload, "DeepSeek", api_key, retry_server_errors=True,
         )
         choices = data.get("choices") or []
         if choices and isinstance(choices[0], dict):

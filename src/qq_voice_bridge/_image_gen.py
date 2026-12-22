@@ -255,9 +255,9 @@ class ImageGenQuotaGuard:
         self._global_used = global_used
         self._group_used = group_used
 
-    def _persist_state_locked(self) -> None:
+    def _persist_state_locked(self) -> bool:
         if self._state_path is None:
-            return
+            return True
         payload = {
             "day": self._day,
             "global_used": self._global_used,
@@ -275,6 +275,7 @@ class ImageGenQuotaGuard:
                 encoding="utf-8",
             )
             os.replace(tmp_path, self._state_path)
+            return True
         except OSError as exc:
             if tmp_path is not None:
                 try:
@@ -284,6 +285,7 @@ class ImageGenQuotaGuard:
             logger.warning(
                 "Failed to persist image generation quota (%s).", type(exc).__name__
             )
+            return False
 
     def _ensure_day_locked(self) -> bool:
         today = self._today_fn()
@@ -389,7 +391,27 @@ class ImageGenQuotaGuard:
                 group_reserved=is_group,
                 cooldown_recorded=record_cooldown,
             )
-            self._persist_state_locked()
+            if not self._persist_state_locked():
+                self._in_flight = max(0, self._in_flight - 1)
+                self._global_used = max(0, self._global_used - 1)
+                if is_group:
+                    cur = self._group_used.get(target, 0)
+                    if cur <= 1:
+                        self._group_used.pop(target, None)
+                    else:
+                        self._group_used[target] = cur - 1
+                if sender:
+                    rem = self._active_senders.get(sender, 0) - 1
+                    if rem > 0:
+                        self._active_senders[sender] = rem
+                    else:
+                        self._active_senders.pop(sender, None)
+                if record_cooldown:
+                    if prev_cooldown is None:
+                        self._cooldowns.pop(sender, None)
+                    else:
+                        self._cooldowns[sender] = prev_cooldown
+                return None, "生图配额状态保存失败，请稍后再试。"
             return lease, ""
 
     def release(self, lease: ImageGenLease | None, *, success: bool = True) -> None:

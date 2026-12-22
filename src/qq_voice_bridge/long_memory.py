@@ -542,6 +542,22 @@ class LongTermMemoryStore:
                             )
                             """
                         )
+                        missing_fts = conn.execute(
+                            """
+                            SELECT id, account_id, chat_key, tokens
+                            FROM facts
+                            WHERE tokens != ''
+                              AND id NOT IN (SELECT fact_id FROM facts_fts)
+                            """
+                        ).fetchall()
+                        if missing_fts:
+                            conn.executemany(
+                                "INSERT INTO facts_fts(fact_id, account_id, chat_key, tokens) VALUES (?, ?, ?, ?)",
+                                [
+                                    (int(r["id"]), str(r["account_id"]), str(r["chat_key"]), str(r["tokens"]))
+                                    for r in missing_fts
+                                ],
+                            )
                         self._fts_enabled = True
                     except sqlite3.OperationalError:
                         self._fts_enabled = False
@@ -634,6 +650,7 @@ class LongTermMemoryStore:
         source: str = "auto",
         scope: str | None = None,
         category: str = "fact",
+        expected_generation: tuple[int, int, int] | None = None,
     ) -> LongTermFact | None:
         acct = account_id.strip()
         chat = chat_key.strip()
@@ -659,25 +676,43 @@ class LongTermMemoryStore:
         token_str = " ".join(tokenize_cjk_terms(cleaned))
 
         with self._lock:
+            if (
+                expected_generation is not None
+                and expected_generation != self.get_clear_generation(acct, chat)
+            ):
+                return None
             self._ensure_initialized()
             with self._open_conn() as conn, conn:
                 existing = conn.execute(
-                    "SELECT id, importance, source, category FROM facts WHERE account_id = ? AND chat_key = ? AND norm_hash = ?",
+                    "SELECT id, content, tokens, importance, source, category FROM facts WHERE account_id = ? AND chat_key = ? AND norm_hash = ?",
                     (acct, chat, norm_hash),
                 ).fetchone()
                 if existing is not None:
                     fact_id = int(existing["id"])
                     merged_imp = max(float(existing["importance"]), imp)
-                    merged_src = "manual" if (existing["source"] == "manual" or src == "manual") else "auto"
-                    merged_cat = eff_cat if (eff_cat != "fact" or existing["category"] == "fact") else str(existing["category"])
-                    conn.execute(
-                        """
-                        UPDATE facts
-                        SET content = ?, tokens = ?, importance = ?, source = ?, scope = ?, category = ?, updated_at = ?, last_hit_at = ?
-                        WHERE id = ?
-                        """,
-                        (cleaned, token_str, merged_imp, merged_src, eff_scope, merged_cat, now_iso, now_iso, fact_id),
-                    )
+                    if existing["source"] == "manual" and src == "auto":
+                        # Protect manually authored facts from being altered by automatic extraction.
+                        conn.execute(
+                            """
+                            UPDATE facts
+                            SET importance = ?, last_hit_at = ?
+                            WHERE id = ?
+                            """,
+                            (merged_imp, now_iso, fact_id),
+                        )
+                        sync_tokens = str(existing["tokens"])
+                    else:
+                        merged_src = "manual" if (existing["source"] == "manual" or src == "manual") else "auto"
+                        merged_cat = eff_cat if (eff_cat != "fact" or existing["category"] == "fact") else str(existing["category"])
+                        conn.execute(
+                            """
+                            UPDATE facts
+                            SET content = ?, tokens = ?, importance = ?, source = ?, scope = ?, category = ?, updated_at = ?, last_hit_at = ?
+                            WHERE id = ?
+                            """,
+                            (cleaned, token_str, merged_imp, merged_src, eff_scope, merged_cat, now_iso, now_iso, fact_id),
+                        )
+                        sync_tokens = token_str
                 else:
                     cursor = conn.execute(
                         """
@@ -704,7 +739,8 @@ class LongTermMemoryStore:
                     )
                     assert cursor.lastrowid is not None
                     fact_id = int(cursor.lastrowid)
-                self._sync_fts_row_locked(conn, fact_id, acct, chat, token_str)
+                    sync_tokens = token_str
+                self._sync_fts_row_locked(conn, fact_id, acct, chat, sync_tokens)
                 self._prune_chat_locked(conn, acct, chat)
                 row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
                 return self._row_to_fact(row) if row is not None else None

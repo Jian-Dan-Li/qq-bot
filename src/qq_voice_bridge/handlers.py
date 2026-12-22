@@ -71,6 +71,12 @@ class MessageDeduplicator:
             self._seen.popitem(last=False)
         return True
 
+    def unmark(self, account_id: str, chat_key: str, message_id: str) -> None:
+        """Release a message reservation when handling is cancelled before enqueue."""
+        if not message_id:
+            return
+        self._seen.pop((account_id, chat_key, message_id), None)
+
     def _prune(self, now: float) -> None:
         cutoff = now - self._ttl_sec
         while self._seen:
@@ -262,7 +268,7 @@ class MessageHandler:
             return False
 
         sender_id = _extract_sender_id(event)
-        if not sender_id or sender_id == account_id:
+        if not sender_id or sender_id == account_id or sender_id in self._config.ignored_bot_qq:
             return False
 
         msg_type = str(event.get("message_type", "")).strip().lower()
@@ -292,9 +298,14 @@ class MessageHandler:
             )
             return False
 
-        async with self._chat_lock(account_id, session.connection_id, chat_key):
-            return await self._handle_message(event, session, account_id, chat_type, target_id,
-                                              sender_id, message_id)
+        try:
+            async with self._chat_lock(account_id, session.connection_id, chat_key):
+                return await self._handle_message(event, session, account_id, chat_type, target_id,
+                                                  sender_id, message_id)
+        except asyncio.CancelledError:
+            if message_id:
+                self._dedup.unmark(account_id, chat_key, message_id)
+            raise
 
     async def _handle_message(
         self, event: dict[str, Any], session: SessionState, account_id: str,
@@ -317,11 +328,22 @@ class MessageHandler:
         allow_lookup = policy is None or (not reply_ids and not forward_ids) or self._group_quote_lookup_allowed(
             target_id, sender_id, plain_text, now, policy
         )
-        is_reply_to_bot, quoted_sender_id, quoted_context, quoted_image_urls = (
-            await _message_content._resolve_quoted(
-                self, reply_ids, account_id, chat_type, target_id, allow_lookup=allow_lookup
-            )
-        )
+        lookup_budget_sec = min(max(float(self._config.onebot_action_timeout_sec), 5.0), 20.0)
+        lookup_deadline = asyncio.get_running_loop().time() + lookup_budget_sec
+        is_reply_to_bot = False
+        quoted_sender_id = ""
+        quoted_context = ""
+        quoted_image_urls: tuple[str, ...] = ()
+        if reply_ids:
+            try:
+                async with asyncio.timeout_at(lookup_deadline):
+                    is_reply_to_bot, quoted_sender_id, quoted_context, quoted_image_urls = (
+                        await _message_content._resolve_quoted(
+                            self, reply_ids, account_id, chat_type, target_id, allow_lookup=allow_lookup
+                        )
+                    )
+            except TimeoutError:
+                logger.warning("Quote lookup exceeded shared event budget for %s:%s.", chat_type, target_id)
         is_direct_for_forward = (
             chat_type == "private"
             or account_id in mentions
@@ -329,14 +351,19 @@ class MessageHandler:
         )
         forward_context = ""
         if forward_ids and is_direct_for_forward and allow_lookup:
-            forward_context = await resolve_forward_context(
-                forward_ids,
-                self._fetch_forward_msg,
-                owns_record=lambda record: (
-                    "self_id" in record
-                    and _message_content._quote_belongs_to_chat(record, account_id, chat_type, target_id)
-                ),
-            )
+            try:
+                async with asyncio.timeout_at(lookup_deadline):
+                    forward_context = await resolve_forward_context(
+                        forward_ids,
+                        self._fetch_forward_msg,
+                        owns_record=lambda record: (
+                            "self_id" in record
+                            and _message_content._quote_belongs_to_chat(record, account_id, chat_type, target_id)
+                        ),
+                    )
+            except TimeoutError:
+                logger.warning("Forward lookup exceeded shared event budget for %s:%s.", chat_type, target_id)
+                forward_context = FORWARD_UNAVAILABLE
         if forward_context:
             quoted_context = (
                 f"{quoted_context}\n{forward_context}" if quoted_context else forward_context

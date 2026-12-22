@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import secrets
 import tempfile
@@ -179,7 +180,9 @@ class BridgeApplication:
                 long_memory=self._long_memory,
                 health_stats=self._health_stats,
                 settings=self._settings,
-                summary_generator=self._llm.extract_long_term_facts,
+                summary_generator=(
+                    self._llm.extract_long_term_facts if config.agy_fallback_to_cloud else None
+                ),
             )
             if config.agy_enabled
             else None
@@ -264,6 +267,7 @@ class BridgeApplication:
         )
         self._digest.handler = self._handler
         self._worker._crowd_checker = self._handler.should_at_in_group
+        self._worker._ban_checker = self._handler.is_group_banned
         self._worker._on_bot_message_sent = self._handler.record_bot_message_id
 
     @property
@@ -320,33 +324,51 @@ class BridgeApplication:
         )
 
     async def stop(self) -> None:
+        first_error: Exception | None = None
+
+        async def _stop_step(label: str, action: Any) -> None:
+            nonlocal first_error
+            try:
+                res = action()
+                if inspect.isawaitable(res):
+                    await res
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("Error during application stop (%s): %s", label, type(exc).__name__)
+                if first_error is None:
+                    first_error = exc
+
         try:
             if self._digest_task is not None:
-                self._digest_task.cancel()
-                try:
-                    await self._digest_task
-                except asyncio.CancelledError:
-                    pass
+                digest_task = self._digest_task
                 self._digest_task = None
+                digest_task.cancel()
+                await _stop_step("daily-digest", lambda: digest_task)
             if self._cleanup_task is not None:
-                self._cleanup_task.cancel()
-                try:
-                    await self._cleanup_task
-                except asyncio.CancelledError:
-                    pass
+                cleanup_task = self._cleanup_task
                 self._cleanup_task = None
-            await self._admin.stop()
+                cleanup_task.cancel()
+                await _stop_step("outbox-cleanup", lambda: cleanup_task)
+            await _stop_step("admin", self._admin.stop)
             if self._ws_client is not None:
-                await self._ws_client.stop()
+                await _stop_step("onebot-ws", self._ws_client.stop)
             if self._demo_transport is not None:
-                await self._demo_transport.stop()
-            await self._worker.stop()
+                await _stop_step("demo-transport", self._demo_transport.stop)
+            await _stop_step("worker", self._worker.stop)
             if self._agy is not None:
-                await self._agy.close()
-            self._long_memory.close()
-            await self._llm.close()
-            await self._tts.close()
+                await _stop_step("agy", self._agy.close)
+            await _stop_step("long-memory", self._long_memory.close)
+            await _stop_step("llm", self._llm.close)
+            await _stop_step("tts", self._tts.close)
         finally:
-            await self._image_gen.close()
+            await _stop_step("image-gen", self._image_gen.close)
             if self._demo_dir is not None:
-                self._demo_dir.cleanup()
+                try:
+                    self._demo_dir.cleanup()
+                except Exception as exc:
+                    logger.warning("Error cleaning demo directory: %s", type(exc).__name__)
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error

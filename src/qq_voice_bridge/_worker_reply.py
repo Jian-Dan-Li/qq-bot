@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
+import sqlite3
 from dataclasses import dataclass
 from logging import Logger
 from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
 
 from ._bilibili import is_allowed_cover_url
 from ._group_message import OWNER_ONLY_COMMANDS
-from .agy_client import AgyError
+from ._llm_prompts import _contains_japanese_kana
+from .agy_client import AgyError, _persona_hash
 from .llm_client import LLMError
 from .long_memory import LongTermMemoryStore
 from .models import CommandTask, ImageAttachment
@@ -26,6 +29,8 @@ class _PreparedReply:
     sticker_categories: list[str]
     chosen_sticker: str | None
     cancelled_reason: str = ""
+    persona_hash: str = ""
+    used_agy: bool = False
 
 
 def _cancelled_reply(reason: str) -> _PreparedReply:
@@ -144,6 +149,8 @@ async def prepare_reply(
     if task.chat_type == "group":
         group_policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
         persona = group_policy.persona or persona
+    active_persona_hash = _persona_hash(persona)
+    answered_by_agy = False
     use_long_memory = (
         worker._long_memory is not None
         and (
@@ -201,7 +208,12 @@ async def prepare_reply(
                 inferred = infer_voice_emotion(voice_text, avail_emotions)
             voice_emotion = inferred
     else:
-        history = worker._memory.get_history(task.account_id, task.chat_key)
+        if _accepts_keyword(worker._memory.get_history, "persona_hash"):
+            history = worker._memory.get_history(
+                task.account_id, task.chat_key, persona_hash=active_persona_hash
+            )
+        else:
+            history = worker._memory.get_history(task.account_id, task.chat_key)
         if task.chat_type == "group":
             suffix = task.sender_id[-4:] if len(task.sender_id) >= 4 else (task.sender_id or "")
             speaker_tag = f"群友#{suffix}" if suffix else "群友"
@@ -280,13 +292,7 @@ async def prepare_reply(
 
         long_memory_block = ""
         if use_long_memory and worker._long_memory is not None:
-            recalled = worker._long_memory.recall_facts(
-                task.account_id,
-                task.chat_key,
-                task.argument,
-                limit=worker._config.long_memory_recall_limit,
-            )
-            group_highlights = ()
+            active_bridge_groups: list[str] = []
             if (
                 task.chat_type == "private"
                 and worker._config.long_memory_group_bridge_enabled
@@ -301,6 +307,16 @@ async def prepare_reply(
                         and pol.long_memory_enabled
                     )
                 ]
+
+            def _recall_sync() -> str:
+                assert worker._long_memory is not None
+                recalled = worker._long_memory.recall_facts(
+                    task.account_id,
+                    task.chat_key,
+                    task.argument,
+                    limit=worker._config.long_memory_recall_limit,
+                )
+                group_highlights = ()
                 if active_bridge_groups:
                     group_highlights = tuple(
                         worker._long_memory.recall_group_highlights_for_owner(
@@ -310,10 +326,16 @@ async def prepare_reply(
                             allowed_group_ids=active_bridge_groups,
                         )
                     )
-            long_memory_block = LongTermMemoryStore.format_memory_block(
-                recalled,
-                group_highlights=group_highlights,
-            )
+                return LongTermMemoryStore.format_memory_block(
+                    recalled,
+                    group_highlights=group_highlights,
+                )
+
+            try:
+                long_memory_block = await asyncio.to_thread(_recall_sync)
+            except (sqlite3.Error, OSError) as exc:
+                get_logger().warning("Long-memory recall degraded (%s).", type(exc).__name__)
+                long_memory_block = ""
 
         effective_persona = (
             f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
@@ -322,7 +344,6 @@ async def prepare_reply(
         if _is_group_muted(worker, task):
             return _cancelled_reply("group_muted")
 
-        answered_by_agy = False
         if use_agy and worker._agy is not None:
             try:
                 if use_ja_voice:
@@ -338,6 +359,8 @@ async def prepare_reply(
                     )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
+                    if tts_lang == "all_ja" and voice_text == reply_text and not _contains_japanese_kana(voice_text):
+                        tts_lang = None
                     if bilingual.emotion:
                         voice_emotion = bilingual.emotion
                     elif avail_emotions:
@@ -358,6 +381,13 @@ async def prepare_reply(
                         voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
                 answered_by_agy = True
             except AgyError as exc:
+                if not worker._config.agy_fallback_to_cloud:
+                    get_logger().warning(
+                        "Antigravity route failed for %s (%s); cloud fallback is disabled.",
+                        task.chat_key,
+                        exc,
+                    )
+                    return LLMError("Antigravity route failed and cloud fallback is disabled.")
                 get_logger().warning(
                     "Antigravity route failed for %s (%s); falling back to cloud LLM.",
                     task.chat_key,
@@ -427,4 +457,6 @@ async def prepare_reply(
         memory_user_text=memory_user_text if is_llm_turn else "",
         sticker_categories=avail_stickers,
         chosen_sticker=chosen_sticker,
+        persona_hash=active_persona_hash,
+        used_agy=answered_by_agy,
     )
