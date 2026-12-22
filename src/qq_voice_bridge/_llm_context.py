@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import re
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Callable
+
+from ._llm_cache import PromptCacheHelper
+from .models import ChatMessage
+
+
+@dataclass(frozen=True)
+class ContextInput:
+    prompt: str
+    persona: str = ""
+    behavior_rules: str = ""
+    account_id: str = ""
+    chat_key: str = ""
+    history: tuple[ChatMessage, ...] = ()
+    facts: tuple[str, ...] = ()
+    group_background: tuple[str, ...] = ()
+    quotes: tuple[str, ...] = ()
+    history_revision: str | int = 0
+    clear_generation: int | tuple = 0
+    persona_hash: str = ""
+    long_clear_generation: tuple[int, int, int] | None = None
+    generation_is_current: Callable[[], bool] | None = None
+
+
+@dataclass(frozen=True)
+class BuiltContext:
+    stable_prefix: str
+    dynamic_input: str
+    history: tuple[ChatMessage, ...]
+    persona_hash: str
+    leading_context: str = ""
+
+
+class ContextBuilder:
+    def __init__(self, *, recent_turns=6, summary_chars=600, summary_threshold_chars=4000,
+                 cache_size=128):
+        self._recent_turns = recent_turns
+        self._summary_chars = summary_chars
+        self._threshold = summary_threshold_chars
+        self._cache_size = cache_size
+        self._summaries = OrderedDict()
+
+    @staticmethod
+    def _turns(history):
+        turns = []
+        for message in history:
+            if message.role == "user":
+                turns.append([message])
+            elif turns:
+                turns[-1].append(message)
+        return turns
+
+    @staticmethod
+    def _normalize(text):
+        text = re.sub(r"^\s*\[(?:\u7fa4\u53cb|\u7528\u6237)[^\]]*\]\s*[\uff1a:]?\s*", "", text)
+        return " ".join(text.casefold().split())
+
+    @staticmethod
+    def _terms(text):
+        return set(re.findall(r"[a-z0-9_]{2,}|[\u3400-\u9fff]{2}", text.casefold()))
+
+    def _summary(self, source, persona_hash, early):
+        key = (source.account_id, source.chat_key, persona_hash,
+               source.history_revision, source.clear_generation, source.long_clear_generation)
+        # The content hash also covers callers that do not supply revisions.
+        digest = PromptCacheHelper.digest([(m.role, m.content) for turn in early for m in turn])
+        cached = self._summaries.pop(key, None)
+        if cached is not None and cached[0] == digest:
+            summary = cached[1]
+        else:
+            excerpts = []
+            seen = set()
+            messages = [message for turn in early for message in turn]
+            # Cache a summary of history alone. Request-specific ranking belongs to facts.
+            for index, message in enumerate(messages):
+                for sentence in re.split(r"(?<=[\u3002\uff01\uff1f.!?])|\n", message.content):
+                    clean = " ".join(sentence.split())[:120]
+                    normalized = self._normalize(clean)
+                    if len(clean) >= 8 and normalized not in seen:
+                        seen.add(normalized)
+                        detail = re.search(r"\d|[A-Z][a-z]+|\u51b3\u5b9a|\u8ba1\u5212|\u7528\u6237|\u9879\u76ee|\u65e5\u671f|\u95ee\u9898|\u56e0\u4e3a", clean)
+                        excerpts.append((index, detail is not None, f"{message.role}: {clean}"))
+            ranked = sorted(excerpts, key=lambda item: (item[1], item[0]), reverse=True)
+            selected = []
+            remaining = self._summary_chars
+            for excerpt in ranked:
+                cost = len(excerpt[2]) + 1
+                if cost <= remaining:
+                    selected.append(excerpt)
+                    remaining -= cost
+            summary = "\n".join(line for _, _, line in sorted(selected, key=lambda item: item[0]))
+        self._summaries[key] = (digest, summary)
+        while len(self._summaries) > self._cache_size:
+            self._summaries.popitem(last=False)
+        return summary
+
+    def build(self, source: ContextInput, *, max_chars: int, summary_enabled=True) -> BuiltContext:
+        stable = "\n\n".join(part for part in (source.persona, source.behavior_rules) if part)
+        persona_hash = source.persona_hash or PromptCacheHelper.digest(source.persona)
+        required = "\n\n".join(
+            part for part in ("引用\n" + "\n".join(source.quotes) if source.quotes else "", source.prompt)
+            if part
+        )
+        remaining = max_chars - len(stable) - len(required) - 4
+        turns = self._turns(source.history)
+        kept = []
+        recent_chars = 0
+        for turn in reversed(turns[-self._recent_turns:] if summary_enabled else turns):
+            cost = sum(len(message.content) + 12 for message in turn)
+            if cost > remaining or (summary_enabled and kept and recent_chars + cost > self._threshold):
+                break
+            kept.append(turn)
+            remaining -= cost
+            recent_chars += cost
+        early = turns[:len(turns) - len(kept)]
+        kept_messages = tuple(message for turn in reversed(kept) for message in turn)
+        sections = {}
+        seen = {self._normalize(text) for text in (*source.quotes, source.prompt)}
+        seen.update(self._normalize(message.content) for message in source.history)
+
+        def fill(label, candidates):
+            nonlocal remaining
+            accepted = []
+            for candidate in candidates:
+                normalized = self._normalize(candidate)
+                cost = len(candidate) + 2 + (len(label) + 3 if not accepted else 0)
+                if normalized and normalized not in seen and cost <= remaining:
+                    accepted.append(candidate)
+                    remaining -= cost
+                    seen.add(normalized)
+            if accepted:
+                sections[label] = label + "\n" + "\n".join(accepted)
+
+        terms = self._terms(source.prompt + "\n" + "\n".join(source.quotes))
+        facts = sorted(source.facts, key=lambda fact: -len(self._terms(fact) & terms))
+        fill("长期事实", facts)
+        if early and summary_enabled and (
+            len(turns) > self._recent_turns or
+            sum(len(message.content) + 12 for message in source.history) > self._threshold
+        ):
+            fill("历史摘要", (self._summary(source, persona_hash, early),))
+        normalized_background = ((line, self._normalize(line)) for line in reversed(source.group_background))
+        background = (
+            line for line, body in normalized_background
+            if len(body) >= 4 and any(char.isalnum() for char in body)
+            and not re.fullmatch(r"(.)\1+", body)
+            and not re.fullmatch(r"(?:\s*\[(?:表情|图片|动画表情)[^\]]*\]\s*)+", body)
+        )
+        fill("群聊背景", background)
+        background_section = sections.pop("\u7fa4\u804a\u80cc\u666f", "")
+        tail = "\n\n".join(part for part in (background_section, required) if part)
+        return BuiltContext(stable, tail, kept_messages, persona_hash, "\n\n".join(sections.values()))

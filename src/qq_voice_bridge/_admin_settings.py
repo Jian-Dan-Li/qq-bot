@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from dataclasses import asdict
 from typing import Any
 
 from aiohttp import web
 
 from ._group_policy import is_group_id
+from ._llm_budget import BudgetLedger
+from ._llm_router import ModelRouter
 from .long_memory import VALID_FACT_CATEGORIES
-from .settings import VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError
+from .settings import (
+    VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, LLMPolicyConflictError, validate_llm_model,
+)
 
 _VALID_CHAT_KEY_RE = re.compile(r"^(?:private|group):[0-9]{1,20}$", re.ASCII)
 _MAX_JSON_BYTES = 64 * 1024
@@ -20,7 +25,107 @@ def _is_valid_chat_key(value: object) -> bool:
     return isinstance(value, str) and bool(_VALID_CHAT_KEY_RE.fullmatch(value.strip()))
 
 
+def _public_llm_model(model: str) -> bool:
+    try:
+        validate_llm_model(model)
+    except ValueError:
+        return False
+    return True
+
+
+def _llm_service_unavailable() -> web.Response:
+    return web.json_response({"error": "模型调度存储暂不可用。"}, status=503)
+
+
 class SettingsHandlers:
+    def _public_llm_circuits(self) -> list[dict]:
+        if self._llm_runtime is None:
+            return []
+        return [
+            item for item in self._llm_runtime.get_circuits()
+            if item["provider"] in {"gemini", "openai", "deepseek", "agy"}
+            and (not item["model"] or _public_llm_model(item["model"]))
+        ]
+
+    async def _llm_overview(self, account: str | None) -> dict:
+        empty = {**BudgetLedger._aggregate([], []), "range_key": "24h", "alert_counts": {}, "circuits": []}
+        if self._llm_runtime is None:
+            return empty
+        try:
+            snapshot = await asyncio.to_thread(self._llm_runtime.get_overview, account, compact=True)
+        except (OSError, sqlite3.Error):
+            return empty
+        if account != self._active_account():
+            return empty
+        return {**snapshot, "circuits": self._public_llm_circuits()}
+
+    async def _handle_llm_metrics(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        range_key = request.query.get("range", "24h")
+        if range_key not in {"24h", "7d"} or len(request.query.getall("range", [])) > 1:
+            return web.json_response({"error": "统计范围只能是 24h 或 7d。"}, status=400)
+        account = self._active_account()
+        scope = "account" if account else "global"
+        if self._llm_runtime is None:
+            return web.json_response({
+                **BudgetLedger._aggregate([], []), "range_key": range_key, "trend": [],
+                "models": {}, "alerts": [], "circuits": [], "scope": scope,
+            })
+        try:
+            data = await asyncio.to_thread(self._llm_runtime.get_metrics, range_key, account)
+        except (OSError, sqlite3.Error):
+            return _llm_service_unavailable()
+        if account != self._active_account():
+            return web.json_response({"error": "活跃账号已切换，请刷新统计。"}, status=409)
+        models = data.pop("by_model")
+        return web.json_response({
+            **data, "models": {key: value for key, value in models.items() if _public_llm_model(key)},
+            "circuits": self._public_llm_circuits(), "scope": scope,
+        })
+
+    def _llm_policy_response(self) -> web.Response:
+        policy, revision = self._settings.get_llm_policy_and_revision()
+        policy = {
+            "smart_routing_enabled": self._config.llm_smart_routing_enabled,
+            "context_summary_enabled": self._config.llm_context_summary_enabled,
+            "cache_enabled": True,
+            **policy,
+        }
+        router = self._llm_runtime.router if self._llm_runtime is not None else ModelRouter(
+            self._config, self._settings,
+        )
+        candidates = [item for item in router.candidate_inventory(policy)
+                      if _public_llm_model(item["model"]) and _public_llm_model(item["id"])]
+        return web.json_response({"policy": policy, "revision": revision, "candidates": candidates})
+
+    async def _handle_llm_policy(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        if request.method in {"GET", "HEAD"}:
+            return self._llm_policy_response()
+        body = await self._read_json_object(request, max_bytes=32 * 1024)
+        if set(body) != {"revision", "policy"}:
+            return web.json_response({"error": "请同时提交配置版本和策略。"}, status=400)
+        try:
+            await asyncio.to_thread(self._settings.set_llm_policy, body["policy"], revision=body["revision"])
+        except ValueError:
+            return web.json_response({"error": "策略或配置版本无效。"}, status=400)
+        except LLMPolicyConflictError:
+            return web.json_response({"error": "配置版本已变化，请重新读取。"}, status=409)
+        except OSError:
+            return _llm_service_unavailable()
+        return self._llm_policy_response()
+
+    async def _handle_llm_reset_circuits(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        if await self._read_json_object(request, max_bytes=1024):
+            return web.json_response({"error": "复位请求应为空对象。"}, status=400)
+        if self._llm_runtime is not None:
+            self._llm_runtime.reset_circuits()
+        return web.json_response({"ok": True, "circuits": self._public_llm_circuits()})
+
     def _media_status(self) -> dict[str, Any]:
         return {
             "media_tools": self._settings.get_media_tools(self._config),

@@ -19,6 +19,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
+from ._llm_budget import UsageReport, estimate_tokens, parse_usage
+from ._llm_resilience import ErrorCategory
+from ._llm_router import CallContext
+from .settings import validate_llm_model
 from ._health_stats import HealthStats
 from ._llm_prompts import (
     _contains_japanese_kana,
@@ -446,6 +450,8 @@ def _extract_event_text(event: dict[str, Any]) -> tuple[str | None, str | None, 
 
 @dataclass
 class _TurnStreamBudget:
+    usage: UsageReport | None = None
+    submitted: bool = False
     bytes_read: int = 0
     events_read: int = 0
     delta_chars: int = 0
@@ -492,6 +498,7 @@ class AgyCliClient:
         failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
         failure_cooldown_sec: float = DEFAULT_FAILURE_COOLDOWN_SEC,
         summary_generator: Callable[[str, str], Awaitable[str]] | None = None,
+        scoped_summary_generator: Callable[..., Awaitable[str]] | None = None,
     ) -> None:
         self._config = config
         self._long_memory = long_memory
@@ -500,6 +507,7 @@ class AgyCliClient:
         self._clock = clock
         self._settings = settings
         self._summary_generator = summary_generator
+        self._scoped_summary_generator = scoped_summary_generator
         self._rate_limit_cooldown_sec = max(5.0, float(rate_limit_cooldown_sec))
         self._failure_threshold = max(1, int(failure_threshold))
         self._failure_cooldown_sec = max(5.0, float(failure_cooldown_sec))
@@ -816,6 +824,7 @@ class AgyCliClient:
                 with allowlist.open("x", encoding="utf-8") as handle:
                     json.dump([os.path.normcase(str(path.resolve())) for path in staged_images], handle)
             async with asyncio.timeout(timeout_sec):
+                budget.submitted = True
                 proc.stdin.write((payload + "\n").encode("utf-8"))
                 await proc.stdin.drain()
                 if oneshot:
@@ -866,6 +875,10 @@ class AgyCliClient:
                     if cid and _SAFE_CONV_ID_RE.fullmatch(cid):
                         resolved_conv = cid
                     if status is not None:
+                        result = obj.get("result")
+                        budget.usage = (
+                            parse_usage(result) if isinstance(result, dict) else None
+                        ) or parse_usage(obj)
                         if oneshot and proc.returncode not in (None, 0):
                             raise AgyError(f"agy failed (rc={proc.returncode}).")
                         if status != "SUCCESS":
@@ -953,16 +966,22 @@ class AgyCliClient:
         self,
         history: Sequence[ChatMessage],
         previous_summary: str,
+        *, call_ctx: CallContext | None = None,
     ) -> str:
         if not history and not previous_summary.strip():
             return ""
-        if self._summary_generator is not None:
+        scoped = self._scoped_summary_generator if call_ctx is not None else None
+        if scoped is not None or self._summary_generator is not None:
             sys_prompt, user_prompt = build_session_handoff_prompts(history, previous_summary)
             if sys_prompt and user_prompt:
                 summary_timeout = min(6.0, max(1.5, float(self._config.agy_timeout_sec) * 0.25))
                 try:
                     async with asyncio.timeout(summary_timeout):
-                        raw = await self._summary_generator(sys_prompt, user_prompt)
+                        if scoped is not None:
+                            raw = await scoped(sys_prompt, user_prompt, call_ctx=call_ctx)
+                        else:
+                            assert self._summary_generator is not None
+                            raw = await self._summary_generator(sys_prompt, user_prompt)
                     cleaned = sanitize_handoff_summary(raw)
                     if cleaned:
                         return cleaned
@@ -983,6 +1002,7 @@ class AgyCliClient:
         long_memory_block: str,
         staged_images: Sequence[Path],
         handoff_summary: str = "",
+        preserve_history: bool = False,
     ) -> str:
         parts: list[str] = []
         if is_fresh_session:
@@ -996,7 +1016,7 @@ class AgyCliClient:
                     + safe_handoff
                 )
             if history:
-                recent = history[-6:] if safe_handoff else history[-12:]
+                recent = history if preserve_history else history[-6 if safe_handoff else -12:]
                 lines = [
                     f"{'用户' if m.role == 'user' else '你'}: {m.content}"
                     for m in recent
@@ -1030,18 +1050,34 @@ class AgyCliClient:
         persona: str,
         long_memory_block: str = "",
         images: Sequence[ImageAttachment] | None = None,
+        model_override: str | None = None,
+        stream_budget: _TurnStreamBudget | None = None,
+        handoff_context: CallContext | None = None,
+        clear_generation: int | tuple = 0,
+        long_clear_generation: tuple[int, int, int] | None = None,
+        generation_is_current: Callable[[], bool] | None = None,
     ) -> str:
-        is_probe = self._acquire_circuit_slot()
+        runtime_budget = stream_budget
+        is_probe = self._acquire_circuit_slot() if runtime_budget is None else False
+
+        def current() -> bool:
+            return ((generation_is_current is None or generation_is_current())
+                    and (long_clear_generation is None or self._long_memory is None
+                         or self._long_memory.get_clear_generation(account_id, chat_key) == long_clear_generation))
         try:
             binary = self._binary_path()
             sandbox_root = self._ensure_sandbox()
-            model = self.active_model()
+            model = self.active_model() if model_override is None else validate_llm_model(model_override)
             effort = self._config.agy_effort.strip()
             p_hash = _persona_hash(persona)
+            if runtime_budget is not None:
+                p_hash = _persona_hash(f"{p_hash}:{clear_generation!r}:{long_clear_generation!r}")
             session_key = f"{account_id.strip()}:{chat_key.strip()}"
             lock = self._get_session_lock(session_key)
 
             async with lock:
+                if not current():
+                    raise AgyError("Session was reset.")
                 # Register invalidation handle BEFORE any async rotation/summarization I/O
                 # so concurrent reset_session() / /clear can never be missed (no zombie handoff).
                 invalidated = self._active_turns[session_key] = asyncio.Event()
@@ -1067,9 +1103,9 @@ class AgyCliClient:
                             should_rotate = True
                             if (hit_capacity or model_changed) and not persona_changed and not idle_expired:
                                 carry_handoff = await self._prepare_rotation_handoff(
-                                    history, existing.handoff_summary
+                                    history, existing.handoff_summary, call_ctx=handoff_context,
                                 )
-                                if invalidated.is_set():
+                                if invalidated.is_set() or not current():
                                     raise AgyError("Session was reset.")
                                 logger.info(
                                     "Rotating AGY session for %s (turns=%d, chars=%d, handoff=%d chars).",
@@ -1081,7 +1117,7 @@ class AgyCliClient:
                     if should_rotate:
                         async with self._pool_lock:
                             await self._evict_warm_locked(session_key)
-                        if invalidated.is_set():
+                        if invalidated.is_set() or not current():
                             raise AgyError("Session was reset.")
                         if self._long_memory is not None:
                             self._long_memory.clear_agy_session(account_id, chat_key)
@@ -1099,10 +1135,11 @@ class AgyCliClient:
                         long_memory_block=long_memory_block,
                         staged_images=staged_images,
                         handoff_summary=active_handoff if is_fresh else "",
+                        preserve_history=runtime_budget is not None,
                     )
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
                     turn_deadline = self._clock() + timeout_sec
-                    stream_budget = _TurnStreamBudget()
+                    stream_budget = runtime_budget or _TurnStreamBudget()
                     use_warm = self._config.agy_warm_pool_size > 0
                     raw_reply = ""
                     new_conv_id = conv_id or ""
@@ -1123,6 +1160,8 @@ class AgyCliClient:
                         except AgyOutputLimitError:
                             raise
                         except AgyError as exc:
+                            if runtime_budget is not None:
+                                raise
                             if invalidated.is_set():
                                 raise AgyError("Session was reset.") from exc
                             if _is_rate_limit_error(str(exc)):
@@ -1159,7 +1198,7 @@ class AgyCliClient:
                             stream_budget=stream_budget,
                         )
 
-                    if invalidated.is_set():
+                    if invalidated.is_set() or not current():
                         raise AgyError("Session was reset.")
                     if self._long_memory is not None and new_conv_id:
                         same_conv = bool(existing and existing.conversation_id == new_conv_id)
@@ -1178,17 +1217,20 @@ class AgyCliClient:
                             updated_ts=time.time(),
                             context_chars=next_context_chars,
                             handoff_summary=active_handoff,
+                            **({"expected_generation": long_clear_generation}
+                               if long_clear_generation is not None else {}),
                         )
                     if self._health_stats is not None:
                         self._health_stats.record("llm_success")
-                    self._record_circuit_success()
+                    if runtime_budget is None:
+                        self._record_circuit_success()
                     return raw_reply
                 except TimeoutError as exc:
-                    if not invalidated.is_set():
+                    if runtime_budget is None and not invalidated.is_set():
                         self._record_circuit_failure("timeout", is_probe=is_probe)
                     raise AgyError("Antigravity CLI request timed out.") from exc
                 except AgyError as exc:
-                    if not invalidated.is_set():
+                    if runtime_budget is None and not invalidated.is_set():
                         self._record_circuit_failure(str(exc), is_probe=is_probe)
                     raise
                 finally:
@@ -1197,6 +1239,80 @@ class AgyCliClient:
         finally:
             if is_probe:
                 self._circuit_probing = False
+
+    async def complete_with_meta(
+        self, system_prompt: str, prompt: str, *, history: Sequence[ChatMessage] = (),
+        images: Sequence[ImageAttachment] = (), model_override: str | None = None,
+        account_id: str = "", chat_key: str = "", persona: str = "", leading_context: str = "",
+        clear_generation: int | tuple = 0,
+        long_clear_generation: tuple[int, int, int] | None = None,
+        generation_is_current: Callable[[], bool] | None = None,
+        handoff_context: CallContext | None = None,
+    ) -> tuple[str, UsageReport]:
+        """Run one metered exchange and retain the AGY session for scoped conversations."""
+        if account_id and chat_key:
+            budget = _TurnStreamBudget()
+            try:
+                result = await self._execute_session_turn(
+                    account_id=account_id, chat_key=chat_key, system_prompt=system_prompt,
+                    user_prompt=prompt, history=history, persona=persona, images=images,
+                    long_memory_block=leading_context, clear_generation=clear_generation,
+                    model_override=model_override, stream_budget=budget, handoff_context=handoff_context,
+                    long_clear_generation=long_clear_generation, generation_is_current=generation_is_current,
+                )
+            except (AgyError, OSError) as exc:
+                raise self._runtime_error(exc, budget) from None
+            return result, budget.usage or UsageReport(
+                estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(leading_context)
+                + sum(estimate_tokens(item.content) for item in history) + 1024 * len(images),
+                estimate_tokens(result), source="estimated",
+            )
+        model = self.active_model() if model_override is None else validate_llm_model(model_override)
+        try:
+            binary = self._binary_path()
+            sandbox = self._ensure_sandbox()
+            staged = self._stage_turn_images(sandbox, images)
+        except (AgyError, OSError, ValueError):
+            exc = AgyError("Unable to prepare AGY request.")
+            exc.error_kind = ErrorCategory.INVALID_REQUEST
+            exc.committed = False
+            raise exc from None
+        budget = _TurnStreamBudget()
+        try:
+            composed = self._compose_turn_prompt(
+                is_fresh_session=True, system_prompt=system_prompt, user_prompt=prompt,
+                history=history, long_memory_block=leading_context, staged_images=staged, preserve_history=True,
+            )
+            try:
+                result, _ = await self._run_oneshot_turn(
+                    composed, conversation_id=None, sandbox_root=sandbox, binary=binary, model=model,
+                    effort=self._config.agy_effort, timeout_sec=self._config.agy_timeout_sec,
+                    staged_images=staged, stream_budget=budget,
+                )
+            except (AgyError, OSError) as original:
+                raise self._runtime_error(original, budget) from None
+            return result, budget.usage or UsageReport(
+                estimate_tokens(composed) + 1024 * len(images), estimate_tokens(result), source="estimated",
+            )
+        finally:
+            self._cleanup_staged_images(staged)
+
+    @staticmethod
+    def _runtime_error(original: Exception, budget: _TurnStreamBudget) -> AgyError:
+        exc = AgyError("AGY request failed.")
+        if not budget.submitted:
+            exc.error_kind = (ErrorCategory.INVALID_REQUEST if str(original) == "Session was reset."
+                              else ErrorCategory.NETWORK)
+        elif any(code in str(original).casefold() for code in ("insufficient_quota", "quota_exhausted")):
+            exc.error_kind = ErrorCategory.QUOTA_EXHAUSTED
+        elif "model_not_found" in str(original).casefold():
+            exc.error_kind = ErrorCategory.MODEL_UNAVAILABLE
+        elif _is_rate_limit_error(str(original)):
+            exc.error_kind = ErrorCategory.RATE_LIMITED
+        else:
+            exc.error_kind = ErrorCategory.UNKNOWN_OUTCOME
+        exc.committed = exc.error_kind == ErrorCategory.UNKNOWN_OUTCOME
+        return exc
 
     async def generate_reply_with_sticker(
         self,
@@ -1209,6 +1325,7 @@ class AgyCliClient:
         sticker_categories: Sequence[str] | None = None,
         images: Sequence[ImageAttachment] | None = None,
         long_memory_block: str = "",
+        model_override: str | None = None,
     ) -> tuple[str, str | None]:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1228,6 +1345,7 @@ class AgyCliClient:
             persona=persona or self._config.bot_persona,
             long_memory_block=long_memory_block,
             images=images,
+            model_override=model_override,
         )
         stripped, chosen = extract_sticker_tag(raw, allowed_categories=valid_cats)
         cleaned = sanitize_spoken_text(stripped, self._config.max_reply_chars)
@@ -1250,6 +1368,7 @@ class AgyCliClient:
         voice_emotions: Sequence[str] | None = None,
         images: Sequence[ImageAttachment] | None = None,
         long_memory_block: str = "",
+        model_override: str | None = None,
     ) -> BilingualReply:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1269,6 +1388,7 @@ class AgyCliClient:
             persona=persona or self._config.bot_persona,
             long_memory_block=long_memory_block,
             images=images,
+            model_override=model_override,
         )
         parsed = _parse_bilingual_json(raw)
         if parsed is not None:

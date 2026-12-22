@@ -19,6 +19,10 @@ from ._worker_delivery import (
     BUSY_NOTICE_COOLDOWN_SEC, MAX_BUSY_NOTICES, TEXT_BUSY_MESSAGE, DeliveryTimeout,
     WorkerDelivery, _mode_sends_text,
 )
+from ._llm_budget import BudgetDeniedError, BUDGET_LIMIT_MESSAGE
+from ._llm_context import ContextInput
+from ._llm_router import CallContext
+from ._llm_runtime import LLMRuntime
 from ._health_stats import HealthStats
 from .config import BridgeConfig
 from .llm_client import (
@@ -81,6 +85,7 @@ class BridgeWorker(WorkerDelivery):
         bilibili_resolver: BilibiliResolver | None = None,
         image_gen_client: ImageGenClient | None = None,
         image_gen_quota: ImageGenQuotaGuard | None = None,
+        llm_runtime: LLMRuntime | None = None,
     ) -> None:
         self._health_stats = health_stats
         self._config = config
@@ -94,6 +99,7 @@ class BridgeWorker(WorkerDelivery):
         self._discarded_draws: set[asyncio.Task[Path]] = set()
         self._image_gen_quota = image_gen_quota or ImageGenQuotaGuard()
         self._llm = llm_client
+        self._llm_runtime = llm_runtime
         self._tts = tts_client
         self._transport = transport
         self.daily_digest = DailyDigest(self)
@@ -468,6 +474,32 @@ class BridgeWorker(WorkerDelivery):
             return False
         return bool(self._settings.resolve_group_policy(task.target_id, self._config).muted)
 
+    @staticmethod
+    def _llm_call_context(task: CommandTask, purpose: str, *, provider: str = "") -> CallContext:
+        return CallContext(
+            account_id=task.account_id, chat_type=task.chat_type, chat_target=task.target_id,
+            sender_id=task.sender_id, purpose=purpose, provider=provider,
+            scope_group_id=task.target_id if task.chat_type == "group" else "",
+            scope_user_id=task.sender_id,
+        )
+
+    def _llm_context_for_task(self, task: CommandTask, persona: str) -> ContextInput:
+        _, revision = self._memory.session_snapshot(task.account_id, task.chat_key)
+        short_gen = self._memory.get_clear_generation(task.account_id, task.chat_key)
+        long_gen = (self._long_memory.get_clear_generation(task.account_id, task.chat_key)
+                    if self._long_memory is not None else None)
+
+        def current() -> bool:
+            return (short_gen == self._memory.get_clear_generation(task.account_id, task.chat_key)
+                    and (self._long_memory is None or long_gen == self._long_memory.get_clear_generation(
+                        task.account_id, task.chat_key,
+                    )))
+
+        return ContextInput(
+            "", persona, account_id=task.account_id, chat_key=task.chat_key, history_revision=revision,
+            clear_generation=short_gen, long_clear_generation=long_gen, generation_is_current=current,
+        )
+
     def _is_task_still_valid(self, task: CommandTask, expected_mode_version: int) -> tuple[bool, str]:
         session = self._transport.session_state
         if not session.connected or not session.authorized:
@@ -609,6 +641,15 @@ class BridgeWorker(WorkerDelivery):
                 infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
                 get_logger=lambda: logger,
             )
+        if isinstance(reply, BudgetDeniedError):
+            self._record_log(
+                task, mode=mode, stage="llm", status="skipped", start_ts=start_ts,
+                detail=f"budget_denied:{reply.dimension}",
+            )
+            if not task.is_chime_in:
+                await self._deliver_text(task, BUDGET_LIMIT_MESSAGE, mode, mode_version, start_ts,
+                                         stage="llm_budget_denied")
+            return
         if isinstance(reply, LLMError):
             self._record_log(
                 task,
@@ -829,12 +870,14 @@ class BridgeWorker(WorkerDelivery):
         self._extract_counters[scope] = count
         if len(self._extract_counters) > 512:
             self._extract_counters.pop(next(iter(self._extract_counters)), None)
-        allow_cloud_extract = (not used_agy) or self._config.agy_fallback_to_cloud
+        allow_cloud_extract = self._config.agy_fallback_to_cloud or (
+            self._llm_runtime is None and not used_agy
+        )
         if (
             allow_cloud_extract
             and count % 4 == 0
             and not self._stop_event.is_set()
-            and hasattr(self._llm, "extract_long_term_facts")
+            and (self._llm_runtime is not None or hasattr(self._llm, "extract_long_term_facts"))
             and len(self._extract_tasks) < 4
         ):
             history_snapshot = self._memory.get_history(task.account_id, task.chat_key)[-8:]
@@ -847,6 +890,7 @@ class BridgeWorker(WorkerDelivery):
                     memory_generation,
                     expected_long_gen,
                     chat_type=task.chat_type,
+                    **({"agy_origin": used_agy} if self._llm_runtime is not None else {}),
                 ),
                 name=f"long-memory-extract:{task.chat_key}",
             )
@@ -863,6 +907,7 @@ class BridgeWorker(WorkerDelivery):
         expected_long_generation: tuple[int, int, int] | None = None,
         *,
         chat_type: str | None = None,
+        agy_origin: bool = False,
     ) -> None:
         if self._long_memory is None or self._stop_event.is_set():
             return
@@ -884,7 +929,28 @@ class BridgeWorker(WorkerDelivery):
             return
         try:
             async with asyncio.timeout(min(self._config.llm_timeout_sec, 15.0)):
-                raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)  # type: ignore[attr-defined]
+                if self._llm_runtime is not None:
+                    if not self._config.agy_fallback_to_cloud:
+                        return
+                    target = chat_key.partition(":")[2]
+                    ctx = CallContext(
+                        account_id=account_id, chat_type=eff_chat_type, chat_target=target,
+                        sender_id=speaker_id, purpose="extract", agy_origin=agy_origin, cloud_only=True,
+                    )
+                    def current() -> bool:
+                        return (self._long_memory is not None
+                                and expected_generation == self._memory.get_clear_generation(account_id, chat_key)
+                                and expected_long_generation == self._long_memory.get_clear_generation(account_id, chat_key))
+                    raw = await self._llm_runtime.extract_long_term_facts(
+                        sys_prompt, user_prompt, call_ctx=ctx,
+                        context=ContextInput(
+                            user_prompt, account_id=account_id, chat_key=chat_key,
+                            clear_generation=expected_generation, long_clear_generation=expected_long_generation,
+                            generation_is_current=current,
+                        ),
+                    )
+                else:
+                    raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)  # type: ignore[attr-defined]
         except Exception as exc:
             logger.debug("Background long-memory extraction skipped (%s).", type(exc).__name__)
             return

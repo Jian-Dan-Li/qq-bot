@@ -320,7 +320,7 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert head_resp.status == 200
         assert await head_resp.read() == b""
 
-        scripts = ['admin', 'admin-nav', 'admin-editors', 'admin-groups', 'admin-memory', 'admin-stickers', 'admin-status']
+        scripts = ['admin', 'admin-nav', 'admin-editors', 'admin-groups', 'admin-memory', 'admin-stickers', 'admin-llm', 'admin-status']
         assert re.findall(r"<script\b[^>]*>", body) == [
             f'<script src="/assets/{name}.js" defer>' for name in scripts
         ]

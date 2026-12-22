@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from ._health_stats import HealthStats
+from ._llm_budget import BudgetLedger
+from ._llm_runtime import LLMRuntime
 from .admin_server import AdminServer
 from .agy_client import AgyCliClient
 from .config import BridgeConfig
@@ -150,12 +152,15 @@ class BridgeApplication:
                 settings_file=demo_root / "account_modes.json",
                 memory_file=demo_root / "memory.json",
                 long_memory_file=demo_root / "long_memory.db",
+                llm_budget_file=Path(":memory:"),
                 agy_enabled=False,
                 agy_sandbox_dir=demo_root / "agy-sandbox",
                 stickers_dir=demo_root / "stickers",
                 tts_emotion_refs_file=demo_root / "voice_refs.json",
             )
 
+        if config.llm_budget_file == Path("data/llm_budget.db"):
+            config = replace(config, llm_budget_file=config.settings_file.parent / "llm_budget.db")
         self._config = config
         self._settings = AccountSettingsStore(
             config.settings_file,
@@ -180,12 +185,15 @@ class BridgeApplication:
                 long_memory=self._long_memory,
                 health_stats=self._health_stats,
                 settings=self._settings,
-                summary_generator=(
-                    self._llm.extract_long_term_facts if config.agy_fallback_to_cloud else None
-                ),
+                scoped_summary_generator=(self._generate_handoff if config.agy_fallback_to_cloud else None),
             )
             if config.agy_enabled
             else None
+        )
+        self._llm_ledger = BudgetLedger(config.llm_budget_file)
+        self._llm_runtime = LLMRuntime(
+            config, self._settings, ledger=self._llm_ledger, cloud_llm=self._llm, agy_client=self._agy,
+            cloud_factory=lambda cfg: CloudLLMClient(cfg, health_stats=self._health_stats),
         )
         self._tts: GPTSoVITSClient = GPTSoVITSClient(config, settings=self._settings)
         self._demo_transport: DemoOneBotTransport | None = None
@@ -232,6 +240,7 @@ class BridgeApplication:
             sticker_store=self._stickers,
             long_memory=self._long_memory,
             agy_client=self._agy,
+            llm_runtime=self._llm_runtime,
         )
         self._digest = self._worker.daily_digest
         self._digest.demo_mode = demo_mode
@@ -243,6 +252,7 @@ class BridgeApplication:
             settings=self._settings,
             transport=transport,
             worker=self._worker,
+            llm_runtime=self._llm_runtime,
             tts_client=self._tts,
             health_stats=self._health_stats,
             sticker_store=self._stickers,
@@ -250,6 +260,9 @@ class BridgeApplication:
             demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,
         )
         self._cleanup_task: asyncio.Task[None] | None = None
+
+    async def _generate_handoff(self, system_prompt: str, user_prompt: str, *, call_ctx):
+        return await self._llm_runtime.generate_handoff(system_prompt, user_prompt, call_ctx=call_ctx)
 
     def _install_handler(self) -> None:
         self._handler = MessageHandler(
@@ -356,12 +369,14 @@ class BridgeApplication:
             if self._demo_transport is not None:
                 await _stop_step("demo-transport", self._demo_transport.stop)
             await _stop_step("worker", self._worker.stop)
+            await _stop_step("llm-runtime", self._llm_runtime.close)
             if self._agy is not None:
                 await _stop_step("agy", self._agy.close)
             await _stop_step("long-memory", self._long_memory.close)
             await _stop_step("llm", self._llm.close)
             await _stop_step("tts", self._tts.close)
         finally:
+            await _stop_step("llm-ledger", self._llm_ledger.close)
             await _stop_step("image-gen", self._image_gen.close)
             if self._demo_dir is not None:
                 try:

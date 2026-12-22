@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from logging import Logger
 from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
 
 from ._bilibili import is_allowed_cover_url
 from ._group_message import OWNER_ONLY_COMMANDS
+from ._llm_budget import BudgetDeniedError
 from ._llm_prompts import _contains_japanese_kana
 from .agy_client import AgyError, _persona_hash
 from .llm_client import LLMError
@@ -132,7 +133,7 @@ async def prepare_reply(
     download_images_for_vision: Callable[..., Awaitable[list[ImageAttachment]]],
     infer_voice_emotion: Callable[[str, Sequence[str]], str],
     get_logger: Callable[[], Logger],
-) -> _PreparedReply | LLMError:
+) -> _PreparedReply | LLMError | BudgetDeniedError:
     """Prepare reply content before the worker rechecks delivery eligibility."""
     if _is_group_muted(worker, task):
         return _cancelled_reply("group_muted")
@@ -151,6 +152,10 @@ async def prepare_reply(
         persona = group_policy.persona or persona
     active_persona_hash = _persona_hash(persona)
     answered_by_agy = False
+    runtime = worker._llm_runtime
+    structured = worker._llm_context_for_task(task, persona) if runtime is not None and (
+        is_llm_turn or (task.command == "say" and use_ja_voice)
+    ) else None
     use_long_memory = (
         worker._long_memory is not None
         and (
@@ -161,7 +166,7 @@ async def prepare_reply(
     use_agy = (
         is_llm_turn
         and worker._config.agy_enabled
-        and worker._agy is not None
+        and (worker._agy is not None or runtime is not None)
         and (
             (task.chat_type == "private" and worker._config.agy_private_enabled)
             or (task.chat_type == "group" and group_policy is not None and group_policy.llm_route == "agy")
@@ -191,17 +196,25 @@ async def prepare_reply(
     elif task.command == "say":
         reply_text = task.argument
         voice_text = task.argument
-        if use_ja_voice and hasattr(worker._llm, "translate_to_japanese"):
+        if use_ja_voice and (runtime is not None or hasattr(worker._llm, "translate_to_japanese")):
             try:
-                voice_text = await worker._llm.translate_to_japanese(  # type: ignore[attr-defined]
-                    reply_text, persona=persona
-                )
-            except LLMError as exc:
+                if runtime is not None:
+                    voice_text = await runtime.translate_to_japanese(
+                        reply_text, persona=persona, call_ctx=worker._llm_call_context(task, "translate"),
+                        context=structured,
+                    )
+                else:
+                    voice_text = await worker._llm.translate_to_japanese(  # type: ignore[attr-defined]
+                        reply_text, persona=persona
+                    )
+            except (LLMError, BudgetDeniedError) as exc:
                 get_logger().warning(
                     "Japanese translation for /say failed (%s); falling back to raw text.", exc
                 )
                 voice_text = reply_text
                 tts_lang = None
+        if runtime is not None and tts_lang == "all_ja" and not _contains_japanese_kana(voice_text):
+            tts_lang = None
         if send_voice and not voice_emotion and avail_emotions:
             inferred = infer_voice_emotion(reply_text, avail_emotions)
             if inferred == "normal" and voice_text != reply_text:
@@ -223,6 +236,7 @@ async def prepare_reply(
 
         image_urls = task.image_urls
         cover_url = ""
+        extra_context = ""
         if task.is_chime_in and task.ambient_context:
             context_block = "\n".join(task.ambient_context)
             llm_prompt = (
@@ -246,7 +260,8 @@ async def prepare_reply(
                     task.argument, task.quoted_context, scope_key=task.chat_key
                 )
                 if summary is not None:
-                    prompt_parts.append(summary.format_context())
+                    extra_context = summary.format_context()
+                    prompt_parts.append(extra_context)
                     cover_url = summary.cover_url or ""
                     if (
                         media["bilibili_cover_vision_enabled"] and worker._config.vision_enabled
@@ -261,10 +276,19 @@ async def prepare_reply(
             return _cancelled_reply("group_muted")
 
         vision_images: list[ImageAttachment] = []
+        purpose = "chime" if task.is_chime_in else "ask" if task.command == "ask" else "chat"
+        route = "agy" if use_agy else worker._config.llm_provider.lower()
+        call_ctx = worker._llm_call_context(task, purpose, provider=route)
+        wants_images = bool(image_urls and worker._config.vision_enabled)
+        vision_capable = (
+            runtime.supports_vision(call_ctx) if runtime is not None and wants_images
+            else worker._config.llm_provider.lower() == "gemini" or use_agy
+        )
+        vision_note = ""
         if (
             image_urls
             and worker._config.vision_enabled
-            and (worker._config.llm_provider.lower() == "gemini" or use_agy)
+            and vision_capable
         ):
             protected_cover = cover_url if cover_url and cover_url in image_urls else ""
             if protected_cover:
@@ -284,6 +308,9 @@ async def prepare_reply(
                     allowed_hosts=worker._vision_allowed_hosts,
                 )
             if not vision_images:
+                vision_note = (
+                    "\n\uff08\u56fe\u7247\u52a0\u8f7d\u5931\u8d25\uff0c\u8bf7\u8bf4\u660e\u6ca1\u770b\u6e05\uff0c\u4e0d\u8981\u7f16\u9020\u56fe\u7247\u5185\u5bb9\u3002\uff09"
+                )
                 llm_prompt = (
                     f"{llm_prompt}\n"
                     "（提示：对方附带或引用了图片，但图片暂时加载失败或超过体积上限，"
@@ -344,7 +371,44 @@ async def prepare_reply(
         if _is_group_muted(worker, task):
             return _cancelled_reply("group_muted")
 
-        if use_agy and worker._agy is not None:
+        if runtime is not None:
+            assert structured is not None
+            if structured.generation_is_current is not None and not structured.generation_is_current():
+                return _cancelled_reply("memory_cleared")
+            background = task.ambient_context if task.is_chime_in else task.ambient_context[:-1]
+            rules = ""
+            if task.is_chime_in:
+                rules = llm_prompt.split("\n", 1)[0]
+                if background and not task.argument:
+                    memory_user_text = background[-1]
+            context = replace(
+                structured, prompt=memory_user_text + vision_note, behavior_rules=rules,
+                persona_hash=active_persona_hash, history=tuple(history),
+                facts=tuple(line[2:] for line in long_memory_block.splitlines() if line.startswith("- ")),
+                group_background=tuple(background),
+                quotes=tuple(item for item in (task.quoted_context, extra_context) if item),
+            )
+            if wants_images and not vision_capable:
+                call_ctx = replace(call_ctx, required_capabilities=frozenset({"vision"}))
+            try:
+                result = await runtime.generate_conversation(
+                    replace(call_ctx, images=tuple(vision_images)), context, bilingual=use_ja_voice,
+                    voice_emotions=avail_emotions if len(avail_emotions) > 1 else (),
+                    sticker_categories=avail_stickers,
+                )
+            except (LLMError, BudgetDeniedError) as exc:
+                return exc
+            if structured.generation_is_current is not None and not structured.generation_is_current():
+                return _cancelled_reply("memory_cleared")
+            reply_text, voice_text, chosen_sticker = result.text, result.voice_text, result.sticker
+            answered_by_agy = result.provider == "agy"
+            if tts_lang == "all_ja" and not _contains_japanese_kana(voice_text):
+                tts_lang = None
+            if result.emotion:
+                voice_emotion = result.emotion
+            elif send_voice and not voice_emotion and avail_emotions:
+                voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+        elif use_agy and worker._agy is not None:
             try:
                 if use_ja_voice:
                     bilingual = await worker._agy.generate_bilingual_ja_reply(
@@ -396,7 +460,7 @@ async def prepare_reply(
                 if worker._health_stats is not None:
                     worker._health_stats.record("fallback")
 
-        if not answered_by_agy:
+        if runtime is None and not answered_by_agy:
             cloud_vision_images = (
                 vision_images if worker._config.llm_provider.lower() == "gemini" else []
             )
@@ -458,5 +522,5 @@ async def prepare_reply(
         sticker_categories=avail_stickers,
         chosen_sticker=chosen_sticker,
         persona_hash=active_persona_hash,
-        used_agy=answered_by_agy,
+        used_agy=answered_by_agy or (runtime is not None and use_agy),
     )

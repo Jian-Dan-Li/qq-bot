@@ -311,6 +311,15 @@ class BridgeConfig:
     image_gen_group_daily_limit: int = 5
     image_gen_user_cooldown_sec: float = 60.0
 
+    llm_budget_file: Path = field(default_factory=lambda: Path("./data/llm_budget.db"))
+    llm_light_model: str = ""
+    llm_strong_model: str = ""
+    agy_light_model: str = ""
+    agy_strong_model: str = ""
+    llm_paid_models_allowed: frozenset[str] = frozenset()
+    llm_smart_routing_enabled: bool = False
+    llm_context_summary_enabled: bool = True
+
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
             return (self.gemini_base_url or "").strip() or DEFAULT_GEMINI_BASE_URL
@@ -355,7 +364,12 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
-        from .settings import validate_agy_model
+        from .settings import validate_agy_model, validate_llm_model
+
+        for model in (self.llm_light_model, self.llm_strong_model,
+                      self.agy_light_model, self.agy_strong_model, *self.llm_paid_models_allowed):
+            if model:
+                validate_llm_model(model)
 
         validate_onebot_ws_url(self.onebot_ws_url, self.onebot_token)
         try:
@@ -532,6 +546,14 @@ class BridgeConfig:
             group_repeat_max_chars=_parse_int(
                 os.getenv("GROUP_REPEAT_MAX_CHARS"), 80, minimum=10
             ),
+            llm_budget_file=Path(os.getenv("LLM_BUDGET_FILE", "").strip() or "./data/llm_budget.db"),
+            llm_light_model=os.getenv("LLM_LIGHT_MODEL", "").strip(),
+            llm_strong_model=os.getenv("LLM_STRONG_MODEL", "").strip(),
+            agy_light_model=os.getenv("AGY_LIGHT_MODEL", "").strip(),
+            agy_strong_model=os.getenv("AGY_STRONG_MODEL", "").strip(),
+            llm_paid_models_allowed=frozenset(_parse_csv_tuple(os.getenv("LLM_PAID_MODELS_ALLOWED"))),
+            llm_smart_routing_enabled=_parse_bool(os.getenv("LLM_SMART_ROUTING_ENABLED"), False),
+            llm_context_summary_enabled=_parse_bool(os.getenv("LLM_CONTEXT_SUMMARY_ENABLED"), True),
             llm_provider=provider,
             llm_model=llm_model,
             llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),

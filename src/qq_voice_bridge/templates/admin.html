@@ -16,6 +16,7 @@
   <script src="/assets/admin-groups.js" defer></script>
   <script src="/assets/admin-memory.js" defer></script>
   <script src="/assets/admin-stickers.js" defer></script>
+  <script src="/assets/admin-llm.js" defer></script>
   <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
@@ -28,6 +29,10 @@
         <a class="rail-link active" href="#sec-status" title="运行状态">
           <i data-icon="activity" class="icon-md"></i>
           <span>状态</span>
+        </a>
+        <a class="rail-link" href="#sec-llm" title="模型调度与额度">
+          <i data-icon="activity" class="icon-md"></i>
+          <span>模型额度</span>
         </a>
         <a class="rail-link" href="#sec-mode" title="回复模式">
           <i data-icon="sliders-horizontal" class="icon-md"></i>
@@ -123,6 +128,62 @@
           <ol id="healthErrors"><li>等待数据</li></ol>
         </details>
         <div class="diagnostic-badges" id="diagnosticResults" role="status"></div>
+      </section>
+
+      <section class="card llm-panel" id="sec-llm" aria-labelledby="llmTitle">
+        <h2 id="llmTitle">模型调度与额度</h2>
+        <div class="llm-toolbar">
+          <label for="llmRange">统计范围</label>
+          <select id="llmRange" disabled>
+            <option value="24h">近 24 小时</option>
+            <option value="7d">近 7 天</option>
+          </select>
+          <button id="llmRefresh" class="secondary" type="button" disabled>刷新</button>
+          <button id="llmResetCircuits" class="secondary" type="button" disabled>复位熔断</button>
+        </div>
+        <p id="llmMetricsMsg" class="msg" role="status"></p>
+        <p id="llmScopeLabel" class="meta"></p>
+        <dl id="llmMetrics" class="llm-metrics"></dl>
+        <h3>调用与 Token 趋势</h3>
+        <p id="llmTrendScale" class="meta"></p>
+        <div id="llmTrend" class="llm-trend" role="region" aria-label="时间桶趋势" tabindex="0">暂无统计数据</div>
+        <h3 id="llmModelsTitle">按模型统计</h3>
+        <div class="table-wrap" role="region" aria-labelledby="llmModelsTitle" tabindex="0">
+          <table>
+            <thead><tr><th scope="col">模型</th><th scope="col">调用</th><th scope="col">实际 Token</th><th scope="col">估算 Token</th><th scope="col">平均延迟</th><th scope="col">失败率</th></tr></thead>
+            <tbody id="llmModels"><tr><td colspan="6">暂无模型数据</td></tr></tbody>
+          </table>
+        </div>
+        <h3>熔断与告警</h3>
+        <ul id="llmAlerts" class="llm-alerts"></ul>
+        <h3>路由与额度配置</h3>
+        <form id="llmPolicyForm">
+          <fieldset id="llmPolicyFields" class="llm-policy-fields" disabled>
+            <div class="llm-switches">
+              <label><input id="llmSmartRouting" type="checkbox"> 智能模型路由</label>
+              <label><input id="llmContextSummary" type="checkbox"> 上下文自动摘要</label>
+              <label><input id="llmCacheEnabled" type="checkbox"> 缓存与单飞合并</label>
+            </div>
+            <fieldset class="llm-policy-fields">
+              <legend>付费模型授权</legend>
+              <div id="llmPaidModels" class="llm-authorizations"></div>
+            </fieldset>
+            <h4>日额度上限</h4>
+            <p class="meta">留空不限，填 0 禁用。</p>
+            <div class="llm-global-limits">
+              <label>全局 Token <input id="llmGlobalTokens" type="number" inputmode="numeric" min="0" step="1" placeholder="不限"></label>
+              <label>全局调用 <input id="llmGlobalCalls" type="number" inputmode="numeric" min="0" step="1" placeholder="不限"></label>
+            </div>
+            <div id="llmLimitRows" class="llm-limit-rows"></div>
+            <div class="llm-toolbar">
+              <button id="llmAddModel" class="secondary" type="button">添加模型限额</button>
+              <button id="llmAddGroup" class="secondary" type="button">添加群聊限额</button>
+              <button id="llmAddUser" class="secondary" type="button">添加用户限额</button>
+            </div>
+            <button id="llmSavePolicy" type="submit">保存配置</button>
+          </fieldset>
+          <p id="llmPolicyMsg" class="msg" role="status"></p>
+        </form>
       </section>
 
       <section class="card" id="sec-mode">

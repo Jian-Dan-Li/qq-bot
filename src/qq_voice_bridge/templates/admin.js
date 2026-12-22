@@ -337,6 +337,7 @@ function showUnauthenticated(message) {
   document.getElementById("demoCard").classList.add("hidden");
   if (typeof clearAgyControls === "function") clearAgyControls();
   if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
+  if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();
   showAuthMessage(message);
 }

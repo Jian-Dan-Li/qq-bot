@@ -1261,6 +1261,7 @@ class LongTermMemoryStore:
         updated_ts: float | None = None,
         context_chars: int = 0,
         handoff_summary: str = "",
+        expected_generation: tuple[int, int, int] | None = None,
     ) -> None:
         acct = account_id.strip()
         chat = chat_key.strip()
@@ -1271,6 +1272,8 @@ class LongTermMemoryStore:
         safe_chars = max(0, int(context_chars))
         safe_handoff = sanitize_handoff_summary(handoff_summary, max_chars=_MAX_HANDOFF_CHARS)
         with self._lock:
+            if expected_generation is not None and self.get_clear_generation(acct, chat) != expected_generation:
+                return
             self._ensure_initialized()
             with self._open_conn() as conn, conn:
                 conn.execute(

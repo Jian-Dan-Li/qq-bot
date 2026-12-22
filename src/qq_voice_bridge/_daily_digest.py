@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from ._group_message import DIGEST_BUFFER_SIZE, _collect_group_summary_lines
 from ._group_policy import GroupPolicy, is_group_id
+from ._llm_budget import BudgetDeniedError
+from ._llm_router import CallContext
 from .models import CommandTask, SessionState
 
 if TYPE_CHECKING:
@@ -240,6 +242,8 @@ class DailyDigest:
         except asyncio.CancelledError:
             self._record(task, "skipped", "服务停止")
             raise
+        except BudgetDeniedError as exc:
+            status, reason = "skipped", f"budget_denied:{exc.dimension}.{exc.metric}"
         except TimeoutError:
             status, reason = "failed", "日报处理超时"
         except Exception:
@@ -269,7 +273,18 @@ class DailyDigest:
                 starts = [i * (count - size) // (blocks - 1) for i in range(blocks)]
                 lines = [line for start in starts for line in lines[start:start + size]]
                 scope += f"（抽取 {len(lines)} 条）"
-            text = await worker._llm.summarize_group_chat("\n".join(lines), scope_label=scope)
+            transcript = "\n".join(lines)
+            if worker._llm_runtime is not None:
+                context = worker._llm_context_for_task(task, task.policy.persona or self.settings.get_persona())
+                ctx = CallContext(
+                    account_id=task.account_id, chat_type="group", chat_target=task.group_id,
+                    purpose="digest", scope_group_id=task.group_id, scope_user_id="",
+                )
+                text = await worker._llm_runtime.summarize_group_chat(
+                    transcript, scope_label=scope, purpose="digest", call_ctx=ctx, context=context,
+                )
+            else:
+                text = await worker._llm.summarize_group_chat(transcript, scope_label=scope)
         if not text.strip():
             return "failed", "日报内容为空"
         sent = await worker._deliver_text(

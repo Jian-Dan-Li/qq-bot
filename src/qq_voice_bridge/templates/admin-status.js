@@ -527,6 +527,7 @@ function renderStatus(data, syncForms) {
   document.getElementById("llmInfo").textContent = `${data.llm_provider} / ${data.llm_model}${agyLabel} · ${chatLabel}`;
   renderAgyControls(data, syncForms);
   renderMediaTools(data, false);
+  if (data.llm_overview) syncLLMDashboard(data.llm_overview, s.connected && s.authorized ? s.account_id : null);
   document.getElementById("queueInfo").textContent =
     `${data.worker.busy ? 1 : 0} 运行 / ${data.worker.pending} 等待（上限 ${data.worker.max_pending}）`;
 

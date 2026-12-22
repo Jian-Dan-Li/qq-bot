@@ -449,6 +449,126 @@ async function testAuthenticationLifecycle() {
   assert.equal(getNode("memoryBody").children.length, 0);
   assert.deepEqual(revoked, ["blob:1", "blob:2", "blob:3"]);
   assert.equal(audio.src, undefined);
+
+  await testLLMDashboard({ run, getNode, requests, listeners, tick, tokenInput, localStorage });
+}
+
+async function testLLMDashboard({ run, getNode, requests, listeners, tick, tokenInput, localStorage }) {
+  const fixture = {
+    scope: "account", logical_requests: 9, upstream_attempts: 4,
+    actual_input_tokens: 124, actual_output_tokens: 10, estimated_input_tokens: 20,
+    cached_input_tokens: 8, application_cache_hits: 2, upstream_cache_hits: 1, coalesced: 3,
+    cache_hit_rate: 0.5, average_latency_ms: 98.4, failure_rate: 0.125,
+    trend: [{ bucket: "2026-12-22T18:00+08:00", logical_requests: 9, actual_input_tokens: 124 }],
+    models: { "gemini:example": { upstream_attempts: 4, actual_input_tokens: 124, average_latency_ms: 98 } },
+    circuits: [{ provider: "gemini", model: "example", reason: "rate_limited", retry_after_sec: 3 }],
+    alerts: [{ kind: "paid_blocked", reason: "authorization_required" }],
+  };
+  const options = [
+    { id: "gemini:default", model: "default", cost_class: "unknown", is_configured_default: true },
+    { id: "gemini:strong", model: "strong", cost_class: "paid" },
+    { id: "gemini:locked", model: "locked", cost_class: "unknown",
+      explicitly_authorized: true, authorization_locked: true },
+  ];
+  const cachedPolicy = {
+    revision: 2,
+    policy: { smart_routing_enabled: false, context_summary_enabled: true, cache_enabled: true,
+      limits: { global: { tokens: null, calls: 0 }, groups: { "88": { calls: 2 } } } },
+    candidates: options,
+  };
+  const next = (url, method) => {
+    const request = requests.shift();
+    assert.equal(request?.url, url);
+    if (method) assert.equal(request.options.method, method);
+    return request;
+  };
+  const answer = (request, json, status = 200) => request.resolve({
+    ok: status < 400, status, json: async () => json,
+  });
+  const submit = () => getNode("llmPolicyForm").listeners.submit({ preventDefault() {} });
+
+  tokenInput.value = "token-A";
+  run("authenticated = true; syncLLMDashboard({ logical_requests: 2 }, '88')");
+  answer(next("/api/llm/metrics?range=24h"), fixture);
+  answer(next("/api/llm/policy"), cachedPolicy);
+  await tick();
+  assert.equal(getNode("llmMetrics").children[0].children[1].textContent, "9 / 4");
+  assert.equal(getNode("llmMetrics").children[2].children[1].textContent, "50.0%");
+  assert.equal(getNode("llmTrend").children[0].children[1].children[0].value, 9);
+  assert.equal(getNode("llmTrend").children[0].children[2].children[0].value, 124);
+  assert.equal(getNode("llmModels").children[0].children[0].children[0], "gemini:example");
+  assert.match(getNode("llmAlerts").children[0].textContent, /限流/);
+  assert.equal(getNode("llmGlobalCalls").value, "0");
+  assert.equal(getNode("llmPaidModels").children[0].children[0].checked, false);
+  assert.equal(getNode("llmPaidModels").children[2].children[0].disabled, true);
+
+  const range = getNode("llmRange");
+  range.value = "7d";
+  const oldRange = range.listeners.change();
+  const stale = next("/api/llm/metrics?range=7d");
+  range.value = "24h";
+  const newRange = range.listeners.change();
+  assert.ok(stale.options.signal.aborted);
+  answer(next("/api/llm/metrics?range=24h"), fixture);
+  answer(stale, { ...fixture, logical_requests: 99 });
+  await Promise.all([oldRange, newRange]);
+  assert.equal(getNode("llmMetrics").children[0].children[1].textContent, "9 / 4");
+  range.value = "7d";
+  const week = range.listeners.change();
+  answer(next("/api/llm/metrics?range=7d"), { ...fixture, trend: [] });
+  await week;
+  assert.equal(getNode("llmTrend").children[0].textContent, "暂无统计数据");
+
+  getNode("llmSmartRouting").checked = true;
+  getNode("llmCacheEnabled").checked = false;
+  getNode("llmPaidModels").children[1].children[0].checked = true;
+  getNode("llmAddUser").listeners.click();
+  const added = getNode("llmLimitRows").children[1];
+  added.children[0].children[0].value = "789";
+  added.children[1].children[0].value = "0";
+  const saving = submit();
+  const patch = next("/api/llm/policy", "PATCH");
+  const body = JSON.parse(patch.options.body);
+  assert.equal(body.revision, 2);
+  assert.equal(body.policy.smart_routing_enabled, true);
+  assert.equal(body.policy.cache_enabled, false);
+  assert.deepEqual(body.policy.authorized_paid_models, ["gemini:strong"]);
+  assert.deepEqual(body.policy.limits.users, { "789": { tokens: 0, calls: null } });
+  answer(patch, { ...cachedPolicy, revision: 3, policy: body.policy });
+  await saving;
+  assert.match(getNode("llmPolicyMsg").textContent, /已保存/);
+
+  const conflict = submit();
+  const conflicting = next("/api/llm/policy", "PATCH");
+  assert.equal(JSON.parse(conflicting.options.body).revision, 3);
+  answer(conflicting, {}, 409);
+  await tick();
+  answer(next("/api/llm/policy"), { ...cachedPolicy, revision: 4 });
+  await conflict;
+  assert.match(getNode("llmPolicyMsg").textContent, /版本冲突.*最新配置/);
+  assert.equal(getNode("llmSmartRouting").checked, false);
+
+  const reset = getNode("llmResetCircuits").listeners.click();
+  answer(next("/api/llm/reset-circuits", "POST"), { ok: true, circuits: [] });
+  await tick();
+  answer(next("/api/llm/metrics?range=7d"), { ...fixture, circuits: [] });
+  await reset;
+  assert.equal(getNode("llmResetCircuits").disabled, false);
+
+  const pendingSave = submit();
+  const pendingPatch = next("/api/llm/policy", "PATCH");
+  const pendingMetrics = range.listeners.change();
+  const pendingRead = next("/api/llm/metrics?range=7d");
+  listeners.storage({ storageArea: localStorage, key: tokenKey + ":logout", newValue: "dashboard-logout" });
+  assert.ok(pendingPatch.options.signal.aborted);
+  assert.ok(pendingRead.options.signal.aborted);
+  answer(pendingPatch, cachedPolicy);
+  answer(pendingRead, fixture);
+  await Promise.all([pendingSave, pendingMetrics]);
+  assert.deepEqual(getNode("llmMetrics").children, []);
+  assert.deepEqual(getNode("llmLimitRows").children, []);
+  assert.equal(getNode("llmPolicyFields").disabled, true);
+  assert.equal(getNode("llmPolicyMsg").textContent, "");
 }
 
 async function testRailScrollSpy() {
@@ -539,7 +659,11 @@ async function testRailScrollSpy() {
       getElementById: getNode,
       querySelector: sel => ({ ".rail": railEl, ".rail-nav": railNav, ".workspace": workspace })[sel],
       querySelectorAll: sel => (sel === ".rail-link" ? railLinks : []),
-      createElement: () => ({ append() {}, setAttribute() {}, addEventListener() {}, classList: makeClassList() }),
+      createElement: () => ({
+        children: [], get firstChild() { return this.children[0]; },
+        append(...children) { this.children.push(...children); },
+        setAttribute() {}, addEventListener() {}, classList: makeClassList(),
+      }),
     },
     window: win,
     setInterval: () => 0,

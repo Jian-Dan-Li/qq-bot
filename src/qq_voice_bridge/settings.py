@@ -68,6 +68,75 @@ def _validate_media_tools(patch: Any) -> dict[str, Any]:
     return result
 
 
+def validate_llm_model(model: Any) -> str:
+    if (not isinstance(model, str) or not _SAFE_AGY_MODEL_RE.fullmatch(model)
+            or "://" in model or ".." in model or "//" in model or model.endswith(("/", ":"))
+            or re.search(r"(?:^|:)[A-Za-z]:/", model)):
+        raise ValueError("Invalid LLM model identifier")
+    return model
+
+
+def validate_llm_policy(policy: Any) -> dict[str, Any]:
+    if not isinstance(policy, dict):
+        raise ValueError("LLM policy must be an object")
+    result = {}
+    for key, value in policy.items():
+        if key in {"smart_routing_enabled", "context_summary_enabled", "cache_enabled"}:
+            if type(value) is not bool:
+                raise ValueError("Invalid LLM policy toggle")
+            result[key] = value
+        elif key == "authorized_paid_models":
+            if not isinstance(value, (list, tuple)):
+                raise ValueError("Authorized models must be a list")
+            result[key] = sorted({validate_llm_model(model) for model in value})
+        elif key == "model_cost_classes":
+            if not isinstance(value, dict):
+                raise ValueError("Model cost classes must be an object")
+            result[key] = {}
+            for model, cost in value.items():
+                if cost not in ("free", "subscription", "paid", "unknown"):
+                    raise ValueError("Invalid model cost class")
+                result[key][validate_llm_model(model)] = cost
+        elif key == "limits":
+            result[key] = _validate_llm_limits(value)
+        else:
+            raise ValueError("Unknown LLM policy field")
+    return result
+
+
+def _validate_llm_cap(raw: Any) -> dict[str, int | None]:
+    if not isinstance(raw, dict) or raw.keys() - {"tokens", "calls"}:
+        raise ValueError("Invalid LLM budget limit")
+    for limit in raw.values():
+        if limit is not None and (type(limit) is not int or not 0 <= limit < 2**63):
+            raise ValueError("LLM limits must be nonnegative integers or null")
+    return dict(raw)
+
+
+def _validate_llm_limits(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.keys() - {"global", "models", "groups", "users"}:
+        raise ValueError("Invalid LLM budget dimensions")
+    result = {}
+    for dimension, value in raw.items():
+        if dimension == "global":
+            result[dimension] = _validate_llm_cap(value)
+            continue
+        if not isinstance(value, dict):
+            raise ValueError("LLM budget scopes must be an object")
+        result[dimension] = {}
+        for scope, cap in value.items():
+            if dimension == "models":
+                validate_llm_model(scope)
+            elif not isinstance(scope, str) or not re.fullmatch(r"[0-9]{1,32}", scope):
+                raise ValueError("Invalid LLM budget scope ID")
+            result[dimension][scope] = _validate_llm_cap(cap)
+    return result
+
+
+class LLMPolicyConflictError(RuntimeError):
+    """The settings revision changed before a policy update."""
+
+
 def validate_agy_model(model: Any) -> str:
     if model is None:
         return ""
@@ -174,6 +243,8 @@ class AccountSettingsStore:
         self._default_multi_bubble_enabled: bool = bool(default_multi_bubble_enabled)
         self._multi_bubble_override: bool | None = None
         self._agy_model: str = ""
+        self._llm_policy: dict[str, Any] = {}
+        self._llm_policy_revision = 0
         self._load()
 
     @property
@@ -183,6 +254,8 @@ class AccountSettingsStore:
     def _load(self) -> bool:
         """Return False when I/O or validation prevents trusting the settings baseline."""
         with self._lock:
+            self._llm_policy = {}
+            self._llm_policy_revision = 0
             # Keep write protection until a complete, clean load succeeds.
             self._retry_load = True
             try:
@@ -213,6 +286,15 @@ class AccountSettingsStore:
                 self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
             healthy = True
+            try:
+                revision = raw.get("llm_policy_revision", 0)
+                if type(revision) is not int or revision < 0:
+                    raise ValueError("Invalid LLM policy revision")
+                self._llm_policy = validate_llm_policy(raw.get("llm_policy", {}))
+                self._llm_policy_revision = revision
+            except ValueError:
+                logger.warning("Invalid LLM policy in persisted settings; blocking writes.")
+                healthy = False
             try:
                 self._media_tools = _validate_media_tools(raw.get("media_tools", {}))
             except (ValueError, OverflowError, RecursionError) as exc:
@@ -749,6 +831,34 @@ class AccountSettingsStore:
             self._agy_model = cleaned
             return cleaned
 
+    def get_llm_policy(self) -> dict[str, Any]:
+        return self.get_llm_policy_and_revision()[0]
+
+    def get_llm_policy_and_revision(self) -> tuple[dict[str, Any], int]:
+        with self._lock:
+            return validate_llm_policy(self._llm_policy), self._llm_policy_revision
+
+    @property
+    def llm_policy_revision(self) -> int:
+        with self._lock:
+            return self._llm_policy_revision
+
+    def set_llm_policy(self, policy: dict[str, Any], *, revision: int) -> int:
+        cleaned = validate_llm_policy(policy)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Invalid LLM policy revision")
+        with self._lock:
+            self._ensure_loaded_locked()
+            if revision != self._llm_policy_revision:
+                raise LLMPolicyConflictError("LLM policy changed")
+            next_revision = revision + 1
+            payload = self._build_payload()
+            payload.update(llm_policy=cleaned, llm_policy_revision=next_revision)
+            self._write_atomic(payload)
+            self._llm_policy = cleaned
+            self._llm_policy_revision = next_revision
+            return next_revision
+
     def _build_payload(
         self,
         *,
@@ -784,6 +894,8 @@ class AccountSettingsStore:
             "persona": self._persona if persona is None else persona,
             **({"multi_bubble_enabled": eff_multi_bubble} if eff_multi_bubble is not None else {}),
             **({"agy_model": eff_agy_model} if eff_agy_model else {}),
+            **({"llm_policy": self._llm_policy, "llm_policy_revision": self._llm_policy_revision}
+               if self._llm_policy or self._llm_policy_revision else {}),
             **({"tts_tuning": tuning} if tuning else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),

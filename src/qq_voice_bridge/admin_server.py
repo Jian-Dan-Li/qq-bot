@@ -21,6 +21,7 @@ from ._admin_settings import SettingsHandlers
 from ._admin_stickers import StickerHandlers, _MAX_REQUEST_BYTES
 from ._diagnostics import run_diagnostics
 from ._group_policy import is_group_id
+from ._llm_runtime import LLMRuntime
 from ._health_stats import HealthStats
 from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
@@ -47,6 +48,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-groups.js": ("text/javascript", "admin-groups.js"),
     "/assets/admin-memory.js": ("text/javascript", "admin-memory.js"),
     "/assets/admin-stickers.js": ("text/javascript", "admin-stickers.js"),
+    "/assets/admin-llm.js": ("text/javascript", "admin-llm.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
@@ -154,6 +156,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         tts_client: PreviewTTSClient | None = None,
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
+        llm_runtime: LLMRuntime | None = None,
     ) -> None:
         self._admin_html = _read_admin_asset("admin.html")
         self._admin_assets = {
@@ -170,6 +173,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         self._settings = settings
         self._transport = transport
         self._worker = worker
+        self._llm_runtime = llm_runtime
         self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
         self._demo_messages = demo_messages
@@ -198,6 +202,11 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         for path in self._admin_assets:
             app.router.add_get(path, self._handle_asset)
         app.router.add_get("/api/status", self._handle_status)
+        app.router.add_get("/api/llm/metrics", self._handle_llm_metrics)
+        app.router.add_get("/api/llm/policy", self._handle_llm_policy)
+        app.router.add_patch("/api/llm/policy", self._handle_llm_policy)
+        app.router.add_post("/api/llm/policy", self._handle_llm_policy)
+        app.router.add_post("/api/llm/reset-circuits", self._handle_llm_reset_circuits)
         app.router.add_post("/api/diagnostics", self._handle_diagnostics)
         app.router.add_post("/api/mode", self._handle_set_mode)
         app.router.add_post("/api/media-tools", self._handle_media_tools)
@@ -466,6 +475,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
         payload: dict[str, Any] = {
             "health_stats": self._health_stats.snapshot(),
+            "llm_overview": await self._llm_overview(active_account),
             "session": {
                 "connected": session.connected,
                 "authorized": session.authorized,

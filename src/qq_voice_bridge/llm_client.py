@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import socket
+from contextvars import ContextVar
 from typing import Any, Collection, Protocol, Sequence
 from urllib.parse import urljoin, urlsplit
 
@@ -16,6 +17,8 @@ from yarl import URL
 
 # Keep the existing llm_client import surface for callers.
 from ._health_stats import HealthStats
+from ._llm_budget import UsageReport, estimate_tokens, parse_usage
+from ._llm_resilience import ErrorCategory
 from ._llm_prompts import (
     _ANSI_ESCAPE_RE,
     _AUTH_SCHEME_RE,
@@ -50,14 +53,22 @@ from .stickers import detect_image_extension
 from .tts_client import EMOTION_LABELS_ZH, normalize_voice_emotion, remaining_generation_time
 
 logger = logging.getLogger(__name__)
+_usage_sink: ContextVar[list[UsageReport] | None] = ContextVar("cloud_usage_sink", default=None)
 MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class LLMError(RuntimeError):
     """Raised when cloud LLM text generation fails."""
 
-    def __init__(self, message: str, *, secrets: Sequence[str] = ()) -> None:
+    def __init__(
+        self, message: str, *, secrets: Sequence[str] = (),
+        error_kind: ErrorCategory | None = None, committed: bool | None = None,
+        submitted: bool = False,
+    ) -> None:
         super().__init__(sanitize_error_detail(message, secrets=secrets))
+        self.error_kind = error_kind
+        self.committed = committed
+        self.submitted = submitted
 
 
 class LLMRetryableError(LLMError):
@@ -79,11 +90,27 @@ def _check_http_response(
     if status < 400:
         return
     error_type: type[LLMError] = LLMError
-    if status == 429:
-        error_type = LLMRateLimitError
+    kind = ErrorCategory.INVALID_REQUEST if status < 500 else ErrorCategory.UNKNOWN_OUTCOME
+    lowered = detail.casefold()
+    if status == 429 or (status in {402, 403} and "quota" in lowered):
+        exhausted = (
+            any(code in lowered for code in ("insufficient_quota", "billing_hard_limit", "quota_exhausted"))
+            or (
+                any(marker in lowered for marker in ("quota exceeded", "billing", "quota_limit"))
+                and not any(marker in lowered for marker in (
+                    "per minute", "per second", "ratelimit", "rate_limit", "rate limit",
+                    "requestsperminute", "tokensperminute",
+                ))
+            )
+        )
+        kind = ErrorCategory.QUOTA_EXHAUSTED if exhausted or status == 402 else ErrorCategory.RATE_LIMITED
+        error_type = LLMRateLimitError if status == 429 else LLMError
+    elif status == 404 or "model_not_found" in lowered:
+        kind = ErrorCategory.MODEL_UNAVAILABLE
     elif status >= 500 and retry_server_errors:
         error_type = LLMRetryableError
-    raise error_type(f"{provider} HTTP {status}: {detail}", secrets=secrets)
+    raise error_type(f"{provider} HTTP {status}: {detail}", secrets=secrets,
+                     error_kind=kind, committed=kind == ErrorCategory.UNKNOWN_OUTCOME, submitted=True)
 
 
 async def _post_llm_json(
@@ -105,7 +132,7 @@ async def _post_llm_json(
                     response.status_code, detail, provider,
                     secrets=secrets, retry_server_errors=retry_server_errors,
                 )
-                raise LLMError(f"{provider}: {detail}")
+                raise LLMError(f"{provider}: {detail}", error_kind=ErrorCategory.UNKNOWN_OUTCOME, committed=True)
 
             # Avoid decompression before applying the byte budget.
             if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
@@ -126,7 +153,12 @@ async def _post_llm_json(
             )
     except httpx.HTTPError as exc:
         error_type = LLMRetryableError if retry_server_errors else LLMError
-        raise error_type(f"{provider} request failed: {type(exc).__name__}") from None
+        pre_submit = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+        raise error_type(
+            f"{provider} request failed: {type(exc).__name__}",
+            error_kind=ErrorCategory.NETWORK if pre_submit else ErrorCategory.UNKNOWN_OUTCOME,
+            committed=not pre_submit,
+        ) from None
 
     try:
         data = json.loads(body)
@@ -134,6 +166,11 @@ async def _post_llm_json(
         raise LLMError(f"{provider} returned invalid JSON.") from None
     if not isinstance(data, dict):
         raise LLMError(f"{provider} returned an invalid response.")
+    sink = _usage_sink.get()
+    if sink is not None:
+        usage = parse_usage(data, provider.lower())
+        if usage is not None:
+            sink.append(usage)
     return data
 
 
@@ -215,7 +252,8 @@ class CloudLLMClient:
         provider = self._config.llm_provider.lower()
         api_key = self._config.active_llm_api_key()
         if not api_key:
-            raise LLMError(f"Missing API key for LLM_PROVIDER={provider!r}.")
+            raise LLMError(f"Missing API key for LLM_PROVIDER={provider!r}.",
+                           error_kind=ErrorCategory.INVALID_REQUEST, committed=False)
 
         eff_max_tokens = (
             max(64, int(max_output_tokens))
@@ -254,6 +292,35 @@ class CloudLLMClient:
             )
         raise LLMError(f"Unsupported LLM_PROVIDER: {provider!r}")
 
+    async def complete_with_meta(
+        self, system_prompt: str, prompt: str, *, history: Sequence[ChatMessage] = (),
+        images: Sequence[ImageAttachment] = (), temperature: float = 0.75,
+        max_output_tokens: int | None = None,
+    ) -> tuple[str, UsageReport]:
+        """Run exactly one model attempt with task-local response usage."""
+        reports: list[UsageReport] = []
+        token = _usage_sink.set(reports)
+        try:
+            text = await self._dispatch_with_model(
+                self._config.llm_model, system_prompt, list(history), prompt, images=images,
+                temperature=temperature, max_output_tokens=max_output_tokens,
+            )
+        except Exception as exc:
+            if self._health_stats:
+                self._health_stats.record("llm_failure", type(exc).__name__)
+            raise
+        finally:
+            _usage_sink.reset(token)
+        if self._health_stats:
+            self._health_stats.record("llm_success" if text.strip() else "llm_failure")
+        if reports:
+            return text, reports[0]
+        return text, UsageReport(
+            estimate_tokens(system_prompt) + estimate_tokens(prompt)
+            + sum(estimate_tokens(message.content) for message in history) + 1024 * len(images),
+            estimate_tokens(text), source="estimated",
+        )
+
     async def _dispatch(
         self,
         system_prompt: str,
@@ -284,7 +351,8 @@ class CloudLLMClient:
             except TimeoutError as exc:
                 if self._health_stats:
                     self._health_stats.record("llm_failure", "model request timed out")
-                raise LLMRetryableError("model request timed out") from exc
+                raise LLMRetryableError("model request timed out",
+                                        error_kind=ErrorCategory.UNKNOWN_OUTCOME, committed=True) from exc
             except Exception as exc:
                 if self._health_stats:
                     self._health_stats.record("llm_failure", str(exc))

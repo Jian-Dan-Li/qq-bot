@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenRefundableError
+from ._llm_budget import BUDGET_LIMIT_MESSAGE, BudgetDeniedError
 from .llm_client import LLMError
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
@@ -238,13 +239,20 @@ async def handle_summary(
         return
     transcript = "\n".join(task.ambient_context)
     try:
-        if hasattr(worker._llm, "summarize_group_chat"):
+        if worker._llm_runtime is not None:
+            policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+            context = worker._llm_context_for_task(task, policy.persona or worker._settings.get_persona())
+            digest = await worker._llm_runtime.summarize_group_chat(
+                transcript, scope_label=task.argument,
+                call_ctx=worker._llm_call_context(task, "summary"), context=context,
+            )
+        elif hasattr(worker._llm, "summarize_group_chat"):
             digest = await worker._llm.summarize_group_chat(  # type: ignore[attr-defined]
                 transcript, scope_label=task.argument
             )
         else:
             digest = await worker._llm.generate_reply(transcript)
-    except LLMError as exc:
+    except (LLMError, BudgetDeniedError) as exc:
         worker._record_log(
             task,
             mode=mode,
@@ -255,7 +263,7 @@ async def handle_summary(
         )
         await worker._deliver_text(
             task,
-            error_message,
+            BUDGET_LIMIT_MESSAGE if isinstance(exc, BudgetDeniedError) else error_message,
             mode,
             mode_version,
             start_ts,
