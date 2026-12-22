@@ -35,6 +35,12 @@ class RequestKey:
     memory_gen: tuple
 
 
+@dataclass
+class _Flight:
+    task: asyncio.Task
+    waiters: int = 0
+
+
 class ScopedRequestCoalescer:
     def __init__(self, *, ttl_sec=15, max_entries=128, max_inflight=128, clock=time.monotonic):
         self._ttl = ttl_sec
@@ -42,16 +48,20 @@ class ScopedRequestCoalescer:
         self._max_inflight = max_inflight
         self._clock = clock
         self._cache = OrderedDict()
-        self._inflight: dict[RequestKey, asyncio.Task] = {}
+        self._inflight: dict[RequestKey, _Flight] = {}
+        self._retiring: set[asyncio.Task] = set()
         self._closed = False
+
+    @staticmethod
+    def can_share(key: RequestKey, *, stateless=False) -> bool:
+        safe = key.purpose in {"summary", "translate", "digest"} or (stateless and key.purpose == "ask")
+        return (safe and bool(key.account_id and key.chat_type and key.chat_target)
+                and bool(key.sender_id or key.purpose == "digest"))
 
     async def run(self, key: RequestKey, producer, *, stateless=False):
         if self._closed:
             raise RuntimeError("LLM request cache is closed")
-        safe = key.purpose in {"summary", "translate", "digest"} or (stateless and key.purpose == "ask")
-        if not safe or not all((key.account_id, key.chat_type, key.chat_target)) or (
-            not key.sender_id and key.purpose != "digest"
-        ):
+        if not self.can_share(key, stateless=stateless):
             return await producer(), False, False
         cached = self._cache.get(key)
         if cached is not None:
@@ -60,35 +70,47 @@ class ScopedRequestCoalescer:
                 self._cache.move_to_end(key)
                 return result, True, False
             del self._cache[key]
-        task = self._inflight.get(key)
-        joined = task is not None
-        if task is None:
-            if len(self._inflight) >= self._max_inflight:
+        flight = self._inflight.get(key)
+        joined = flight is not None
+        if flight is None:
+            if len(self._inflight) + len(self._retiring) >= self._max_inflight:
                 return await producer(), False, False
             task = asyncio.create_task(self._produce(key, producer))
-            self._inflight[key] = task
-            task.add_done_callback(self._consume_exception)
-        return await asyncio.shield(task), False, joined
+            flight = self._inflight[key] = _Flight(task)
+            task.add_done_callback(lambda completed: self._finish(key, completed))
+        flight.waiters += 1
+        try:
+            return await asyncio.shield(flight.task), False, joined
+        finally:
+            flight.waiters -= 1
+            if not flight.waiters and not flight.task.done() and self._inflight.get(key) is flight:
+                del self._inflight[key]
+                self._retiring.add(flight.task)
+                flight.task.cancel()
+                # Let the producer settle its reservation before the last waiter exits.
+                await asyncio.shield(asyncio.gather(flight.task, return_exceptions=True))
 
-    @staticmethod
-    def _consume_exception(task):
+    def _finish(self, key, task):
+        flight = self._inflight.get(key)
+        if flight is not None and flight.task is task:
+            del self._inflight[key]
+        self._retiring.discard(task)
         if not task.cancelled():
             task.exception()
 
     async def _produce(self, key, producer):
-        try:
-            value = await producer()
+        value = await producer()
+        flight = self._inflight.get(key)
+        if not self._closed and flight is not None and flight.task is asyncio.current_task():
             self._cache[key] = (self._clock() + self._ttl, value)
             while len(self._cache) > self._max_entries:
                 self._cache.popitem(last=False)
-            return value
-        finally:
-            self._inflight.pop(key, None)
+        return value
 
     async def close(self):
         self._closed = True
-        tasks = list(self._inflight.values())
-        for task in tasks:
+        tasks = {flight.task for flight in self._inflight.values()} | self._retiring
+        for task in tasks - self._retiring:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._cache.clear()

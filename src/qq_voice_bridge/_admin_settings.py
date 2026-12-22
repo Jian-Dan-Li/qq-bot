@@ -90,6 +90,7 @@ class SettingsHandlers:
             "smart_routing_enabled": self._config.llm_smart_routing_enabled,
             "context_summary_enabled": self._config.llm_context_summary_enabled,
             "cache_enabled": True,
+            "retention_days": self._config.llm_budget_retention_days,
             **policy,
         }
         router = self._llm_runtime.router if self._llm_runtime is not None else ModelRouter(

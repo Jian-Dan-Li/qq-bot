@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from ._llm_budget import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, validate_retention_days
 from ._image_gen import (
     MAX_IMAGE_GEN_BYTES,
     VALID_IMAGE_GEN_PROVIDERS,
@@ -319,6 +320,7 @@ class BridgeConfig:
     llm_paid_models_allowed: frozenset[str] = frozenset()
     llm_smart_routing_enabled: bool = False
     llm_context_summary_enabled: bool = True
+    llm_budget_retention_days: int = DEFAULT_RETENTION_DAYS
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -365,6 +367,8 @@ class BridgeConfig:
 
     def validate(self) -> None:
         from .settings import validate_agy_model, validate_llm_model
+
+        validate_retention_days(self.llm_budget_retention_days)
 
         for model in (self.llm_light_model, self.llm_strong_model,
                       self.agy_light_model, self.agy_strong_model, *self.llm_paid_models_allowed):
@@ -547,6 +551,9 @@ class BridgeConfig:
                 os.getenv("GROUP_REPEAT_MAX_CHARS"), 80, minimum=10
             ),
             llm_budget_file=Path(os.getenv("LLM_BUDGET_FILE", "").strip() or "./data/llm_budget.db"),
+            llm_budget_retention_days=_parse_int(
+                os.getenv("LLM_BUDGET_RETENTION_DAYS"), DEFAULT_RETENTION_DAYS, maximum=MAX_RETENTION_DAYS,
+            ),
             llm_light_model=os.getenv("LLM_LIGHT_MODEL", "").strip(),
             llm_strong_model=os.getenv("LLM_STRONG_MODEL", "").strip(),
             agy_light_model=os.getenv("AGY_LIGHT_MODEL", "").strip(),

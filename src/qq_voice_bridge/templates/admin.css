@@ -884,7 +884,7 @@ code {
 }
 .llm-metric dd { margin: 4px 0 0; font-size: var(--fs-heading); font-weight: 650; }
 .llm-metric dd.meta { font-size: var(--fs-meta); font-weight: 400; }
-.llm-trend { max-height: 280px; overflow-y: auto; }
+.llm-trend { max-height: 280px; overflow-y: auto; padding-right: 6px; }
 .llm-trend-row {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1fr);
@@ -940,6 +940,15 @@ code {
 .llm-limit-row select,
 .llm-global-limits input { width: 100%; min-width: 0; }
 .llm-limit-control { min-width: 0; }
+.llm-retention {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+}
+.llm-retention select,
+.llm-retention input { width: auto; max-width: 100%; }
+.llm-retention label[hidden] { display: none; }
 #llmSavePolicy { justify-self: start; }
 .llm-trend:focus-visible,
 .llm-panel .table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

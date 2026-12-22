@@ -245,6 +245,7 @@ class BridgeApplication:
         self._digest = self._worker.daily_digest
         self._digest.demo_mode = demo_mode
         self._digest_task: asyncio.Task[None] | None = None
+        self._budget_maintenance_task: asyncio.Task[None] | None = None
         self._handler_account_id = transport.session_state.account_id
         self._install_handler()
         self._admin = AdminServer(
@@ -322,6 +323,15 @@ class BridgeApplication:
                 logger.exception("Error during periodic outbox cleanup.")
             await asyncio.sleep(3600)
 
+    async def _periodic_budget_maintenance(self) -> None:
+        await asyncio.sleep(60)
+        while True:
+            try:
+                await self._llm_runtime.run_budget_maintenance()
+            except Exception as exc:
+                logger.warning("LLM budget maintenance failed (%s).", type(exc).__name__)
+            await asyncio.sleep(6 * 3600)
+
     async def start(self) -> None:
         self._config.outbox_dir.mkdir(parents=True, exist_ok=True)
         await self._worker.start()
@@ -332,6 +342,9 @@ class BridgeApplication:
         await self._admin.start()
         if not self._digest.demo_mode:
             self._digest_task = asyncio.create_task(self._digest.run(), name="daily-digest")
+            self._budget_maintenance_task = asyncio.create_task(
+                self._periodic_budget_maintenance(), name="llm-budget-maintenance",
+            )
         self._cleanup_task = asyncio.create_task(
             self._periodic_cleanup_loop(), name="outbox-cleanup"
         )
@@ -358,6 +371,11 @@ class BridgeApplication:
                 self._digest_task = None
                 digest_task.cancel()
                 await _stop_step("daily-digest", lambda: digest_task)
+            if self._budget_maintenance_task is not None:
+                maintenance_task = self._budget_maintenance_task
+                self._budget_maintenance_task = None
+                maintenance_task.cancel()
+                await _stop_step("llm-budget-maintenance", lambda: maintenance_task)
             if self._cleanup_task is not None:
                 cleanup_task = self._cleanup_task
                 self._cleanup_task = None

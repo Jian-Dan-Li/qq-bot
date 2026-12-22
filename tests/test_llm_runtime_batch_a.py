@@ -93,9 +93,10 @@ def test_router_blocks_unknown_paid_upgrades_and_cloud_fallback():
     config = BridgeConfig(agy_enabled=True, llm_smart_routing_enabled=True,
                           llm_strong_model="strong", agy_model="agy-standard")
     router = ModelRouter(config)
-    choices = router.select_candidates(CallContext(chat_type="private", prompt="analyze"))
-    assert [choice.model for choice in choices] == ["agy-standard"]
-    assert set(router.blocked_candidates) == {
+    decision = router.route(CallContext(chat_type="private", prompt="analyze"))
+    assert [choice.model for choice in decision.candidates] == ["agy-standard"]
+    assert not decision.relevant_blocked
+    assert set(dict(decision.blocked_candidates)) == {
         f"gemini:{config.llm_model}", "gemini:strong",
     }
     choices = router.select_candidates(

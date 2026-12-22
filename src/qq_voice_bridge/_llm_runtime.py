@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -20,7 +21,9 @@ from ._llm_prompts import (
     sanitize_spoken_text,
     sanitize_summary_text,
 )
-from ._llm_resilience import ErrorCategory, ResilienceController, classify_llm_error
+from ._llm_resilience import (
+    ErrorCategory, ResilienceController, classify_llm_error, mark_llm_submitted, submission_callback,
+)
 from ._llm_router import CallContext, ModelProfile, ModelRouter
 from .agy_client import AgyCliClient
 from .config import BridgeConfig
@@ -31,6 +34,8 @@ from .tts_client import remaining_generation_time
 _BACKGROUND = {"summary", "digest", "extract", "handoff"}
 _PURPOSES = _BACKGROUND | {"chat", "chime", "ask", "translate"}
 _TIERS = {"low": 0, "standard": 1, "high": 2}
+_CLOUD_COMPLETE = CloudLLMClient.complete_with_meta
+_AGY_COMPLETE = AgyCliClient.complete_with_meta
 
 
 class _CircuitOpenError(LLMError):
@@ -59,6 +64,8 @@ class LLMRuntime:
         self.coalescer = coalescer if coalescer is not None else ScopedRequestCoalescer()
         self.resilience = resilience if resilience is not None else ResilienceController()
         self._owns_ledger = ledger is None
+        self._maintenance_jobs: dict[asyncio.Task, threading.Event] = {}
+        self._maintenance_closed = False
         self._cloud_factory = cloud_factory
         self._cloud_clients: dict[str, CloudLLMClient] = {}
         if cloud_llm is not None:
@@ -80,15 +87,47 @@ class LLMRuntime:
     def supports_vision(self, ctx: CallContext) -> bool:
         policy = self.settings.get_llm_policy() if self.settings is not None else {}
         vision = replace(ctx, required_capabilities=ctx.required_capabilities | {"vision"})
-        return bool(self.router.select_candidates(vision, policy))
+        return bool(self.router.route(vision, policy).candidates)
 
     def reset_circuits(self):
         self.resilience.reset()
         if self._agy_client is not None:
             self._agy_client.reset_circuit()
 
-    async def close(self):
+    def _retention_days(self) -> int:
+        policy = self.settings.get_llm_policy() if self.settings is not None else {}
+        return policy.get("retention_days", self.config.llm_budget_retention_days)
+
+    async def run_budget_maintenance(self) -> dict[str, int | bool]:
+        if self._maintenance_closed:
+            raise RuntimeError("LLM runtime is closed")
+        stop = threading.Event()
+        job = asyncio.create_task(asyncio.to_thread(
+            self.ledger.prune_expired_history,
+            retention_days=self._retention_days(), batch_yield_sec=0.01,
+            _stop_event=stop, _retention_days_fn=self._retention_days,
+        ))
+        self._maintenance_jobs[job] = stop
+        job.add_done_callback(self._finish_maintenance)
         try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            stop.set()
+            await asyncio.gather(asyncio.shield(job), return_exceptions=True)
+            raise
+
+    def _finish_maintenance(self, job: asyncio.Task) -> None:
+        self._maintenance_jobs.pop(job, None)
+        if not job.cancelled():
+            job.exception()
+
+    async def close(self):
+        self._maintenance_closed = True
+        jobs = tuple(self._maintenance_jobs.items())
+        for _, stop in jobs:
+            stop.set()
+        try:
+            await asyncio.gather(*(asyncio.shield(job) for job, _ in jobs), return_exceptions=True)
             await self.coalescer.close()
             clients = [client for client in self._cloud_clients.values() if client is not self._external_cloud]
             self._cloud_clients.clear()
@@ -104,12 +143,17 @@ class LLMRuntime:
                 self.ledger.close()
 
     async def _upstream(self, profile, ctx, context, built, temperature):
+        # Established clients mark submission at the transport boundary. Injected clients
+        # without that contract retain conservative accounting from the start of their call.
         images = ctx.images
         history = built.history
         if profile.provider == "agy":
             if self._agy_client is None:
                 self._agy_client = AgyCliClient(self.config)
-            return await self._agy_client.complete_with_meta(
+            complete = self._agy_client.complete_with_meta
+            if getattr(complete, "__func__", None) is not _AGY_COMPLETE:
+                mark_llm_submitted()
+            return await complete(
                 built.stable_prefix, built.dynamic_input, history=history, images=images,
                 model_override=profile.model,
                 account_id=ctx.account_id if ctx.purpose in {"chat", "ask", "chime"} else "",
@@ -130,7 +174,10 @@ class LLMRuntime:
             self._cloud_clients[profile.id] = self._cloud_factory(replace(
                 self.config, llm_provider=profile.provider, llm_model=profile.model, llm_fallback_model="",
             ))
-        return await self._cloud_clients[profile.id].complete_with_meta(
+        complete = self._cloud_clients[profile.id].complete_with_meta
+        if getattr(complete, "__func__", None) is not _CLOUD_COMPLETE:
+            mark_llm_submitted()
+        return await complete(
             built.stable_prefix, built.dynamic_input, history=history, images=images,
             temperature=temperature,
         )
@@ -162,9 +209,17 @@ class LLMRuntime:
         if not context.account_id or not context.chat_key:
             context = replace(context, account_id=ctx.account_id,
                               chat_key=context.chat_key or f"{ctx.chat_type}:{ctx.chat_target}")
-        candidates = self.router.select_candidates(ctx, policy)
-        for reason in self.router.blocked_candidates.values():
-            self.ledger.record_event("paid_blocked", account_id=ctx.account_id, reason=reason)
+        decision = self.router.route(ctx, policy)
+        candidates = decision.candidates
+        blocked = dict(decision.blocked_candidates)
+        cache_enabled = policy.get("cache_enabled", True)
+        stateless = ctx.stateless and not context.history
+        notified: set[str] = set()
+
+        def note_block(reason: str) -> None:
+            if reason not in notified:
+                self.ledger.record_event("paid_blocked", account_id=ctx.account_id, reason=reason)
+                notified.add(reason)
         if timeout_sec is None:
             timeout_sec = self.config.llm_timeout_sec
             if candidates and candidates[0].provider == "agy":
@@ -180,17 +235,26 @@ class LLMRuntime:
             if context.generation_is_current is not None and not context.generation_is_current():
                 raise LLMError("Conversation context changed.", error_kind=ErrorCategory.INVALID_REQUEST,
                                committed=False)
+            for _, reason in decision.relevant_blocked:
+                note_block(reason)
             if not candidates:
                 raise LLMError("No eligible LLM model.", error_kind=ErrorCategory.MODEL_UNAVAILABLE,
                                committed=False)
             media_digest = PromptCacheHelper.digest([(img.mime_type, img.data_b64) for img in ctx.images])
             preferred = candidates[0]
-            for profile in candidates:
+            for profile in decision.ordered_profiles or candidates:
                 if _TIERS[profile.tier] > _TIERS[preferred.tier]:
                     continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError("LLM deadline exceeded")
+                if profile.id in blocked:
+                    note_block(blocked[profile.id])
+                    continue
                 model_id = profile.id
+                degraded_from = (
+                    decision.relevant_blocked[0][0] if decision.degrade_reason
+                    else preferred.id if preferred != profile else ""
+                )
                 built = self.context_builder.build(
                     context, max_chars=profile.context_limit,
                     summary_enabled=policy.get("context_summary_enabled", self.config.llm_context_summary_enabled),
@@ -205,22 +269,31 @@ class LLMRuntime:
                     media_digest, (context.history_revision, context.clear_generation, context.long_clear_generation),
                 )
 
-                async def produce(profile=profile, built=built):
+                producer_deadline = deadline
+                if cache_enabled and ScopedRequestCoalescer.can_share(key, stateless=stateless):
+                    # The shared producer outlives a short waiter only while another waiter
+                    # is present. Each waiter still enforces its own end-to-end deadline.
+                    provider_timeout = (self.config.agy_timeout_sec if profile.provider == "agy"
+                                        else self.config.llm_timeout_sec)
+                    producer_deadline = max(deadline, time.monotonic() + provider_timeout)
+
+                async def produce(
+                    profile=profile, built=built, degraded_from=degraded_from, work_deadline=producer_deadline,
+                ):
                     if ctx.purpose in _BACKGROUND:
-                        async with self.resilience.acquire_background_slot(deadline):
+                        async with self.resilience.acquire_background_slot(work_deadline):
                             return await self._attempt_model(
-                                ctx, context, profile, preferred, built, policy, deadline, temperature, request_id,
+                                ctx, context, profile, degraded_from, built, policy, work_deadline,
+                                temperature, request_id,
                             )
                     return await self._attempt_model(
-                        ctx, context, profile, preferred, built, policy, deadline, temperature, request_id,
+                        ctx, context, profile, degraded_from, built, policy, work_deadline, temperature, request_id,
                     )
 
                 try:
                     async with asyncio.timeout_at(deadline):
-                        if policy.get("cache_enabled", True):
-                            result, hit, joined = await self.coalescer.run(
-                                key, produce, stateless=ctx.stateless and not context.history,
-                            )
+                        if cache_enabled:
+                            result, hit, joined = await self.coalescer.run(key, produce, stateless=stateless)
                         else:
                             result = await produce()
                     failed = False
@@ -247,7 +320,7 @@ class LLMRuntime:
                                        cache_hit=hit, coalesced=joined, failed=failed)
 
     async def _attempt_model(
-        self, ctx, context, profile: ModelProfile, preferred, built, policy, deadline, temperature, request_id,
+        self, ctx, context, profile: ModelProfile, degraded_from, built, policy, deadline, temperature, request_id,
     ):
         estimated_input = (
             estimate_tokens(built.stable_prefix) + estimate_tokens(built.dynamic_input)
@@ -262,79 +335,96 @@ class LLMRuntime:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("LLM deadline exceeded")
+            attempt_id = uuid.uuid4().hex
+            reserved = finalized = submitted = False
+            started = time.monotonic()
+            owner = asyncio.current_task()
+
+            def mark_submitted() -> None:
+                nonlocal submitted
+                if not submitted and asyncio.current_task() is owner:
+                    self.ledger.mark_committed(attempt_id)
+                    submitted = True
+
             if not self.resilience.check_available(profile.provider, profile.model):
                 self.ledger.record_event("circuit_open", account_id=ctx.account_id)
                 raise _CircuitOpenError("LLM circuit is open.", error_kind=ErrorCategory.MODEL_UNAVAILABLE,
                                         committed=False)
-            attempt_id = uuid.uuid4().hex
             try:
-                self.ledger.reserve(
-                    attempt_id, account_id=ctx.account_id,
-                    scope_group_id=(ctx.scope_group_id if ctx.scope_group_id is not None
-                                    else ctx.chat_target if ctx.chat_type == "group" else ""),
-                    scope_user_id=ctx.sender_id if ctx.scope_user_id is None else ctx.scope_user_id, model_id=profile.id, purpose=ctx.purpose,
-                    estimated_input_tokens=estimated_input, estimated_output_tokens=estimated_output,
-                    limits=policy.get("limits", {}), logical_id=request_id,
-                )
-            except BudgetDeniedError as exc:
-                self.resilience.abandon_probe(profile.provider, profile.model)
-                self.ledger.record_event("budget_denied", account_id=ctx.account_id, reason=exc.dimension)
-                raise
-            except BaseException:
-                self.resilience.abandon_probe(profile.provider, profile.model)
-                raise
-            started = time.monotonic()
-            try:
-                # A crash between this durable marker and the actual send is conservatively estimated.
-                self.ledger.mark_committed(attempt_id)
-            except BaseException:
-                self.ledger.release(attempt_id)
-                self.resilience.abandon_probe(profile.provider, profile.model)
-                raise
-            try:
-                async with asyncio.timeout_at(deadline):
-                    text, usage = await self._upstream(profile, ctx, context, built, temperature)
-            except BaseException as exc:
-                outcome = classify_llm_error(exc)
-                if self.resilience.record_failure(profile.provider, profile.model, outcome):
-                    self.ledger.record_event("circuit_open", account_id=ctx.account_id,
-                                             reason=outcome.error_kind)
-                if outcome.committed:
-                    self.ledger.settle(
-                        attempt_id, usage=UsageReport(estimated_input, estimated_output, source="estimated"),
-                        status="unknown_outcome", error_kind=ErrorCategory.UNKNOWN_OUTCOME,
-                        latency_ms=(time.monotonic() - started) * 1000,
-                        degraded_from=preferred.id if preferred != profile else "",
+                try:
+                    self.ledger.reserve(
+                        attempt_id, account_id=ctx.account_id,
+                        scope_group_id=(ctx.scope_group_id if ctx.scope_group_id is not None
+                                        else ctx.chat_target if ctx.chat_type == "group" else ""),
+                        scope_user_id=ctx.sender_id if ctx.scope_user_id is None else ctx.scope_user_id,
+                        model_id=profile.id, purpose=ctx.purpose,
+                        estimated_input_tokens=estimated_input, estimated_output_tokens=estimated_output,
+                        limits=policy.get("limits", {}), logical_id=request_id,
                     )
-                    self.ledger.record_event("unknown_outcome", account_id=ctx.account_id)
-                else:
-                    self.ledger.release(
-                        attempt_id, reason=outcome.error_kind,
-                        latency_ms=(time.monotonic() - started) * 1000,
-                        submitted=outcome.error_kind in {
-                            ErrorCategory.RATE_LIMITED, ErrorCategory.QUOTA_EXHAUSTED,
-                            ErrorCategory.MODEL_UNAVAILABLE,
-                        } or getattr(exc, "submitted", False),
-                    )
-                if (outcome.retryable and outcome.error_kind == ErrorCategory.NETWORK and retry < 2
-                        and await self.resilience.wait_to_retry(retry, deadline)):
-                    continue
-                if isinstance(exc, asyncio.CancelledError):
+                except BudgetDeniedError as exc:
+                    self.ledger.record_event("budget_denied", account_id=ctx.account_id, reason=exc.dimension)
                     raise
-                if isinstance(exc, Exception):
-                    raise LLMError(f"LLM attempt failed ({outcome.error_kind.value}).",
-                                   error_kind=outcome.error_kind, committed=outcome.committed) from None
-                raise
-            self.resilience.record_success(profile.provider, profile.model)
-            self.ledger.settle(
-                attempt_id, usage=usage, status="success" if text.strip() else "failed",
-                error_kind="" if text.strip() else "other",
-                latency_ms=(time.monotonic() - started) * 1000,
-                degraded_from=preferred.id if preferred != profile else "",
-            )
-            if not text.strip():
-                raise LLMError("LLM returned empty text.", committed=True)
-            return text
+                reserved = True
+                try:
+                    token = submission_callback.set(mark_submitted)
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            text, usage = await self._upstream(profile, ctx, context, built, temperature)
+                    finally:
+                        submission_callback.reset(token)
+                except BaseException as exc:
+                    outcome = classify_llm_error(exc)
+                    if not submitted and outcome.committed:
+                        kind = (ErrorCategory.NETWORK if outcome.error_kind == ErrorCategory.UNKNOWN_OUTCOME
+                                else outcome.error_kind)
+                        outcome = replace(outcome, committed=False, error_kind=kind)
+                    elapsed_ms = (time.monotonic() - started) * 1000
+                    if outcome.committed:
+                        self.ledger.settle(
+                            attempt_id, usage=UsageReport(
+                                estimated_input, estimated_output, source="estimated",
+                                cache_source="unavailable" if profile.provider == "agy" else "estimated",
+                            ),
+                            status="unknown_outcome", error_kind=ErrorCategory.UNKNOWN_OUTCOME,
+                            latency_ms=elapsed_ms, degraded_from=degraded_from,
+                        )
+                    else:
+                        self.ledger.release(
+                            attempt_id, reason=outcome.error_kind, latency_ms=elapsed_ms,
+                            submitted=submitted and (outcome.error_kind in {
+                                ErrorCategory.RATE_LIMITED, ErrorCategory.QUOTA_EXHAUSTED,
+                                ErrorCategory.MODEL_UNAVAILABLE,
+                            } or getattr(exc, "submitted", False)),
+                        )
+                    finalized = True
+                    if not isinstance(exc, asyncio.CancelledError) or outcome.committed:
+                        if self.resilience.record_failure(profile.provider, profile.model, outcome):
+                            self.ledger.record_event("circuit_open", account_id=ctx.account_id,
+                                                     reason=outcome.error_kind)
+                    if outcome.committed:
+                        self.ledger.record_event("unknown_outcome", account_id=ctx.account_id)
+                    if (outcome.retryable and outcome.error_kind == ErrorCategory.NETWORK and retry < 2
+                            and await self.resilience.wait_to_retry(retry, deadline)):
+                        continue
+                    if isinstance(exc, Exception):
+                        raise LLMError(f"LLM attempt failed ({outcome.error_kind.value}).",
+                                       error_kind=outcome.error_kind, committed=outcome.committed) from None
+                    raise
+                self.ledger.settle(
+                    attempt_id, usage=usage, status="success" if text.strip() else "failed",
+                    error_kind="" if text.strip() else "other",
+                    latency_ms=(time.monotonic() - started) * 1000,
+                    degraded_from=degraded_from,
+                )
+                finalized = True
+                self.resilience.record_success(profile.provider, profile.model)
+                if not text.strip():
+                    raise LLMError("LLM returned empty text.", committed=True)
+                return text
+            finally:
+                self.resilience.abandon_probe(profile.provider, profile.model)
+                if reserved and not finalized:
+                    self.ledger.release(attempt_id, committed=submitted)
         raise AssertionError("LLM retry loop exhausted")
 
     async def generate_reply(self, prompt: str, *, history=None, persona=None, call_ctx=None) -> str:

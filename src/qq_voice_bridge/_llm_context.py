@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
@@ -44,6 +45,7 @@ class ContextBuilder:
         self._threshold = summary_threshold_chars
         self._cache_size = cache_size
         self._summaries = OrderedDict()
+        self._summary_lock = threading.RLock()
 
     @staticmethod
     def _turns(history):
@@ -69,7 +71,8 @@ class ContextBuilder:
                source.history_revision, source.clear_generation, source.long_clear_generation)
         # The content hash also covers callers that do not supply revisions.
         digest = PromptCacheHelper.digest([(m.role, m.content) for turn in early for m in turn])
-        cached = self._summaries.pop(key, None)
+        with self._summary_lock:
+            cached = self._summaries.get(key)
         if cached is not None and cached[0] == digest:
             summary = cached[1]
         else:
@@ -94,9 +97,11 @@ class ContextBuilder:
                     selected.append(excerpt)
                     remaining -= cost
             summary = "\n".join(line for _, _, line in sorted(selected, key=lambda item: item[0]))
-        self._summaries[key] = (digest, summary)
-        while len(self._summaries) > self._cache_size:
-            self._summaries.popitem(last=False)
+        with self._summary_lock:
+            self._summaries[key] = (digest, summary)
+            self._summaries.move_to_end(key)
+            while len(self._summaries) > self._cache_size:
+                self._summaries.popitem(last=False)
         return summary
 
     def build(self, source: ContextInput, *, max_chars: int, summary_enabled=True) -> BuiltContext:

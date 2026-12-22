@@ -18,7 +18,7 @@ from yarl import URL
 # Keep the existing llm_client import surface for callers.
 from ._health_stats import HealthStats
 from ._llm_budget import UsageReport, estimate_tokens, parse_usage
-from ._llm_resilience import ErrorCategory
+from ._llm_resilience import ErrorCategory, mark_llm_submitted
 from ._llm_prompts import (
     _ANSI_ESCAPE_RE,
     _AUTH_SCHEME_RE,
@@ -126,6 +126,7 @@ async def _post_llm_json(
     headers = {**headers, "Accept-Encoding": "identity"}
     secrets = (api_key, headers.get("cf-aig-authorization", "").removeprefix("Bearer "))
     try:
+        mark_llm_submitted()
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             def reject(detail: str) -> None:
                 _check_http_response(
@@ -318,7 +319,7 @@ class CloudLLMClient:
         return text, UsageReport(
             estimate_tokens(system_prompt) + estimate_tokens(prompt)
             + sum(estimate_tokens(message.content) for message in history) + 1024 * len(images),
-            estimate_tokens(text), source="estimated",
+            estimate_tokens(text), source="estimated", cache_source="estimated",
         )
 
     async def _dispatch(

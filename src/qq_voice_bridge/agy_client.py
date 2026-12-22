@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
 from ._llm_budget import UsageReport, estimate_tokens, parse_usage
-from ._llm_resilience import ErrorCategory
+from ._llm_resilience import ErrorCategory, mark_llm_submitted
 from ._llm_router import CallContext
 from .settings import validate_llm_model
 from ._health_stats import HealthStats
@@ -824,6 +824,7 @@ class AgyCliClient:
                 with allowlist.open("x", encoding="utf-8") as handle:
                     json.dump([os.path.normcase(str(path.resolve())) for path in staged_images], handle)
             async with asyncio.timeout(timeout_sec):
+                mark_llm_submitted()
                 budget.submitted = True
                 proc.stdin.write((payload + "\n").encode("utf-8"))
                 await proc.stdin.drain()
@@ -875,10 +876,7 @@ class AgyCliClient:
                     if cid and _SAFE_CONV_ID_RE.fullmatch(cid):
                         resolved_conv = cid
                     if status is not None:
-                        result = obj.get("result")
-                        budget.usage = (
-                            parse_usage(result) if isinstance(result, dict) else None
-                        ) or parse_usage(obj)
+                        budget.usage = parse_usage(obj, "agy")
                         if oneshot and proc.returncode not in (None, 0):
                             raise AgyError(f"agy failed (rc={proc.returncode}).")
                         if status != "SUCCESS":

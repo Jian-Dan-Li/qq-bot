@@ -92,6 +92,46 @@ async def test_status_overview_metrics_ranges_and_account_scope(dashboard):
 
 
 @pytest.mark.asyncio
+async def test_metrics_cache_sources_and_aggregated_alert_counts(dashboard):
+    admin, _, _, ledger, _ = dashboard
+
+    def settle(attempt, report):
+        ledger.reserve(
+            attempt, account_id=ACCOUNT, scope_group_id="888", scope_user_id="999",
+            model_id=MODEL, purpose="summary", estimated_input_tokens=10,
+            estimated_output_tokens=10, limits={}, logical_id=attempt,
+        )
+        ledger.settle(attempt, usage=report, status="success", latency_ms=5)
+        ledger.record_logical(attempt, account_id=ACCOUNT, model_id=MODEL)
+
+    settle("hit", UsageReport(40, 5, 10, "actual", "actual"))
+    settle("miss", UsageReport(20, 3, 0, "actual", "actual"))
+    settle("estimated", UsageReport(15, 2, 4, "estimated", "estimated"))
+    settle("missing", UsageReport(10, 1, source="actual"))
+    ledger.record_event("paid_blocked", account_id=ACCOUNT, reason="authorization_required")
+    ledger.record_event("paid_blocked", account_id=ACCOUNT, reason="authorization_required")
+    ledger.record_event("budget_denied", account_id=ACCOUNT, reason="global")
+    async with TestClient(TestServer(admin.app)) as client:
+        response = await client.get("/api/llm/metrics?range=24h", headers=AUTH)
+        assert response.status == 200
+        data = await response.json()
+        assert data["actual_cached_input_tokens"] == 10
+        assert data["estimated_cached_input_tokens"] == 4
+        assert data["cache_reported_attempts"] == 2
+        assert data["cache_estimated_attempts"] == 1
+        assert data["cache_unavailable_attempts"] == 1
+        assert data["upstream_cache_hit_rate"] == 0.5
+        alerts = {item["kind"]: item for item in data["alerts"]}
+        assert alerts["paid_blocked"]["count"] == 2
+        assert alerts["budget_denied"]["count"] == 1
+        overview = (await (await client.get("/api/status", headers=AUTH)).json())["llm_overview"]
+        assert overview["actual_cached_input_tokens"] == 10
+        assert overview["estimated_cached_input_tokens"] == 4
+        assert overview["upstream_cache_hit_rate"] == 0.5
+        assert overview["alert_counts"] == {"paid_blocked": 2, "budget_denied": 1}
+
+
+@pytest.mark.asyncio
 async def test_safe_empty_status_and_metrics_without_runtime(dashboard):
     admin, _, settings, _, transport = dashboard
     empty = AdminServer(admin._config, settings, transport, admin._worker)
@@ -111,6 +151,7 @@ async def test_policy_get_patch_post_and_conflict(dashboard):
         data = await response.json()
         assert response.status == 200 and data["revision"] == 0
         assert data["policy"]["cache_enabled"] is True
+        assert data["policy"]["retention_days"] == 90
         models = {model["id"]: model for model in data["candidates"]}
         assert models[MODEL]["is_configured_default"]
         assert models["gemini:light"]["authorization_locked"]
@@ -120,6 +161,7 @@ async def test_policy_get_patch_post_and_conflict(dashboard):
 
         policy = {
             "smart_routing_enabled": True, "context_summary_enabled": False, "cache_enabled": False,
+            "retention_days": 30,
             "authorized_paid_models": ["gemini:strong"],
             "limits": {
                 "global": {"tokens": None, "calls": 0},
@@ -134,7 +176,9 @@ async def test_policy_get_patch_post_and_conflict(dashboard):
         assert next(model for model in data["candidates"] if model["id"] == "gemini:strong")["authorized"]
         assert (await client.patch(route, json={"revision": 0, "policy": {}}, headers=AUTH)).status == 409
         posted = await client.post(route, json={"revision": 1, "policy": {}}, headers=AUTH)
-        assert posted.status == 200 and (await posted.json())["revision"] == 2
+        posted_data = await posted.json()
+        assert posted.status == 200 and posted_data["revision"] == 2
+        assert posted_data["policy"]["retention_days"] == 90
         assert AccountSettingsStore(settings.path).get_llm_policy_and_revision() == ({}, 2)
 
 
@@ -149,6 +193,12 @@ async def test_policy_bad_body_and_persisted_write_protection(dashboard, monkeyp
             {"revision": 0, "policy": {"authorized_paid_models": ["gemini:C:/Users/private"]}},
             {"revision": 0, "policy": {"limits": {"global": {"tokens": float("nan")}}}},
             {"revision": 0, "policy": {"limits": {"global": {"tokens": -1}}}},
+            {"revision": 0, "policy": {"retention_days": True}},
+            {"revision": 0, "policy": {"retention_days": 0}},
+            {"revision": 0, "policy": {"retention_days": 3651}},
+            {"revision": 0, "policy": {"retention_days": "30"}},
+            {"revision": 0, "policy": {"retention_days": 1.5}},
+            {"revision": 0, "policy": {"retention_days": None}},
         ):
             assert (await client.patch(route, headers=AUTH, json=body)).status == 400
         assert (await client.post(route, headers=AUTH, data="{")).status == 400

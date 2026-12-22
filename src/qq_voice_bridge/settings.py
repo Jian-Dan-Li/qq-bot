@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
+from ._llm_budget import validate_retention_days
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
 from ._image_gen import VALID_IMAGE_GEN_SCOPES
 from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig
@@ -85,6 +86,8 @@ def validate_llm_policy(policy: Any) -> dict[str, Any]:
             if type(value) is not bool:
                 raise ValueError("Invalid LLM policy toggle")
             result[key] = value
+        elif key == "retention_days":
+            result[key] = validate_retention_days(value)
         elif key == "authorized_paid_models":
             if not isinstance(value, (list, tuple)):
                 raise ValueError("Authorized models must be a list")

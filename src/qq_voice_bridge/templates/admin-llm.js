@@ -6,6 +6,9 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
   const fields = node("llmPolicyFields");
   const globalTokens = node("llmGlobalTokens");
   const globalCalls = node("llmGlobalCalls");
+  const retentionPreset = node("llmRetentionPreset");
+  const retentionCustom = node("llmRetentionCustom");
+  const retentionDays = node("llmRetentionDays");
   const metricsMsg = node("llmMetricsMsg");
   const policyMsg = node("llmPolicyMsg");
   const toggles = {
@@ -47,15 +50,20 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     const stats = data ? [
       ["逻辑调用 / 上游尝试", format(data.logical_requests) + " / " + format(data.upstream_attempts)],
       ["实际 / 估算 Token", format(actual(data)) + " / " + format(estimated(data))],
-      ["缓存命中率", percent(data.cache_hit_rate),
+      ["综合缓存命中率", percent(data.cache_hit_rate),
         "应用命中 " + format(data.application_cache_hits) + " · 上游命中 " + format(data.upstream_cache_hits)
-        + " · 合并请求 " + format(data.coalesced)],
+        + " · 合并请求 " + format(data.coalesced),
+        "实际缓存 Token " + format(data.actual_cached_input_tokens)
+        + " · 估算缓存 Token " + format(data.estimated_cached_input_tokens)
+        + " · 上游未回报 " + format(data.cache_unavailable_attempts) + " 次",
+        "上游命中率 " + (data.upstream_cache_hit_rate == null ? "未回报" : percent(data.upstream_cache_hit_rate))
+        + " · 实际回报 " + format(data.cache_reported_attempts) + " 次"],
       ["平均延迟 / 失败率", latency(data.average_latency_ms) + " / " + percent(data.failure_rate)],
     ] : [];
-    node("llmMetrics").replaceChildren(...stats.map(([label, value, detail]) => {
+    node("llmMetrics").replaceChildren(...stats.map(([label, value, ...details]) => {
       const entry = element("div", "llm-metric");
       entry.append(element("dt", "meta", label), element("dd", "", value));
-      if (detail) entry.append(element("dd", "meta", detail));
+      for (const detail of details) entry.append(element("dd", "meta", detail));
       return entry;
     }));
   }
@@ -93,12 +101,14 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
       return element("li", "llm-warning", [item.provider, item.model, reason, detail].filter(Boolean).join(" · "));
     });
     for (const event of alerts) {
-      const time = Number.isFinite(event.ts)
+      const timestamp = event.last_ts ?? event.ts;
+      const time = Number.isFinite(timestamp)
         ? new Intl.DateTimeFormat("zh-CN", {
           timeZone: "Asia/Shanghai", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-        }).format(new Date(event.ts * 1000)) : "";
+        }).format(new Date(timestamp * 1000)) : "";
       rows.push(element("li", "", [
         time, eventLabels[event.kind] || "运行异常", reasonLabels[event.reason],
+        event.count > 1 ? "×" + format(event.count) : "",
       ].filter(Boolean).join(" · ")));
     }
     for (const [key, total] of Object.entries(counts || {})) {
@@ -204,6 +214,13 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     }
   }
 
+  function updateRetentionInput() {
+    const custom = retentionPreset.value === "custom";
+    retentionCustom.hidden = !custom;
+    retentionDays.disabled = !custom;
+    retentionDays.required = custom;
+  }
+
   function renderPolicy(data) {
     revision = data.revision;
     policy = data.policy || {};
@@ -212,6 +229,10 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     const global = policy.limits?.global;
     globalTokens.value = global?.tokens == null ? "" : String(global.tokens);
     globalCalls.value = global?.calls == null ? "" : String(global.calls);
+    const days = policy.retention_days ?? 90;
+    retentionPreset.value = days === 30 || days === 90 ? String(days) : "custom";
+    retentionDays.value = retentionPreset.value === "custom" ? String(days) : "";
+    updateRetentionInput();
     const options = candidates.filter(model => model.cost_class === "paid" || model.cost_class === "unknown");
     authorizationInputs = options.map(model => {
       const input = element("input");
@@ -248,6 +269,11 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
   }
 
   function collectPolicy() {
+    const rawDays = retentionPreset.value === "custom" ? retentionDays.value.trim() : retentionPreset.value;
+    const days = Number(rawDays);
+    if (!/^\d+$/.test(rawDays) || days < 1 || days > 3650) {
+      throw new Error("保留周期须为 1 到 3650 天的整数。");
+    }
     const limits = {
       global: { tokens: readCap(globalTokens), calls: readCap(globalCalls) },
       models: Object.create(null), groups: Object.create(null), users: Object.create(null),
@@ -266,7 +292,7 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     }
     return {
       ...policy, ...Object.fromEntries(Object.entries(toggles).map(([key, input]) => [key, input.checked])),
-      limits, authorized_paid_models: [...authorized].sort(),
+      limits, authorized_paid_models: [...authorized].sort(), retention_days: days,
     };
   }
 
@@ -383,6 +409,7 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     if (revision === null && !policyPending && !policyMsg.textContent) void loadPolicy();
   }
 
+  retentionPreset.addEventListener("change", updateRetentionInput);
   range.addEventListener("change", () => {
     detailedMetrics = false;
     renderMetrics(null);

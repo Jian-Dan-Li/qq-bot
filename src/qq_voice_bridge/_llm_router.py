@@ -39,11 +39,21 @@ class CallContext:
     cloud_only: bool = False
 
 
+@dataclass(frozen=True)
+class RoutingDecision:
+    candidates: tuple[ModelProfile, ...]
+    target_tier: str
+    blocked_candidates: tuple[tuple[str, str], ...]
+    relevant_blocked: tuple[tuple[str, str], ...]
+    degrade_reason: str = ""
+    # Includes denied entries so a caller can recognize a fallback only when reached.
+    ordered_profiles: tuple[ModelProfile, ...] = ()
+
+
 class ModelRouter:
     def __init__(self, config: BridgeConfig, settings=None):
         self.config = config
         self.settings = settings
-        self.blocked_candidates: dict[str, str] = {}
 
     def _entries(self, include_agy: bool, include_cloud: bool, original: str):
         config = self.config
@@ -87,10 +97,14 @@ class ModelRouter:
         return inventory
 
     def select_candidates(self, call_ctx: CallContext, policy=None) -> list[ModelProfile]:
+        return list(self.route(call_ctx, policy).candidates)
+
+    def route(self, call_ctx: CallContext, policy=None) -> RoutingDecision:
         config = self.config
         if policy is None:
             policy = self.settings.get_llm_policy() if self.settings is not None else {}
-        self.blocked_candidates = {}
+        smart = policy.get("smart_routing_enabled", config.llm_smart_routing_enabled)
+        target_tier = self._target_tier(call_ctx, config.llm_max_context_chars) if smart else "standard"
         purpose = call_ctx.purpose
         cloud = config.llm_provider.lower()
         agy_is_default = config.agy_enabled and (call_ctx.agy_origin or (
@@ -107,16 +121,16 @@ class ModelRouter:
             if not config.agy_fallback_to_cloud and (
                 call_ctx.agy_origin or purpose in {"extract", "handoff"}
             ):
-                return []
+                return RoutingDecision((), target_tier, (), ())
             primary = cloud
         entries = self._entries(
             primary == "agy", primary == cloud or config.agy_fallback_to_cloud, original,
         )
 
-        smart = policy.get("smart_routing_enabled", config.llm_smart_routing_enabled)
         required = call_ctx.required_capabilities | ({"vision"} if call_ctx.images else set())
         allowed = config.llm_paid_models_allowed | frozenset(policy.get("authorized_paid_models", ()))
         profiles = []
+        blocked = {}
         seen = set()
         for provider, model, tier, default in entries:
             if not model or (provider, model) in seen:
@@ -134,22 +148,29 @@ class ModelRouter:
             # marking a cloud model free in hot settings cannot bypass the allowlist.
             cost = self._cost_class(provider, profile_id, policy)
             if cost in {"paid", "unknown"} and not default and not ({model, profile_id} & allowed):
-                self.blocked_candidates[profile_id] = "authorization_required"
-                continue
+                blocked[profile_id] = "authorization_required"
             context_limit = config.agy_max_context_chars if provider == "agy" else config.llm_max_context_chars
             profiles.append(ModelProfile(profile_id, provider, model, tier, cost, capabilities,
                                          context_limit, default))
-        if not smart:
-            return profiles
-        tier = self._target_tier(call_ctx, config.llm_max_context_chars)
-        order = {
-            "low": ("low", "standard", "high"),
-            "standard": ("standard", "low", "high"),
-            "high": ("high", "standard", "low"),
-        }[tier]
-        # Keep alternate providers behind the preferred provider.
-        profiles.sort(key=lambda profile: (profile.provider != primary, order.index(profile.tier)))
-        return profiles
+        if smart:
+            order = {
+                "low": ("low", "standard", "high"),
+                "standard": ("standard", "low", "high"),
+                "high": ("high", "standard", "low"),
+            }[target_tier]
+            # Keep alternate providers behind the preferred provider.
+            profiles.sort(key=lambda profile: (profile.provider != primary, order.index(profile.tier)))
+        candidates = tuple(profile for profile in profiles if profile.id not in blocked)
+        relevant = []
+        for profile in profiles:
+            if profile.id not in blocked:
+                break
+            if profile.tier != "high" or target_tier == "high":
+                relevant.append((profile.id, blocked[profile.id]))
+        return RoutingDecision(
+            candidates, target_tier, tuple(blocked.items()), tuple(relevant),
+            "authorization_required" if relevant else "", tuple(profiles),
+        )
 
     @staticmethod
     def _target_tier(ctx: CallContext, context_limit: int) -> str:

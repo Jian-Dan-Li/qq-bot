@@ -457,12 +457,17 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   const fixture = {
     scope: "account", logical_requests: 9, upstream_attempts: 4,
     actual_input_tokens: 124, actual_output_tokens: 10, estimated_input_tokens: 20,
-    cached_input_tokens: 8, application_cache_hits: 2, upstream_cache_hits: 1, coalesced: 3,
+    cached_input_tokens: 8, actual_cached_input_tokens: 8, estimated_cached_input_tokens: 3,
+    cache_reported_attempts: 2, cache_unavailable_attempts: 1, upstream_cache_hit_rate: 0.5,
+    application_cache_hits: 2, upstream_cache_hits: 1, coalesced: 3,
     cache_hit_rate: 0.5, average_latency_ms: 98.4, failure_rate: 0.125,
     trend: [{ bucket: "2026-12-22T18:00+08:00", logical_requests: 9, actual_input_tokens: 124 }],
     models: { "gemini:example": { upstream_attempts: 4, actual_input_tokens: 124, average_latency_ms: 98 } },
     circuits: [{ provider: "gemini", model: "example", reason: "rate_limited", retry_after_sec: 3 }],
-    alerts: [{ kind: "paid_blocked", reason: "authorization_required" }],
+    alerts: [
+      { kind: "paid_blocked", reason: "authorization_required", ts: 1700000000, last_ts: 1700000060, count: 3 },
+      { kind: "budget_denied", reason: "global", ts: 1700000000, count: 1 },
+    ],
   };
   const options = [
     { id: "gemini:default", model: "default", cost_class: "unknown", is_configured_default: true },
@@ -473,6 +478,7 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   const cachedPolicy = {
     revision: 2,
     policy: { smart_routing_enabled: false, context_summary_enabled: true, cache_enabled: true,
+      retention_days: 45,
       limits: { global: { tokens: null, calls: 0 }, groups: { "88": { calls: 2 } } } },
     candidates: options,
   };
@@ -494,13 +500,32 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   await tick();
   assert.equal(getNode("llmMetrics").children[0].children[1].textContent, "9 / 4");
   assert.equal(getNode("llmMetrics").children[2].children[1].textContent, "50.0%");
+  assert.match(getNode("llmMetrics").children[2].children[3].textContent,
+    /实际缓存 Token 8 · 估算缓存 Token 3 · 上游未回报 1 次/);
+  assert.match(getNode("llmMetrics").children[2].children[4].textContent,
+    /上游命中率 50.0% · 实际回报 2 次/);
   assert.equal(getNode("llmTrend").children[0].children[1].children[0].value, 9);
   assert.equal(getNode("llmTrend").children[0].children[2].children[0].value, 124);
   assert.equal(getNode("llmModels").children[0].children[0].children[0], "gemini:example");
   assert.match(getNode("llmAlerts").children[0].textContent, /限流/);
+  assert.match(getNode("llmAlerts").children[1].textContent, /×3/);
+  assert.doesNotMatch(getNode("llmAlerts").children[2].textContent, /×/);
   assert.equal(getNode("llmGlobalCalls").value, "0");
   assert.equal(getNode("llmPaidModels").children[0].children[0].checked, false);
   assert.equal(getNode("llmPaidModels").children[2].children[0].disabled, true);
+  const retentionPreset = getNode("llmRetentionPreset");
+  const retentionCustom = getNode("llmRetentionCustom");
+  const retentionDays = getNode("llmRetentionDays");
+  assert.equal(retentionPreset.value, "custom");
+  assert.equal(retentionCustom.hidden, false);
+  assert.equal(retentionDays.value, "45");
+  assert.equal(retentionDays.disabled, false);
+  assert.equal(retentionDays.required, true);
+  retentionPreset.value = "30";
+  retentionPreset.listeners.change();
+  assert.equal(retentionCustom.hidden, true);
+  assert.equal(retentionDays.disabled, true);
+  assert.equal(retentionDays.required, false);
 
   const range = getNode("llmRange");
   range.value = "7d";
@@ -532,6 +557,7 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   assert.equal(body.revision, 2);
   assert.equal(body.policy.smart_routing_enabled, true);
   assert.equal(body.policy.cache_enabled, false);
+  assert.equal(body.policy.retention_days, 30);
   assert.deepEqual(body.policy.authorized_paid_models, ["gemini:strong"]);
   assert.deepEqual(body.policy.limits.users, { "789": { tokens: 0, calls: null } });
   answer(patch, { ...cachedPolicy, revision: 3, policy: body.policy });
@@ -547,6 +573,20 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   await conflict;
   assert.match(getNode("llmPolicyMsg").textContent, /版本冲突.*最新配置/);
   assert.equal(getNode("llmSmartRouting").checked, false);
+  assert.equal(retentionPreset.value, "custom");
+  assert.equal(retentionDays.value, "45");
+  assert.equal(retentionCustom.hidden, false);
+
+  const requestsBeforeInvalid = requests.length;
+  retentionDays.value = "0";
+  submit();
+  assert.equal(requests.length, requestsBeforeInvalid);
+  assert.match(getNode("llmPolicyMsg").textContent, /保留周期/);
+  retentionDays.value = "3651";
+  submit();
+  assert.equal(requests.length, requestsBeforeInvalid);
+  assert.match(getNode("llmPolicyMsg").textContent, /保留周期/);
+  retentionDays.value = "45";
 
   const reset = getNode("llmResetCircuits").listeners.click();
   answer(next("/api/llm/reset-circuits", "POST"), { ok: true, circuits: [] });
@@ -569,6 +609,9 @@ async function testLLMDashboard({ run, getNode, requests, listeners, tick, token
   assert.deepEqual(getNode("llmLimitRows").children, []);
   assert.equal(getNode("llmPolicyFields").disabled, true);
   assert.equal(getNode("llmPolicyMsg").textContent, "");
+  assert.equal(retentionPreset.value, "90");
+  assert.equal(retentionCustom.hidden, true);
+  assert.equal(retentionDays.disabled, true);
 }
 
 async function testRailScrollSpy() {
