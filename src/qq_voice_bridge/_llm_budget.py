@@ -4,6 +4,7 @@ import math
 import sqlite3
 import threading
 import time
+import uuid
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -183,6 +184,7 @@ class BudgetLedger:
     def __init__(self, path: str | Path = ":memory:", *, clock=time.time, dedup_window_sec=60):
         self._dedup_window_sec = self._validate_dedup_window(dedup_window_sec)
         self._clock = clock
+        self._instance_id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._maintenance_lock = threading.Lock()
         if str(path) != ":memory:":
@@ -198,7 +200,7 @@ class BudgetLedger:
                 + _ROLLUP_SCHEMA + ", latency_ms_sum REAL NOT NULL DEFAULT 0, PRIMARY KEY(day, account, model))"
             )
             self._migrate_schema()
-            self.recover_stale_reservations()
+            self.recover_stale_reservations(include_foreign_instances=True)
         except BaseException:
             self._db.close()
             raise
@@ -206,6 +208,8 @@ class BudgetLedger:
     def _migrate_schema(self) -> None:
         with self._transaction():
             attempts = {row["name"] for row in self._db.execute("PRAGMA table_info(attempts)")}
+            if "instance_id" not in attempts:
+                self._db.execute("ALTER TABLE attempts ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")
             if "cache_source" not in attempts:
                 self._db.execute(
                     "ALTER TABLE attempts ADD COLUMN cache_source TEXT NOT NULL DEFAULT 'unavailable'"
@@ -278,10 +282,10 @@ class BudgetLedger:
                     if maximum is not None and (maximum == 0 or current + added > maximum):
                         raise BudgetDeniedError(name, metric)
             self._db.execute(
-                "INSERT INTO attempts(id, ts, day, account, group_id, user_id, model, purpose, input, output, logical_id)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO attempts(id, ts, day, account, group_id, user_id, model, purpose, input, output, logical_id, instance_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (attempt_id, now, day, account_id, group_id, user_id, model_id, purpose,
-                 usage.input_tokens, usage.output_tokens, logical_id),
+                 usage.input_tokens, usage.output_tokens, logical_id, self._instance_id),
             )
 
     def mark_committed(self, attempt_id: str) -> None:
@@ -316,12 +320,13 @@ class BudgetLedger:
                  attempt_id),
             )
 
-    def recover_stale_reservations(self, max_age_sec=300):
+    def recover_stale_reservations(self, max_age_sec=300, *, include_foreign_instances=False):
         with self._transaction():
             return self._db.execute(
                 "UPDATE attempts SET status=CASE committed WHEN 1 THEN 'unknown_outcome' ELSE 'released' END,"
                 " error_kind=CASE committed WHEN 1 THEN 'unknown_outcome' ELSE '' END"
-                " WHERE status='reserved' AND ts<=?", (self._clock() - max_age_sec,),
+                " WHERE status='reserved' AND (ts<=? OR (? AND instance_id!='' AND instance_id!=?))",
+                (self._clock() - max_age_sec, include_foreign_instances, self._instance_id),
             ).rowcount
 
     def record_logical(
@@ -471,6 +476,44 @@ class BudgetLedger:
                     " GROUP BY model", (start, day, *scope),
                 ).fetchall())
         return usage, rows
+
+    def ops_usage_detailed(self, hours=None, account_id=None):
+        """Return per-model totals for all history or a rolling window, excluding partial archived days."""
+        now = self._clock()
+        start = None if hours is None else now - hours * 3600
+        first_day = None
+        if start is not None:
+            boundary = _shanghai_time(start)
+            first_day = (boundary.date() + timedelta(days=boundary.time() != day_time.min)).isoformat()
+        # Archiving transfers rows atomically. Read both sides in the same snapshot,
+        # including days for which only part of the detail has been transferred.
+        with self._lock:
+            rows = self._db.execute("""
+                WITH usage(model, calls, ai, ao, ei, eo, cached, reported) AS (
+                    SELECT model, COUNT(*),
+                        SUM(CASE WHEN source='actual' THEN input ELSE 0 END),
+                        SUM(CASE WHEN source='actual' THEN output ELSE 0 END),
+                        SUM(CASE WHEN committed AND source='estimated' THEN input ELSE 0 END),
+                        SUM(CASE WHEN committed AND source='estimated' THEN output ELSE 0 END),
+                        SUM(cached), SUM(cache_source='actual')
+                    FROM attempts WHERE submitted=1 AND status!='reserved'
+                        AND (:start IS NULL OR ts>:start) AND ts<=:now
+                        AND (:account IS NULL OR account=:account)
+                    GROUP BY model
+                    UNION ALL
+                    SELECT model, upstream_attempts, actual_input_tokens, actual_output_tokens,
+                        estimated_input_tokens, estimated_output_tokens, cached_input_tokens,
+                        cache_reported_attempts
+                    FROM daily_rollups WHERE upstream_attempts>0
+                        AND (:first IS NULL OR day>=:first) AND day<=:today
+                        AND (:account IS NULL OR account=:account)
+                )
+                SELECT model, SUM(calls), SUM(ai+ei), SUM(ao+eo), SUM(cached),
+                       SUM(ai), SUM(ao), SUM(ei), SUM(eo), SUM(reported)
+                FROM usage GROUP BY model ORDER BY model
+            """, dict(start=start, now=now, first=first_day,
+                      today=_shanghai_time(now).date().isoformat(), account=account_id))
+            return [tuple(row) for row in rows]
 
     def query_metrics(self, range_key="24h", account_id=None, *, compact=False):
         if range_key not in {"24h", "7d"}:

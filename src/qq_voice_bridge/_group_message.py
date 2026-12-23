@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from ._group_policy import GroupPolicy
 from ._group_understanding import evaluate_chime_in
-from ._proactive import ProactiveRequest, detect_proactive_opt_out
+from ._proactive import ProactiveRequest, allows_generation, detect_proactive_opt_out
 from ._memory_intelligence import is_explicit_memory_request
 from ._message_content import (
     _CQ_TAG_RE,
@@ -454,6 +454,12 @@ async def _handle_group_message(
         ):
             return False
     elif is_keyword_hit:
+        if handler._proactive is not None:
+            decision = handler._proactive.evaluate(ProactiveRequest(
+                kind="keyword", account_id=account_id, user_id=sender_id, group_id=target_id,
+            ))
+            if not decision.allowed and decision.reason != "disabled":
+                return False
         command, argument = ("chat", rich_text)
         if not handler._check_group_cooldown(
             account_id, target_id, sender_id, is_vip, now, policy
@@ -513,6 +519,7 @@ async def _handle_group_message(
         ambient_context=ambient_snapshot,
         enqueued_monotonic=now,
         is_quote_only=not plain_text and bool(quoted_context),
+        trigger_kind="keyword" if is_keyword_hit else "",
         proactive_saved=proactive_saved,
         has_message_context=has_message_context,
     )
@@ -788,7 +795,8 @@ def _should_chime_in(
     if not decision.allowed:
         return False
     if handler._proactive is not None and account_id:
-        return handler._proactive.evaluate(ProactiveRequest(
+        return allows_generation(handler._proactive.evaluate(ProactiveRequest(
             kind="chime_in", account_id=account_id, user_id=sender_id or None, group_id=group_id,
-        )).allowed
+            need_llm=True,
+        )))
     return True

@@ -373,9 +373,13 @@ class OneBotWSClient:
                 # A disconnect can fail the future while send_json is still blocked.
                 fut.exception()
 
-        status = str(response.get("status", "")).lower()
+        status = response.get("status")
         retcode = response.get("retcode")
-        if status == "failed" or (isinstance(retcode, int) and retcode != 0):
+        zero = type(retcode) is int and retcode == 0
+        if not (
+            (status == "ok" and ("retcode" not in response or zero))
+            or (zero and (status == "async" or "status" not in response))
+        ):
             raise OneBotSendError(
                 f"OneBot action {action} failed: status={status!r}, retcode={retcode!r}, "
                 f"wording={response.get('wording') or response.get('message') or ''}"

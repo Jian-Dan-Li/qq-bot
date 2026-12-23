@@ -16,7 +16,10 @@ async function loadStatus(syncForms = false, force = false) {
   const token = tokenInput.value.trim();
   if (!token || token === rejectedToken || (statusRequest && !syncForms && !force)) return;
   const generation = authGeneration;
-  if (pollTimer === null) pollTimer = setInterval(() => loadStatus(false), 3000);
+  if (pollTimer === null) pollTimer = setInterval(() => {
+    if (document.hidden) return;
+    loadStatus(false);
+  }, 3000);
   statusRequest?.abort();
   const controller = new AbortController();
   statusRequest = controller;
@@ -676,6 +679,11 @@ window.addEventListener("pageshow", event => {
   scheduleRailScrollSync();
   if (event.persisted && !syncSharedLogout()) loadStatus(true);
 });
+if (typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) loadStatus(false, true);
+  });
+}
 
 showUnauthenticated(tokenInput.value ? "正在验证管理 Token。" : "请输入管理 Token 查看运行状态。");
 scheduleRailScrollSync();

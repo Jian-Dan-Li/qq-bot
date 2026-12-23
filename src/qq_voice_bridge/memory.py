@@ -4,10 +4,12 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -21,6 +23,9 @@ Sessions = dict[str, list[dict[str, Any]]]
 
 class ConversationMemoryStore:
     """Persists bounded per-(account, chat) multi-turn conversation history with TTL."""
+
+    _MAX_CHAT_CLEAR_GENERATIONS = 2048
+    _ORPHAN_TMP_MAX_AGE_SEC = 60.0
 
     def __init__(
         self,
@@ -36,9 +41,10 @@ class ConversationMemoryStore:
         self._sessions: dict[str, list[dict[str, Any]]] = {}
         self._clear_generation = 0
         self._account_clear_generations: dict[str, int] = {}
-        self._chat_clear_generations: dict[tuple[str, str], int] = {}
+        self._chat_clear_generations: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._has_unpersisted_prune = False
         self._load()
+        self._sweep_orphan_temps()
 
     @staticmethod
     def _session_key(account_id: str, chat_key: str) -> str:
@@ -185,11 +191,58 @@ class ConversationMemoryStore:
         account = account_id.strip()
         chat = (account, chat_key.strip())
         with self._lock:
+            chat_generation = self._chat_clear_generations.get(chat, 0)
+            if chat in self._chat_clear_generations:
+                self._chat_clear_generations.move_to_end(chat)
             return (
                 self._clear_generation,
                 self._account_clear_generations.get(account, 0),
-                self._chat_clear_generations.get(chat, 0),
+                chat_generation,
             )
+
+    def _bump_chat_clear_generation_locked(self, chat: tuple[str, str]) -> int:
+        generation = self._chat_clear_generations.get(chat, 0) + 1
+        self._chat_clear_generations[chat] = generation
+        self._chat_clear_generations.move_to_end(chat)
+        while len(self._chat_clear_generations) > self._MAX_CHAT_CLEAR_GENERATIONS:
+            self._chat_clear_generations.popitem(last=False)
+        return generation
+
+    def _sweep_orphan_temps(
+        self,
+        *,
+        min_age_sec: float = _ORPHAN_TMP_MAX_AGE_SEC,
+        now: float | None = None,
+    ) -> int:
+        """Best-effort cleanup of stale atomic-write temp files left by a crash."""
+        parent = self._path.parent
+        prefix = f".{self._path.name}."
+        try:
+            if not parent.is_dir():
+                return 0
+            entries = list(parent.iterdir())
+        except OSError:
+            return 0
+        current = time.time() if now is None else float(now)
+        removed = 0
+        for candidate in entries:
+            name = candidate.name
+            if not (name.startswith(prefix) and name.endswith(".tmp")):
+                continue
+            try:
+                info = candidate.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if current - info.st_mtime < min_age_sec:
+                continue
+            try:
+                candidate.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
 
     @contextmanager
     def guard_generation(self, account_id, chat_key, expected):
@@ -232,7 +285,7 @@ class ConversationMemoryStore:
             else:
                 del candidate[key]
             self._write_atomic_locked(candidate)
-            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
+            self._bump_chat_clear_generation_locked(chat)
             return True
 
     def clear_chat(self, account_id: str, chat_key: str) -> int:
@@ -245,7 +298,7 @@ class ConversationMemoryStore:
             removed = len(candidate.pop(key, []))
             if removed or pruned or self._has_unpersisted_prune:
                 self._write_atomic_locked(candidate)
-            self._chat_clear_generations[chat] = self._chat_clear_generations.get(chat, 0) + 1
+            self._bump_chat_clear_generation_locked(chat)
             return removed
 
     def clear_all(self, account_id: str | None = None) -> int:

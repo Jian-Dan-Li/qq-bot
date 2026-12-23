@@ -1666,6 +1666,488 @@ async function testPhase5DialoguePolicyAndRailAffordance() {
   assert.equal(getNode("schedulerTasksBody").children.length, 0);
 }
 
+async function testMobileNavReclickHistoryAndReducedMotion() {
+  const listeners = {};
+  const timers = new Map();
+  const scrollCalls = [];
+  const pushes = [];
+  const navScrollCalls = [];
+  let reduced = false;
+  let hash = "";
+  const workspace = {};
+  let resize;
+  class ResizeObserver {
+    constructor(callback) { resize = callback; }
+    observe(node) { assert.equal(node, workspace); }
+  }
+  const sections = {
+    "sec-status": { top: 100 },
+    "sec-ops": { top: 800 },
+    "sec-memory": { top: 1500 },
+  };
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add: name => set.add(name),
+      remove: name => set.delete(name),
+      contains: name => set.has(name),
+      toggle: (name, force) => (force === undefined ? (set.has(name) ? set.delete(name) : set.add(name)) : (force ? set.add(name) : set.delete(name))),
+    };
+  }
+  const railNav = {
+    scrollWidth: 420,
+    clientWidth: 220,
+    scrollLeft: 40,
+    getBoundingClientRect: () => ({ left: 80 }),
+    scrollTo: opts => navScrollCalls.push(opts),
+  };
+  const railLinks = [
+    { href: "#sec-status", offsetLeft: 0, offsetWidth: 60, classList: makeClassList(["active"]) },
+    { href: "#sec-ops", offsetLeft: 160, offsetWidth: 60, classList: makeClassList() },
+    { href: "#sec-memory", offsetLeft: 260, offsetWidth: 60, classList: makeClassList() },
+  ].map(link => ({
+    ...link,
+    listeners: {},
+    getAttribute: key => (key === "href" ? link.href : null),
+    getBoundingClientRect: () => ({ left: 80 + link.offsetLeft - railNav.scrollLeft, width: 60 }),
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  }));
+  const railEl = { getBoundingClientRect: () => ({ height: 64 }) };
+  const nodes = new Map();
+  const getNode = id => {
+    if (sections[id]) {
+      return {
+        getBoundingClientRect: () => ({ top: sections[id].top }),
+        classList: makeClassList(),
+        addEventListener() {},
+        replaceChildren() {},
+        append() {},
+      };
+    }
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        value: "",
+        textContent: "",
+        listeners: {},
+        children: [],
+        replaceChildren() {},
+        append() {},
+        classList: makeClassList(),
+        addEventListener(type, fn) { this.listeners[type] = fn; },
+      });
+    }
+    return nodes.get(id);
+  };
+  const win = {
+    localStorage: storage(),
+    sessionStorage: storage(),
+    innerHeight: 700,
+    ResizeObserver,
+    scrollY: 500,
+    confirm: () => true,
+    location: {
+      get hash() { return hash; },
+      set hash(value) { hash = value; },
+    },
+    history: {
+      pushState: (_state, _title, url) => {
+        pushes.push(url);
+        if (typeof url === "string" && url.startsWith("#")) hash = url;
+      },
+    },
+    matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") && reduced }),
+    getComputedStyle: () => ({ scrollMarginTop: "68px" }),
+    scrollTo: opts => scrollCalls.push(opts),
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  };
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: class {},
+    URL: { createObjectURL: () => "blob:0", revokeObjectURL: () => {} },
+    document: {
+      documentElement: { scrollHeight: 3000 },
+      getElementById: getNode,
+      querySelector: sel => ({ ".rail": railEl, ".rail-nav": railNav, ".workspace": workspace })[sel],
+      querySelectorAll: sel => (sel === ".rail-link" ? railLinks : []),
+      createElement: () => ({
+        children: [], get firstChild() { return this.children[0]; },
+        append(...children) { this.children.push(...children); },
+        setAttribute() {}, addEventListener() {}, classList: makeClassList(),
+      }),
+    },
+    window: win,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: (callback, delay) => timers.set(callback, delay) && callback,
+    clearTimeout: callback => timers.delete(callback),
+    fetch: () => new Promise(() => {}),
+  });
+  loadScripts(context);
+
+  const click = (index) => railLinks[index].listeners.click({ preventDefault() {} });
+  // First click updates the hash and scrolls below the sticky bar using scroll-margin-top.
+  click(0);
+  assert.deepEqual(pushes, ["#sec-status"]);
+  assert.equal(scrollCalls.at(-1).top, 100 + 500 - 68);
+  assert.equal(scrollCalls.at(-1).behavior, "smooth");
+
+  // Re-clicking the already-active anchor still scrolls back to the section header,
+  // and reduced-motion users get instant scrolling.
+  reduced = true;
+  click(0);
+  assert.deepEqual(pushes, ["#sec-status"]);
+  assert.equal(scrollCalls.at(-1).top, 100 + 500 - 68);
+  assert.equal(scrollCalls.at(-1).behavior, "auto");
+  assert.ok(railLinks[0].classList.contains("active"));
+
+  click(1);
+  assert.deepEqual(pushes, ["#sec-status", "#sec-ops"]);
+  assert.equal(scrollCalls.at(-1).top, 800 + 500 - 68);
+  assert.equal(scrollCalls.at(-1).behavior, "auto");
+  assert.ok(railLinks[1].classList.contains("active"));
+
+  // Browser back/forward navigation scrolls to the hash target and syncs the active link.
+  hash = "#sec-status";
+  listeners.popstate();
+  assert.ok(railLinks[0].classList.contains("active"));
+  assert.equal(scrollCalls.at(-1).top, 100 + 500 - 68);
+  assert.equal(scrollCalls.at(-1).behavior, "auto");
+
+  hash = "#sec-memory";
+  listeners.hashchange();
+  assert.ok(railLinks[2].classList.contains("active"));
+  assert.equal(scrollCalls.at(-1).top, 1500 + 500 - 68);
+  assert.equal(scrollCalls.at(-1).behavior, "auto");
+
+  listeners.pagehide();
+  assert.equal(timers.size, 0);
+}
+
+async function testHiddenPollGatingAndVisibilityRefresh() {
+  const requests = [];
+  const docListeners = {};
+  const polls = [];
+  class Element {
+    constructor() {
+      this.value = "";
+      this.checked = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.children = [];
+      this.listeners = {};
+      this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this[key] = value; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
+  const nodes = new Map();
+  const getNode = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        value: "",
+        textContent: "",
+        checked: false,
+        defaultChecked: false,
+        defaultValue: "",
+        selectedIndex: 0,
+        disabled: false,
+        listeners: {},
+        children: [],
+        replaceChildren(...children) { this.children = children; },
+        append(...children) { this.children.push(...children); },
+        classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+        addEventListener(type, listener) { this.listeners[type] = listener; },
+      });
+    }
+    return nodes.get(id);
+  };
+  const document = {
+    hidden: true,
+    getElementById: getNode,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    createElement: () => new Element(),
+    addEventListener(type, listener) { docListeners[type] = listener; },
+  };
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+    document,
+    window: {
+      localStorage: storage("token-poll"), sessionStorage: storage(""),
+      confirm: () => true, addEventListener: () => {},
+    },
+    setInterval: callback => { polls.push(callback); return polls.length; },
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+  const flush = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  run("renderStatus = () => {}");
+  assert.equal(polls.length, 1);
+  assert.equal(typeof docListeners.visibilitychange, "function");
+
+  const initial = requests.shift();
+  assert.equal(initial.url, "/api/status");
+  initial.resolve({ ok: true, status: 200, json: async () => ({}) });
+  await flush();
+  assert.equal(requests.length, 0);
+
+  // Hidden tabs must not auto-poll.
+  document.hidden = true;
+  polls[0]();
+  await flush();
+  assert.equal(requests.length, 0);
+
+  // Becoming visible triggers an immediate refresh even when a poll was skipped.
+  document.hidden = false;
+  docListeners.visibilitychange();
+  const visibleReq = requests.shift();
+  assert.equal(visibleReq.url, "/api/status");
+  visibleReq.resolve({ ok: true, status: 200, json: async () => ({}) });
+  await flush();
+
+  // Visible tabs resume periodic polling without creating duplicate intervals.
+  assert.equal(polls.length, 1);
+  polls[0]();
+  const pollReq = requests.shift();
+  assert.equal(pollReq.url, "/api/status");
+  pollReq.resolve({ ok: true, status: 200, json: async () => ({}) });
+  await flush();
+}
+
+async function testOpsLoggingAndCostEstimationUI() {
+  const requests = [];
+  class Element {
+    constructor(tag) {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.value = "";
+      this.checked = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.children = [];
+      this.attrs = {};
+      this.classSet = new Set();
+      this.listeners = {};
+      this.open = false;
+      this.classList = {
+        add: c => this.classSet.add(c),
+        remove: c => this.classSet.delete(c),
+        toggle: (c, force) => (force === undefined ? (this.classSet.has(c) ? this.classSet.delete(c) : this.classSet.add(c)) : (force ? this.classSet.add(c) : this.classSet.delete(c))),
+        contains: c => this.classSet.has(c),
+      };
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(key, value) { this.attrs[key] = String(value); if (key === "id") this.id = String(value); }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+  }
+  const nodes = new Map();
+  const getNode = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element("div"));
+    return nodes.get(id);
+  };
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element, Date,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+    document: {
+      getElementById: getNode,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: tag => new Element(tag),
+    },
+    window: {
+      localStorage: storage(), sessionStorage: storage(""),
+      confirm: () => true, addEventListener: () => {},
+    },
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+  const flush = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const findAll = (root, predicate, found = []) => {
+    if (!root || typeof root !== "object") return found;
+    if (predicate(root)) found.push(root);
+    for (const child of root.children || []) findAll(child, predicate, found);
+    return found;
+  };
+  const collectText = (root, out = []) => {
+    if (typeof root === "string") { out.push(root); return out; }
+    if (!root || typeof root !== "object") return out;
+    if (root.textContent) out.push(String(root.textContent));
+    for (const child of root.children || []) collectText(child, out);
+    return out;
+  };
+  const textOf = node => collectText(node).join(" ");
+  const byId = (root, id) => findAll(root, node => node.id === id)[0];
+
+  run("authenticated = true;");
+  run("opsDashboard.refresh('10001', true)");
+  const overviewReq = requests.shift();
+  assert.equal(overviewReq.url, "/api/ops/overview");
+  const overviewFixture = {
+    online: true, status: "healthy", uptime_sec: 7200,
+    components: { onebot: { status: "healthy" }, llm: { status: "healthy" } },
+    today: { total: 5, success_rate: 0.8, avg_ms: 12, p50_ms: 10, p95_ms: 20, stage_avg_ms: {} },
+    llm: { upstream_attempts: 3, actual_input_tokens: 1, actual_output_tokens: 2,
+      estimated_input_tokens: 0, estimated_output_tokens: 0, cache_hit_rate: 0.5,
+      today: { calls: 1, tokens: 3 }, limits: {} },
+    tts: { total: 1, success_rate: 1, queued: 0, degraded: 0 },
+    proactive: { paused: false, sent: 0, blocked: {} },
+    temp_files: { file_count: 0, total_bytes: 0 },
+    scheduled_tasks: 0, memory_count: 0, sqlite_bytes: 0, disk_free_bytes: 1048576,
+    stage_avg_ms: {}, tasks: [],
+    logging: {
+      mode: "rotating_file", enabled: true, file_name: "bridge.log",
+      active_bytes: 2048, rotated_count: 2, total_bytes: 6144,
+      max_bytes: 1048576, backup_count: 5, redaction_enabled: true,
+    },
+  };
+  overviewReq.resolve({ ok: true, status: 200, json: async () => overviewFixture });
+  await flush();
+  const overviewText = textOf(getNode("opsOverview"));
+  assert.match(overviewText, /文件轮转/);
+  assert.match(overviewText, /2\.0 KiB/);
+  assert.match(overviewText, /6\.0 KiB/);
+  assert.match(overviewText, /轮转 2 个/);
+  assert.match(overviewText, /1\.00 MiB/);
+  assert.match(overviewText, /保留 5 份/);
+
+  getNode("opsRefresh").listeners.click();
+  const overviewReq2 = requests.shift();
+  assert.equal(overviewReq2.url, "/api/ops/overview");
+  overviewReq2.resolve({ ok: true, status: 200, json: async () => ({
+    ...overviewFixture,
+    logging: { ...overviewFixture.logging, mode: "stream_only", enabled: false },
+  }) });
+  await flush();
+  assert.match(textOf(getNode("opsOverview")), /标准输出/);
+
+  const baseTrends = {
+    service_availability: { onebot: 0.9 }, error_types: ["timeout"],
+    by_model: { "model-a": { calls: 2, tokens: 100 } },
+    by_scene: { summary: { calls: 1, tokens: 40 } },
+    items: [], total: 0, page_size: 24,
+  };
+  getNode("tabTrends").listeners.click();
+  const disabledReq = requests.shift();
+  assert.match(disabledReq.url, /^\/api\/ops\/trends/);
+  disabledReq.resolve({ ok: true, status: 200, json: async () => ({
+    ...baseTrends,
+    cost_estimation: { enabled: false, currency: "USD", disclaimer: "参考估算（未启用）",
+      total_estimated_cost: null, has_unknown: false, by_model: {} },
+  }) });
+  await flush();
+  let trendText = textOf(getNode("opsTrendData"));
+  assert.match(trendText, /未启用/);
+  assert.match(trendText, /仅本地参考估算，非真实账单/);
+  assert.deepEqual(
+    findAll(getNode("opsTrendData"), node => node.tagName === "TH").map(node => node.textContent).slice(0, 3),
+    ["模型", "调用", "Token 用量"],
+  );
+
+  getNode("tabTrends").listeners.click();
+  const enabledReq = requests.shift();
+  assert.match(enabledReq.url, /^\/api\/ops\/trends/);
+  enabledReq.resolve({ ok: true, status: 200, json: async () => ({
+    ...baseTrends,
+    by_model: { "model-a": { calls: 2, tokens: 100 }, "model-unknown": { calls: 1, tokens: 5 } },
+    cost_estimation: {
+      enabled: true, currency: "CNY", disclaimer: "仅本地参考估算，非真实账单",
+      total_estimated_cost: 1.23, has_unknown: true,
+      by_model: {
+        "model-a": { calls: 2, input_tokens: 60, output_tokens: 40, cached_input_tokens: 0,
+          status: "estimated", billing_mode: "pay_as_you_go", estimated_cost: 1.23,
+          currency: "CNY", is_estimate: true },
+        "model-unknown": { calls: 1, status: "unknown", billing_mode: "unknown",
+          estimated_cost: null, currency: "CNY", is_estimate: true },
+      },
+    },
+  }) });
+  await flush();
+  trendText = textOf(getNode("opsTrendData"));
+  assert.match(trendText, /合计 1\.23 CNY/);
+  assert.match(trendText, /含未知模型/);
+  const headings = findAll(getNode("opsTrendData"), node => node.tagName === "TH").map(node => node.textContent);
+  assert.ok(headings.includes("参考成本"));
+  assert.match(trendText, /1\.23 CNY/);
+  assert.match(trendText, /未知/);
+
+  const details = byId(getNode("opsTrendData"), "opsCostDetails");
+  assert.ok(details);
+  details.open = true;
+  details.listeners.toggle();
+  const pricingReq = requests.shift();
+  assert.equal(pricingReq.url, "/api/ops/cost-pricing");
+  pricingReq.resolve({ ok: true, status: 200, json: async () => ({
+    policy: { enabled: true, currency: "CNY", models: {
+      "model-a": { billing_mode: "pay_as_you_go", input_per_1m: 2, output_per_1m: 4, cached_input_per_1m: 0.5 },
+    } }, revision: 3,
+  }) });
+  await flush();
+  const root = getNode("opsTrendData");
+  const form = byId(root, "opsCostForm");
+  const enabledInput = byId(root, "opsCostEnabled");
+  const currencySelect = byId(root, "opsCostCurrency");
+  const modelInput = byId(root, "opsCostModel");
+  const modeSelect = byId(root, "opsCostBillingMode");
+  const inputRate = byId(root, "opsCostInputPer1m");
+  const outputRate = byId(root, "opsCostOutputPer1m");
+  const cachedRate = byId(root, "opsCostCachedInputPer1m");
+  const applyBtn = byId(root, "opsCostApplyModel");
+  const msg = byId(root, "opsCostMsg");
+  assert.equal(enabledInput.checked, true);
+  assert.equal(currencySelect.value, "CNY");
+
+  const editBtn = findAll(root, node => node.tagName === "BUTTON" && node.textContent === "编辑")[0];
+  assert.ok(editBtn);
+  editBtn.listeners.click();
+  assert.equal(modelInput.value, "model-a");
+  assert.equal(modeSelect.value, "pay_as_you_go");
+  assert.equal(inputRate.value, "2");
+
+  enabledInput.checked = false;
+  currencySelect.value = "USD";
+  modelInput.value = "new-model";
+  modeSelect.value = "free";
+  inputRate.value = "";
+  outputRate.value = "";
+  cachedRate.value = "";
+  applyBtn.listeners.click();
+  assert.match(msg.textContent, /已更新/);
+
+  form.listeners.submit({ preventDefault() {} });
+  const saveReq = requests.shift();
+  assert.equal(saveReq.url, "/api/ops/cost-pricing");
+  assert.equal(saveReq.options.method, "POST");
+  const body = JSON.parse(saveReq.options.body);
+  assert.equal(body.expected_revision, 3);
+  assert.equal(body.policy.enabled, false);
+  assert.equal(body.policy.currency, "USD");
+  assert.deepEqual(body.policy.models["new-model"], {
+    billing_mode: "free", input_per_1m: null, output_per_1m: null, cached_input_per_1m: null,
+  });
+  assert.deepEqual(body.policy.models["model-a"], {
+    billing_mode: "pay_as_you_go", input_per_1m: 2, output_per_1m: 4, cached_input_per_1m: 0.5,
+  });
+  saveReq.resolve({ ok: true, status: 200, json: async () => ({ policy: body.policy, revision: 4 }) });
+  await flush();
+  assert.match(msg.textContent, /已保存/);
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
@@ -1675,6 +2157,9 @@ Promise.resolve()
   .then(() => testPhase3MultiBubbleAndLongMemoryCategories())
   .then(() => testPhase4MediaToolsAndGroupPolicies())
   .then(() => testPhase5DialoguePolicyAndRailAffordance())
+  .then(() => testMobileNavReclickHistoryAndReducedMotion())
+  .then(() => testHiddenPollGatingAndVisibilityRefresh())
+  .then(() => testOpsLoggingAndCostEstimationUI())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

@@ -12,7 +12,9 @@ from ._config_history import (
     CONFIG_EFFECT_SCOPE, ConfigHistoryStore, ConfigRevisionConflictError, _contains_mask, _secret_values,
     compute_config_diff, sanitize_config_snapshot, validate_cross_field_config,
 )
+from ._llm_pricing import cost_estimation_defaults, estimate_model_cost
 from ._llm_runtime import _PURPOSES
+from ._logging import get_log_storage_status
 from ._runtime_ops import RuntimeOpsMonitor, _SEVERITY
 from ._scheduler import TaskScope
 from ._trace import RequestTracer, ERROR_TYPES
@@ -47,9 +49,10 @@ class OpsHandlers:
 
     def _register_ops(self, app):
         for path in ("ops/overview", "ops/trends", "ops/diagnostics", "ops/backups",
-                     "config/history", "config/diff"):
+                     "ops/cost-pricing", "config/history", "config/diff"):
             app.router.add_get("/api/" + path, self._handle_ops)
-        for path in ("ops/tasks/toggle", "ops/backups/action", "config/rollback"):
+        for path in ("ops/tasks/toggle", "ops/backups/action", "ops/cost-pricing",
+                     "config/rollback"):
             app.router.add_post("/api/" + path, self._handle_ops)
 
     async def _handle_ops(self, request):
@@ -58,11 +61,14 @@ class OpsHandlers:
         path = request.path
         try:
             if request.method == "POST":
-                body = await self._read_json_object(request, max_bytes=2048)
+                limit = 32768 if path == "/api/ops/cost-pricing" else 2048
+                body = await self._read_json_object(request, max_bytes=limit)
                 if path == "/api/ops/tasks/toggle":
                     return await self._toggle_task(body)
                 if path == "/api/config/rollback":
                     return await self._rollback(body)
+                if path == "/api/ops/cost-pricing":
+                    return await self._save_cost_pricing(body)
                 if self._backup_lock.locked():
                     return _error("维护任务执行中。", 409)
                 async with self._backup_lock:
@@ -71,6 +77,8 @@ class OpsHandlers:
                 result = await self._overview()
             elif path == "/api/ops/trends":
                 result = await self._trends(request.query)
+            elif path == "/api/ops/cost-pricing":
+                result = await asyncio.to_thread(self._cost_pricing)
             elif path == "/api/ops/diagnostics":
                 result = dict(errors=self._ops_monitor.diagnostics_snapshot(),
                               traces=self._tracer.recent_traces())
@@ -130,12 +138,20 @@ class OpsHandlers:
         ledger = getattr(self._llm_runtime, "ledger", None)
         return ledger.ops_usage(hours, account) if ledger else ({}, [])
 
+    def _logging_status(self):
+        return get_log_storage_status(
+            getattr(self._config, "log_file", None),
+            max_bytes=getattr(self._config, "log_max_bytes", 10 * 1024 * 1024),
+            backup_count=getattr(self._config, "log_backup_count", 5),
+        )
+
     async def _overview(self):
         account = self._active_account()
         snapshot = self._ops_monitor.overview_snapshot()
         resources = await asyncio.to_thread(self._resources, account)
         media = await self._voice_media_status()
         usage, _ = await asyncio.to_thread(self._usage, None, account)
+        logging_status = await asyncio.to_thread(self._logging_status)
         metrics = await self._llm_overview(account)
         if account != self._active_account():
             raise web.HTTPConflict()
@@ -148,7 +164,7 @@ class OpsHandlers:
         components = snapshot["components"]
         if not account and components["onebot"]["status"] == "healthy":
             components["onebot"]["status"] = "warning"
-        if any(r["status"] not in ("ok", "missing") for r in resources["sqlite"].values()):
+        if any(r["status"] not in ("ok", "missing", "busy") for r in resources["sqlite"].values()):
             components["sqlite"]["status"] = "fault"
         status = max([snapshot["status"], *(c["status"] for c in components.values())], key=_SEVERITY.index)
         tasks = [dict(name=k, status=v["status"], controllable=v["controllable"],
@@ -156,7 +172,8 @@ class OpsHandlers:
                  for k, v in snapshot["tasks"].items()]
         return dict(online=bool(account), uptime_sec=snapshot["uptime_sec"], status=status,
                     components=components, tasks=tasks, today=self._tracer.today_snapshot(),
-                    llm=llm, proactive=proactive, tts=media["tts"], temp_files=media["temp_files"], **resources)
+                    llm=llm, proactive=proactive, tts=media["tts"], temp_files=media["temp_files"],
+                    logging=logging_status, **resources)
 
     async def _trends(self, query):
         key = query.get("range", "24h")
@@ -166,26 +183,106 @@ class OpsHandlers:
             page=int(query.get("page", 1)), page_size=int(query.get("page_size", 24)),
         )
         account = self._active_account()
-        _, rows = await asyncio.to_thread(self._usage, hours, account)
+        (_, rows), detailed = await asyncio.to_thread(
+            lambda: (self._usage(hours, account), self._usage_detailed(hours, account))
+        )
         if account != self._active_account():
             raise web.HTTPConflict()
         models, scenes = {}, {}
         for model, scene, calls, tokens in rows:
-            try:
-                validate_llm_model(model)
-                if sanitize_config_snapshot(model, protected=self._protected) != model:
-                    model = "unknown"
-            except ValueError:
-                model = "unknown"
+            model = self._safe_model(model)
             if scene not in _PURPOSES and scene != "archived":
                 scene = "unknown"
             for mapping, label in ((models, model), (scenes, scene)):
                 item = mapping.setdefault(label, dict(calls=0, tokens=0))
                 item["calls"] += calls
                 item["tokens"] += tokens
+        cost_policy = (
+            self._settings.get_cost_estimation()
+            if callable(getattr(self._settings, "get_cost_estimation", None))
+            else cost_estimation_defaults()
+        )
+        cost_enabled = cost_policy.get("enabled") is True
+        cost_models = {}
+        for row in detailed:
+            model_key = row[0] if isinstance(row[0], str) else "unknown"
+            calls, input_tokens, output_tokens, cached, ai, ao, ei, eo, _reported = (
+                int(value or 0) for value in row[1:]
+            )
+            label = self._safe_model(model_key)
+            estimate = estimate_model_cost(
+                model_key, input_tokens=input_tokens, output_tokens=output_tokens,
+                cached_input_tokens=cached, policy=cost_policy,
+                has_estimated_usage=bool(ei or eo),
+            )
+            entry = cost_models.setdefault(label, dict(
+                calls=0, input_tokens=0, output_tokens=0, cached_input_tokens=0,
+                status=estimate["status"], billing_mode=estimate["billing_mode"],
+                estimated_cost=None, currency=estimate["currency"], is_estimate=True,
+            ))
+            entry["calls"] += calls
+            entry["input_tokens"] += input_tokens
+            entry["output_tokens"] += output_tokens
+            entry["cached_input_tokens"] += cached
+            if estimate["status"] == "unknown":
+                entry["status"] = "unknown"
+            elif entry["status"] != "unknown" and estimate["status"] == "partial_estimate":
+                entry["status"] = "partial_estimate"
+            if estimate["estimated_cost"] is not None:
+                entry["estimated_cost"] = round(
+                    (entry["estimated_cost"] or 0.0) + estimate["estimated_cost"], 12,
+                )
+        total_estimated_cost = None
+        has_unknown = False
+        if cost_enabled:
+            total_estimated_cost = 0.0
+            for entry in cost_models.values():
+                if entry["estimated_cost"] is None:
+                    has_unknown = True
+                else:
+                    total_estimated_cost += entry["estimated_cost"]
+            total_estimated_cost = round(total_estimated_cost, 12)
+        cost_estimation = dict(
+            enabled=cost_enabled,
+            currency=cost_policy.get("currency", "USD"),
+            disclaimer="仅本地参考估算，非真实账单" if cost_enabled else "参考估算（未启用）",
+            total_estimated_cost=total_estimated_cost,
+            has_unknown=has_unknown,
+            by_model=cost_models,
+        )
         summary = self._tracer.summary_snapshot(hours)
         return dict(**trend, service_availability=summary["service_availability"],
-                    error_types=ERROR_TYPES, by_model=models, by_scene=scenes)
+                    error_types=ERROR_TYPES, by_model=models, by_scene=scenes,
+                    cost_estimation=cost_estimation)
+
+    def _usage_detailed(self, hours, account):
+        ledger = getattr(self._llm_runtime, "ledger", None)
+        return ledger.ops_usage_detailed(hours, account) if ledger else []
+
+    def _safe_model(self, model):
+        try:
+            validate_llm_model(model)
+            if sanitize_config_snapshot(model, protected=self._protected) != model:
+                return "unknown"
+            return model
+        except ValueError:
+            return "unknown"
+
+    def _cost_pricing(self):
+        return dict(
+            policy=self._settings.get_cost_estimation(),
+            revision=self._config_history.current_revision(),
+        )
+
+    async def _save_cost_pricing(self, body):
+        expected = _expected(body)
+        policy = body["policy"] if set(body) == {"policy"} else body
+        saved = await self._save_config(
+            "cost_estimation", expected, self._settings.set_cost_estimation, policy,
+        )
+        return web.json_response(dict(
+            policy=saved, revision=self._config_history.current_revision(),
+        ))
 
     def _managed_files(self):
         manager = self._backup_manager

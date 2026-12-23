@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 def resolve_timezone(name: str) -> tzinfo:
     if not isinstance(name, str) or not 1 <= len(name) <= 128:
-        raise ValueError("Invalid timezone")
+        raise ValueError(f"Invalid timezone: {name!r}")
     if name == DEFAULT_TIMEZONE:
         return SHANGHAI
     offset = re.fullmatch(r"(?:UTC)?([+-])([01]?\d|2[0-3])(?::([0-5]\d))?", name, re.ASCII)
@@ -72,8 +72,11 @@ def resolve_timezone(name: str) -> tzinfo:
         return fixed_timezone.utc
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        raise ValueError("Invalid or unavailable timezone") from None
+    except ZoneInfoNotFoundError:
+        hint = " On Windows, install tzdata for IANA zones." if "/" in name else ""
+        raise ValueError(f"Invalid or unavailable timezone: {name!r}.{hint}") from None
+    except (ValueError, OSError):
+        raise ValueError(f"Invalid or unavailable timezone: {name!r}") from None
 
 
 def _number(value: object) -> float:
@@ -408,19 +411,28 @@ class ScheduledTaskStore:
     delete_task = cancel_task
 
     @staticmethod
-    def _task_next(task: Mapping, after: float) -> float | None:
+    def _task_next(task: Mapping, after: float, *, zone: tzinfo | None = None) -> float | None:
         if task["schedule_type"] in _ONE_SHOT:
             return None
         return _next_run(task["schedule_type"], json.loads(task["schedule_spec"]),
-                         resolve_timezone(task["timezone"]), after)
+                         zone or resolve_timezone(task["timezone"]), after)
 
     def _advance(self, task: Mapping, now: float, status: str, error: str, *, claimed: bool) -> None:
-        next_run = self._task_next(task, max(now, task["next_run_at"]))
+        try:
+            zone = resolve_timezone(task["timezone"])
+        except ValueError:
+            # Keep the occurrence ledger intact even when a host loses its zone database.
+            next_run = task["next_run_at"]
+            task_status = "paused"
+            error = "invalid_or_unavailable_timezone"
+        else:
+            next_run = self._task_next(task, max(now, task["next_run_at"]), zone=zone)
+            task_status = "completed" if next_run is None else "active"
         self._db.execute(
             "UPDATE scheduled_tasks SET next_run_at=?, status=?, updated_at=?, last_status=?, last_error=?, "
             "last_run_at=CASE WHEN ? THEN ? ELSE last_run_at END, run_count=run_count+?, "
             "claim_token=NULL, claim_expires_at=NULL WHERE task_id=?",
-            (next_run, "completed" if next_run is None else "active", now, status, error,
+            (next_run, task_status, now, status, error,
              claimed, now, claimed, task["task_id"]),
         )
 

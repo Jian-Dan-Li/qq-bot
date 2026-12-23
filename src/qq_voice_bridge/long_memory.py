@@ -574,13 +574,25 @@ class LongTermMemoryStore:
                 return metadata
             metadata["size_bytes"] = path.stat().st_size
             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
-                metadata["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                metadata["schema_version"] = version
                 self._verify_database(conn)
+                # A snapshot's own schema_version decides which tables must exist;
+                # the filename version can only raise that requirement so a file
+                # mislabelled as a newer schema is not trusted.
+                name_match = re.search(r"\.backup-v(\d+)-", path.name)
+                filename_version = int(name_match.group(1)) if name_match is not None else 0
+                required_version = max(int(version), filename_version)
                 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if not {"facts", "memory_generations"} <= tables:
+                if "facts" not in tables:
                     return metadata
-                conn.execute("SELECT id, account_id, content FROM facts LIMIT 1").fetchone()
-                conn.execute("SELECT scope_key, gen FROM memory_generations LIMIT 1").fetchone()
+                if required_version >= 2:
+                    if "memory_generations" not in tables:
+                        return metadata
+                    conn.execute("SELECT id, account_id, content FROM facts LIMIT 1").fetchone()
+                    conn.execute("SELECT scope_key, gen FROM memory_generations LIMIT 1").fetchone()
+                else:
+                    conn.execute("SELECT id, account_id, content FROM facts LIMIT 1").fetchone()
             metadata.update(verified=True, status="verified")
         except (OSError, sqlite3.Error):
             pass
@@ -609,6 +621,11 @@ class LongTermMemoryStore:
 
     def _init_db(self) -> None:
         with self._lock, self._open_conn() as conn, conn:
+            if str(self._path) != ":memory:":
+                # WAL keeps synchronous=NORMAL crash-safe and lets passive
+                # checkpoints reclaim the write-ahead log. It cannot be set
+                # inside a transaction, so enable it before BEGIN IMMEDIATE.
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version > _SCHEMA_VERSION:
@@ -1116,15 +1133,7 @@ class LongTermMemoryStore:
             if topical:
                 slots = tuple(slot for slot in slots if slot not in {"food_like", "food_dislike"})
             with self._open_conn() as conn:
-                if terms:
-                    if self._fts_enabled and not any(len(term) == 1 for term in topical | expanded):
-                        rows = conn.execute(f"""
-                            SELECT f.*, bm25(facts_fts, 0, 0, 1) AS rank
-                            FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
-                            WHERE facts_fts MATCH ? AND {where}
-                        """, (self._fts_query(terms, acct, chat), *args))
-                    else:
-                        rows = conn.execute(f"SELECT f.*, 0.0 AS rank FROM facts f WHERE {where}", args)
+                def _score_rows(rows) -> None:
                     for row in rows:
                         content = row["content"].lower()
                         tokens = set(row["tokens"].split())
@@ -1141,6 +1150,35 @@ class LongTermMemoryStore:
                                 + min(4., -float(row["rank"])) * .4 + compute_effective_score(row, now=now)
                             )
                             scored[row["id"]] = ((tier, score), row)
+
+                if terms:
+                    fts_terms = [term for term in terms if len(term) > 1]
+                    single_terms = [term for term in terms if len(term) == 1]
+                    if self._fts_enabled and fts_terms:
+                        fts_rows = conn.execute(f"""
+                            SELECT f.*, bm25(facts_fts, 0, 0, 1) AS rank
+                            FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
+                            WHERE facts_fts MATCH ? AND {where}
+                        """, (self._fts_query(fts_terms, acct, chat), *args)).fetchall()
+                        seen_rows = {row["id"] for row in fts_rows}
+                        _score_rows(fts_rows)
+                        if single_terms:
+                            # Single-character synonyms are not indexed as FTS
+                            # unigrams; supplement them with a bounded scan.
+                            fallback_rows = conn.execute(
+                                f"SELECT f.*, 0.0 AS rank FROM facts f WHERE {where} "
+                                "ORDER BY f.updated_at DESC LIMIT 200",
+                                args,
+                            ).fetchall()
+                            _score_rows(
+                                row for row in fallback_rows if row["id"] not in seen_rows
+                            )
+                    else:
+                        _score_rows(conn.execute(
+                            f"SELECT f.*, 0.0 AS rank FROM facts f WHERE {where} "
+                            "ORDER BY f.updated_at DESC LIMIT 200",
+                            args,
+                        ))
                 if slots:
                     placeholders = ", ".join("?" for _ in slots)
                     rows = conn.execute(f"""
@@ -1523,7 +1561,8 @@ class LongTermMemoryStore:
             for row in batch:
                 keys = self._generation_keys(row["account_id"], row["chat_key"])
                 cutoff = max(deleted.get(self._privacy_digest("scope", key), -1) for key in keys)
-                if self._fact_digest(row) in deleted or timestamp(row["created_at"]) <= cutoff:
+                created = timestamp(row["created_at"])
+                if self._fact_digest(row) in deleted or (created > 0.0 and created <= cutoff):
                     ids.append((row["id"],))
             conn.executemany("DELETE FROM facts WHERE id = ?", ids)
             batch = conn.execute("""

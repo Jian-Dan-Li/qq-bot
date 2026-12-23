@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from ._backup_manager import backup_policy_defaults, validate_backup_policy
 from ._llm_budget import validate_retention_days
+from ._llm_pricing import cost_estimation_defaults, validate_cost_estimation
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
 from ._image_gen import VALID_IMAGE_GEN_SCOPES
 from ._media_temp import merge_temp_policy, temp_policy_defaults, validate_temp_policy
@@ -276,6 +277,7 @@ class AccountSettingsStore:
         self._llm_policy: dict[str, Any] = {}
         self._llm_policy_revision = 0
         self._proactive_policy: dict[str, Any] = {}
+        self._cost_estimation: dict[str, Any] = cost_estimation_defaults()
         self._load()
 
     @property
@@ -294,6 +296,7 @@ class AccountSettingsStore:
             self._proactive_policy = {}
             self._llm_policy = {}
             self._llm_policy_revision = 0
+            self._cost_estimation = cost_estimation_defaults()
             # Keep write protection until a complete, clean load succeeds.
             self._retry_load = True
             try:
@@ -363,6 +366,11 @@ class AccountSettingsStore:
                 self._llm_policy_revision = revision
             except ValueError:
                 logger.warning("Invalid LLM policy in persisted settings; blocking writes.")
+                healthy = False
+            try:
+                self._cost_estimation = validate_cost_estimation(raw.get("cost_estimation", {}))
+            except ValueError:
+                logger.warning("Invalid cost estimation settings; blocking settings writes until recovery.")
                 healthy = False
             try:
                 self._media_tools = _validate_media_tools(raw.get("media_tools", {}))
@@ -554,6 +562,7 @@ class AccountSettingsStore:
                 llm_policy=self._llm_policy, voice_policy=self._voice_policy,
                 temp_policy=self._temp_policy, tts_tuning=self._tts_tuning,
                 memory_backup_policy=self.get_memory_backup_policy(), backup_policy=self._backup_policy,
+                cost_estimation=self._cost_estimation,
             ))
 
     def versioned_change(self, history, section, expected, operation, *, protected=()):
@@ -606,6 +615,7 @@ class AccountSettingsStore:
                 voice_policy=validate_voice_policy, temp_policy=validate_temp_policy,
                 llm_policy=validate_llm_policy, backup_policy=validate_backup_policy,
                 tts_tuning=validate_tts_tuning, media_tools=_validate_media_tools,
+                cost_estimation=validate_cost_estimation,
             )
             for key, value in snapshot.items():
                 if value == current[key]:
@@ -620,13 +630,11 @@ class AccountSettingsStore:
                     if any(p.get("digest_private_qq") and p["digest_private_qq"] not in allowed
                            for p in value.values()):
                         raise ValueError("Invalid digest recipient")
-                    # Restore public overrides only. Preserve current private presets
-                    # even if the target revision predates this group's creation.
-                    value = {group: policy.copy() for group, policy in value.items()}
-                    for group, policy in self._group_policies.items():
-                        private = {k: policy[k] for k in ("persona", "persona_preset") if k in policy}
-                        if private:
-                            value.setdefault(group, {}).update(private)
+                    # Restore public overrides only. Preserve hidden per-group fields
+                    # (e.g. private persona presets) even if the target revision predates them.
+                    value = _preserve_hidden(
+                        self._group_policies, current["group_policies"], value,
+                    )
                 elif isinstance(value, dict):
                     value = value.copy()
                 changes[key] = value
@@ -1115,6 +1123,18 @@ class AccountSettingsStore:
     def get_llm_policy(self) -> dict[str, Any]:
         return self.get_llm_policy_and_revision()[0]
 
+    def get_cost_estimation(self) -> dict[str, Any]:
+        with self._lock:
+            return validate_cost_estimation(self._cost_estimation)
+
+    def set_cost_estimation(self, policy: dict[str, Any]) -> dict[str, Any]:
+        cleaned = validate_cost_estimation(policy)
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._write_atomic({**self._build_payload(), "cost_estimation": cleaned})
+            self._cost_estimation = cleaned
+            return self.get_cost_estimation()
+
     def get_llm_policy_and_revision(self) -> tuple[dict[str, Any], int]:
         with self._lock:
             return validate_llm_policy(self._llm_policy), self._llm_policy_revision
@@ -1191,6 +1211,8 @@ class AccountSettingsStore:
             **({"media_tools": self._media_tools} if self._media_tools else {}),
             **({"backup_policy": self._backup_policy} if self._backup_policy_explicit else {}),
             **({"memory_backup_policy": self._memory_backup_policy} if self._memory_backup_policy else {}),
+            **({"cost_estimation": self._cost_estimation}
+               if self._cost_estimation != cost_estimation_defaults() else {}),
             **({"group_policies": policies} if policies else {}),
         }
 

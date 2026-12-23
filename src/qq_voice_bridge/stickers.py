@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -26,6 +27,7 @@ MAX_STICKER_BYTES = 5 * 1024 * 1024  # 5 MiB per sticker
 MAX_STICKERS_PER_CATEGORY = 200
 MAX_STICKERS_TOTAL = 1000
 _LIST_CACHE_SECONDS = 10
+_MAX_LAST_SENT = 512
 
 
 def detect_image_extension(data: bytes | bytearray) -> str | None:
@@ -180,7 +182,7 @@ class StickerStore:
         self._root = root_dir
         self._resolved_root = root_dir.resolve()
         self._lock = threading.RLock()
-        self._last_sent: dict[str, str] = {}
+        self._last_sent: OrderedDict[str, str] = OrderedDict()
         self._listings: dict[str, _CategoryListing] = {}
         self.ensure_dirs()
 
@@ -274,7 +276,7 @@ class StickerStore:
                     images.append((path, size))
                     if len(images) >= MAX_STICKERS_TOTAL:
                         break
-        except (FileNotFoundError, NotADirectoryError):
+        except OSError:
             self._listings.pop(category, None)
             return _CategoryListing(0, now, ())
 
@@ -404,6 +406,12 @@ class StickerStore:
             except OSError:
                 return False
 
+    def _remember_sent_locked(self, chat_key: str, value: str) -> None:
+        self._last_sent[chat_key] = value
+        self._last_sent.move_to_end(chat_key)
+        while len(self._last_sent) > _MAX_LAST_SENT:
+            self._last_sent.popitem(last=False)
+
     def pick(
         self,
         category: str,
@@ -423,7 +431,7 @@ class StickerStore:
             candidates = [p for p in files if str(p) != last_key] or files
             idx = int(rand() * len(candidates)) % len(candidates)
             chosen = candidates[idx]
-            self._last_sent[chat_key] = str(chosen)
+            self._remember_sent_locked(chat_key, str(chosen))
             return chosen
 
     def pick_from_any(
@@ -448,5 +456,5 @@ class StickerStore:
             candidates = [item for item in pool if str(item[1]) != last_key] or pool
             idx = int(rand() * len(candidates)) % len(candidates)
             chosen_cat, chosen_path = candidates[idx]
-            self._last_sent[chat_key] = str(chosen_path)
+            self._remember_sent_locked(chat_key, str(chosen_path))
             return chosen_cat, chosen_path

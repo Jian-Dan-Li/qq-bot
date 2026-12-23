@@ -74,6 +74,7 @@ class CommandTask:
     created_at: str = field(default_factory=utc_now_iso)
     is_quote_only: bool = field(default=False, kw_only=True)
     has_message_context: bool = field(default=False, kw_only=True)
+    trigger_kind: str = field(default="", kw_only=True)
     proactive_saved: bool | None = field(default=None, kw_only=True)
 
     @property

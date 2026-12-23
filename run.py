@@ -16,18 +16,34 @@ from qq_voice_bridge.app import BridgeApplication
 from qq_voice_bridge.config import BridgeConfig
 
 
-def _configure_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
+def _configure_logging(verbose: bool, config: BridgeConfig | None = None) -> None:
+    from qq_voice_bridge._config_history import _secret_values
+    from qq_voice_bridge._logging import configure_logging
+
+    configure_logging(
+        verbose=verbose,
+        log_file=getattr(config, "log_file", None),
+        max_bytes=getattr(config, "log_max_bytes", 10 * 1024 * 1024),
+        backup_count=getattr(config, "log_backup_count", 5),
+        secrets=_secret_values(config) if config is not None else (),
     )
+
+
+def _clear_managed_logging() -> None:
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if getattr(handler, "_qvb_managed", False):
+            root.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
 
 
 async def _run(args: argparse.Namespace) -> None:
     env_path = Path(args.env) if args.env else None
     config = BridgeConfig.from_env(env_file=env_path)
+    _configure_logging(getattr(args, "verbose", False), config)
     app = BridgeApplication(config, demo_mode=args.demo)
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
@@ -64,6 +80,7 @@ async def _run(args: argparse.Namespace) -> None:
         finally:
             for signum in registered_signals:
                 loop.remove_signal_handler(signum)
+            _clear_managed_logging()
 
 
 def main() -> None:

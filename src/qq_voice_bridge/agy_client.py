@@ -18,6 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
+from weakref import WeakValueDictionary
 
 from ._llm_budget import UsageReport, estimate_tokens, parse_usage
 from ._llm_context import ContextBuilder
@@ -267,7 +268,8 @@ def _sanitize_agy_error(message: str, *, secrets: Sequence[str] = ()) -> str:
 class AgyError(RuntimeError):
     """Raised when Antigravity CLI invocation fails."""
 
-    def __init__(self, message: str, *, secrets: Sequence[str] = ()) -> None:
+    def __init__(self, message: str, *, secrets: Sequence[str] = (), usage: UsageReport | None = None) -> None:
+        self.usage = usage
         super().__init__(_sanitize_agy_error(message, secrets=secrets))
 
 
@@ -463,6 +465,23 @@ class _TurnStreamBudget:
     bytes_read: int = 0
     events_read: int = 0
     delta_chars: int = 0
+    wrapped_input: int = 0
+    visible_output: int = 0
+
+    def add_step(self, report: UsageReport | None) -> None:
+        if report is None:
+            return
+        previous = self.usage
+        if previous is None:
+            self.usage = report
+            return
+        cached = previous.cached_input_tokens + report.cached_input_tokens
+        self.usage = UsageReport(
+            previous.input_tokens + report.input_tokens,
+            previous.output_tokens + report.output_tokens, cached, "actual",
+            "actual" if previous.cache_source == report.cache_source == "actual"
+            else "estimated" if cached else "unavailable",
+        )
 
 
 @dataclass
@@ -528,7 +547,7 @@ class AgyCliClient:
         self._consecutive_failures: int = 0
         self._circuit_needs_probe: bool = False
         self._circuit_probing: bool = False
-        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._warm_pool: dict[str, _WarmEntry] = {}
         self._pool_lock = asyncio.Lock()
         self._sandbox_ready = False
@@ -729,11 +748,12 @@ class AgyCliClient:
         expired = [
             key
             for key, entry in self._warm_pool.items()
-            if key != keep_key
+            if key != keep_key and key not in self._active_turns
             and (entry.proc.returncode is not None or (now - entry.last_used) >= idle_limit)
         ]
         for key in expired:
-            await self._evict_warm_locked(key)
+            if key not in self._active_turns:
+                await self._evict_warm_locked(key)
 
         max_pool = max(0, int(self._config.agy_warm_pool_size))
         limit = max_pool if make_room else (max_pool + 1)
@@ -741,7 +761,7 @@ class AgyCliClient:
             candidates = [
                 (entry.last_used, key)
                 for key, entry in self._warm_pool.items()
-                if key != keep_key
+                if key != keep_key and key not in self._active_turns
             ]
             if not candidates:
                 break
@@ -905,8 +925,9 @@ class AgyCliClient:
                         continue
                     if not isinstance(obj, dict):
                         continue
-                    if obj.get("event") == "step_update":
+                    if (obj.get("event") or obj.get("type")) == "step_update":
                         su = obj.get("step_update")
+                        budget.add_step(parse_usage({**obj, "result": su}, "agy"))
                         if isinstance(su, dict):
                             raw_cid = su.get("conversation_id")
                             if isinstance(raw_cid, str) and _SAFE_CONV_ID_RE.fullmatch(raw_cid.strip()):
@@ -916,13 +937,14 @@ class AgyCliClient:
                                 budget.delta_chars += len(delta)
                                 if budget.delta_chars > MAX_AGY_TEXT_DELTA_CHARS:
                                     raise AgyOutputLimitError("agy stream exceeds text delta limit.")
+                                budget.visible_output += estimate_tokens(delta)
                                 text_deltas.append(delta)
                         continue
                     cid, result_text, status = _extract_event_text(obj)
                     if cid and _SAFE_CONV_ID_RE.fullmatch(cid):
                         resolved_conv = cid
                     if status is not None:
-                        budget.usage = parse_usage(obj, "agy")
+                        budget.usage = parse_usage(obj, "agy") or budget.usage
                         if oneshot and proc.returncode not in (None, 0):
                             raise AgyError(f"agy failed (rc={proc.returncode}).")
                         if status != "SUCCESS":
@@ -933,10 +955,13 @@ class AgyCliClient:
                         entry.conversation_id = resolved_conv
                         entry.last_used = self._clock()
                         return final_text, resolved_conv
-        except TimeoutError:
+        except (AgyError, TimeoutError, asyncio.CancelledError) as exc:
+            exc.usage = budget.usage
+            exc.wrapped_input = budget.wrapped_input
+            exc.visible_output = budget.visible_output
             raise
         except (ValueError, OSError):
-            raise AgyError("Failed to exchange stream-json with agy.") from None
+            raise AgyError("Failed to exchange stream-json with agy.", usage=budget.usage) from None
         finally:
             if allowlist is not None:
                 already_failed = sys.exc_info()[0] is not None
@@ -945,7 +970,7 @@ class AgyCliClient:
                 except OSError:
                     # An entry that cannot revoke its grant must never be reused.
                     if not already_failed:
-                        raise AgyError("Unable to revoke agy attachment access.") from None
+                        raise AgyError("Unable to revoke agy attachment access.", usage=budget.usage) from None
                     logger.warning("Unable to remove agy attachment allowlist.")
 
     async def _run_warm_turn(
@@ -972,11 +997,20 @@ class AgyCliClient:
             else:
                 await self._evict_warm_locked(session_key)
                 await self._prune_warm_pool_locked(keep_key=session_key, make_room=True)
-                entry = await self._start_entry(
-                    session_key, config_sig, conversation_id=conversation_id,
-                    sandbox_root=sandbox_root, binary=binary, model=model, effort=effort,
-                )
-                self._warm_pool[session_key] = entry
+                entry = None
+                if len(self._warm_pool) < self._config.agy_warm_pool_size:
+                    entry = await self._start_entry(
+                        session_key, config_sig, conversation_id=conversation_id,
+                        sandbox_root=sandbox_root, binary=binary, model=model, effort=effort,
+                    )
+                    self._warm_pool[session_key] = entry
+        if entry is None:
+            # All slots are active. Never hold the pool lock across a standalone turn.
+            return await self._run_oneshot_turn(
+                prompt_text, conversation_id=conversation_id, sandbox_root=sandbox_root,
+                binary=binary, model=model, effort=effort, timeout_sec=timeout_sec,
+                staged_images=staged_images, stream_budget=stream_budget,
+            )
         try:
             return await self._exchange(
                 entry, prompt_text, timeout_sec, oneshot=False,
@@ -1203,6 +1237,7 @@ class AgyCliClient:
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
                     turn_deadline = self._clock() + timeout_sec
                     stream_budget = runtime_budget or _TurnStreamBudget()
+                    stream_budget.wrapped_input = estimate_tokens(prompt_text) + 1024 * len(staged_images)
                     use_warm = self._config.agy_warm_pool_size > 0
                     raw_reply = ""
                     new_conv_id = conv_id or ""
@@ -1223,7 +1258,7 @@ class AgyCliClient:
                         except AgyOutputLimitError:
                             raise
                         except AgyError as exc:
-                            if runtime_budget is not None:
+                            if runtime_budget is not None or stream_budget.usage is not None:
                                 raise
                             if invalidated.is_set():
                                 raise AgyError("Session was reset.") from exc
@@ -1291,7 +1326,7 @@ class AgyCliClient:
                 except TimeoutError as exc:
                     if runtime_budget is None and not invalidated.is_set():
                         self._record_circuit_failure("timeout", is_probe=is_probe)
-                    raise AgyError("Antigravity CLI request timed out.") from exc
+                    raise AgyError("Antigravity CLI request timed out.", usage=getattr(exc, "usage", None)) from exc
                 except AgyError as exc:
                     if runtime_budget is None and not invalidated.is_set():
                         self._record_circuit_failure(str(exc), is_probe=is_probe)
@@ -1312,9 +1347,10 @@ class AgyCliClient:
         generation_is_current: Callable[[], bool] | None = None,
         memory_session_key: str = "",
         handoff_context: CallContext | None = None,
+        stateless: bool = False,
     ) -> tuple[str, UsageReport]:
         """Run one metered exchange and retain the AGY session for scoped conversations."""
-        if account_id and chat_key:
+        if account_id and chat_key and not stateless:
             budget = _TurnStreamBudget()
             try:
                 result = await self._execute_session_turn(
@@ -1328,8 +1364,9 @@ class AgyCliClient:
             except (AgyError, OSError) as exc:
                 raise self._runtime_error(exc, budget) from None
             return result, budget.usage or UsageReport(
-                estimate_tokens(system_prompt) + estimate_tokens(prompt) + estimate_tokens(leading_context)
-                + sum(estimate_tokens(item.content) for item in history) + 1024 * len(images),
+                max(budget.wrapped_input, estimate_tokens(system_prompt) + estimate_tokens(prompt)
+                    + estimate_tokens(leading_context) + sum(estimate_tokens(item.content) for item in history)
+                    + 1024 * len(images)),
                 estimate_tokens(result), source="estimated",
             )
         model = self.active_model() if model_override is None else validate_llm_model(model_override)
@@ -1348,6 +1385,7 @@ class AgyCliClient:
                 is_fresh_session=True, system_prompt=system_prompt, user_prompt=prompt,
                 history=history, long_memory_block=leading_context, staged_images=staged, preserve_history=True,
             )
+            budget.wrapped_input = estimate_tokens(composed) + 1024 * len(staged)
             try:
                 result, _ = await self._run_oneshot_turn(
                     composed, conversation_id=None, sandbox_root=sandbox, binary=binary, model=model,
@@ -1357,14 +1395,16 @@ class AgyCliClient:
             except (AgyError, OSError) as original:
                 raise self._runtime_error(original, budget) from None
             return result, budget.usage or UsageReport(
-                estimate_tokens(composed) + 1024 * len(images), estimate_tokens(result), source="estimated",
+                budget.wrapped_input, estimate_tokens(result), source="estimated",
             )
         finally:
             self._cleanup_staged_images(staged)
 
     @staticmethod
     def _runtime_error(original: Exception, budget: _TurnStreamBudget) -> AgyError:
-        exc = AgyError("AGY request failed.")
+        exc = AgyError("AGY request failed.", usage=budget.usage or getattr(original, "usage", None))
+        exc.wrapped_input = budget.wrapped_input
+        exc.visible_output = budget.visible_output
         if not budget.submitted:
             exc.error_kind = (ErrorCategory.INVALID_REQUEST if str(original) == "Session was reset."
                               else ErrorCategory.NETWORK)
@@ -1376,7 +1416,9 @@ class AgyCliClient:
             exc.error_kind = ErrorCategory.RATE_LIMITED
         else:
             exc.error_kind = ErrorCategory.UNKNOWN_OUTCOME
-        exc.committed = exc.error_kind == ErrorCategory.UNKNOWN_OUTCOME
+        exc.committed = exc.error_kind == ErrorCategory.UNKNOWN_OUTCOME or bool(
+            exc.usage and exc.usage.source == "actual" and (exc.usage.input_tokens or exc.usage.output_tokens)
+        )
         return exc
 
     async def generate_reply_with_sticker(

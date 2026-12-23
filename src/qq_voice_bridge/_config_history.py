@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ._backup_manager import validate_backup_policy
 from ._group_policy import is_group_id, validate_policy_value
+from ._llm_pricing import validate_cost_estimation
 from ._llm_router import ModelRouter
 from ._media_temp import validate_temp_policy
 from ._persona_engine import validate_dialogue_policy
@@ -34,6 +35,7 @@ _VALIDATORS = {
     "temp_policy": validate_temp_policy, "dialogue_policy": validate_dialogue_policy,
     "media_tools": _validate_media_tools, "llm_policy": validate_llm_policy,
     "backup_policy": validate_backup_policy, "backup": validate_backup_policy,
+    "cost_estimation": validate_cost_estimation,
 }
 _RUNTIME = {field.name for field in fields(BridgeConfig)}
 _DEFAULTS = BridgeConfig()
@@ -50,6 +52,16 @@ _SENSITIVE = re.compile(
     r"token|key|secret|password|passwd|authorization|cookie|credential|persona|path|"
     r"ref_audio|ref_text|(?:file|dir|directory|url)$", re.I,
 )
+# Legitimate policy fields whose names happen to contain "token"/"key".
+_NON_SECRET_FIELDS = frozenset({
+    "keyword_enabled", "proactive_daily_token_limit",
+    "tokens", "max_tokens", "input_tokens", "output_tokens", "cached_input_tokens",
+    "input_per_1m", "output_per_1m", "cached_input_per_1m", "cost_estimation",
+})
+
+
+def _is_sensitive_key(key):
+    return key not in _NON_SECRET_FIELDS and bool(_SENSITIVE.search(key))
 _UNSAFE = re.compile(
     r"(?i)(?:bearer|basic)\s+\S+|(?:token|key|secret|passw(?:or)?d|authorization|cookie)"
     r"""['"]?\s*[:=]|\bsk-[\w-]+|://[^/\s]*@|[a-z]:[\\/]|\\|(?:^|[\s=:'"])(?:~|\.{1,2})?/"""
@@ -62,7 +74,7 @@ def _secret_values(data, sensitive=False):
         data = asdict(data)
     if isinstance(data, dict):
         for key, value in data.items():
-            yield from _secret_values(value, sensitive or bool(_SENSITIVE.search(str(key))))
+            yield from _secret_values(value, sensitive or _is_sensitive_key(str(key)))
     elif isinstance(data, (tuple, list, set, frozenset)):
         for value in data:
             yield from _secret_values(value, sensitive)
@@ -87,7 +99,7 @@ def _sanitize(data, unsafe):
         data = asdict(data)
     if isinstance(data, dict):
         return {k: _sanitize(v, unsafe) for k, v in data.items()
-                if isinstance(k, str) and not _SENSITIVE.search(k) and not unsafe(k)
+                if isinstance(k, str) and not _is_sensitive_key(k) and not unsafe(k)
                 and not unsafe(v)}
     if isinstance(data, (tuple, list, set, frozenset)):
         items = sorted(data) if isinstance(data, (set, frozenset)) else data

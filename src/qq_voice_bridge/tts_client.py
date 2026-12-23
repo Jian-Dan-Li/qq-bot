@@ -905,5 +905,9 @@ class GPTSoVITSClient:
             logger.warning("Failed to remove synthesized WAV (%s).", type(exc).__name__)
 
     def cleanup_expired_files(self, retention_sec: int | None = None) -> int:
-        ttl = retention_sec if retention_sec is not None else self._config.uncertain_file_retention_sec
+        ttl = (
+            retention_sec
+            if retention_sec is not None
+            else self._temp_manager.policy()["ttl_sec"]
+        )
         return self._temp_manager.cleanup_expired_files(ttl)

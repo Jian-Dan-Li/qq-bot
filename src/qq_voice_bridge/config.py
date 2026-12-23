@@ -356,6 +356,9 @@ class BridgeConfig:
     proactive_state_db_file: Path = field(default=Path("data/proactive_state.db"), kw_only=True)
     backups_dir: Path = field(default=Path("data/backups"), kw_only=True)
     config_history_file: Path = field(default=Path("data/config_history.json"), kw_only=True)
+    log_file: Path | None = None
+    log_max_bytes: int = 10 * 1024 * 1024
+    log_backup_count: int = 5
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -407,6 +410,17 @@ class BridgeConfig:
         from .settings import validate_agy_model, validate_llm_model
 
         validate_retention_days(self.llm_budget_retention_days)
+        if not isinstance(self.llm_model, str) or not self.llm_model.strip():
+            raise ValueError("LLM_MODEL must not be empty.")
+        validate_llm_model(self.llm_model)
+        if self.llm_fallback_model:
+            validate_llm_model(self.llm_fallback_model)
+        if self.log_file is not None and not isinstance(self.log_file, (Path, str)):
+            raise ValueError("LOG_FILE must be a filesystem path.")
+        if type(self.log_max_bytes) is not int or self.log_max_bytes < 1024:
+            raise ValueError("LOG_MAX_BYTES must be an integer >= 1024.")
+        if type(self.log_backup_count) is not int or self.log_backup_count < 0:
+            raise ValueError("LOG_BACKUP_COUNT must be an integer >= 0.")
 
         for model in (self.llm_light_model, self.llm_strong_model,
                       self.agy_light_model, self.agy_strong_model, *self.llm_paid_models_allowed):
@@ -770,6 +784,15 @@ class BridgeConfig:
             admin_port=_parse_int(os.getenv("ADMIN_PORT"), 8787, minimum=1),
             admin_token=os.getenv("ADMIN_TOKEN", "").strip(),
             admin_allowed_hosts=_parse_admin_allowed_hosts(os.getenv("ADMIN_ALLOWED_HOSTS")),
+            log_file=(
+                Path(raw_log_file)
+                if (raw_log_file := os.getenv("LOG_FILE", "").strip())
+                else None
+            ),
+            log_max_bytes=_parse_int(
+                os.getenv("LOG_MAX_BYTES"), 10 * 1024 * 1024, minimum=1024,
+            ),
+            log_backup_count=_parse_int(os.getenv("LOG_BACKUP_COUNT"), 5, minimum=0),
         )
         cfg.validate()
         return cfg

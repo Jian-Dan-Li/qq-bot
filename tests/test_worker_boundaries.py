@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from qq_voice_bridge import worker as worker_module
-from qq_voice_bridge.llm_client import CloudLLMClient, LLMError
+from qq_voice_bridge.llm_client import CloudLLMClient, LLMError, LLMRetryableError
 from qq_voice_bridge.models import ChatMessage, ChatType, CommandTask, ImageAttachment
 from qq_voice_bridge.onebot_client import OneBotSendError, OneBotWSClient
 from qq_voice_bridge.settings import AccountSettingsStore
@@ -528,7 +528,8 @@ async def test_stop_cancels_inflight_voice_send_and_cleans_wav(tmp_path: Path) -
 
     assert send_cancelled.is_set()
     assert not worker.is_busy
-    assert not wav_path.exists()
+    # Voice cancellation retains the WAV for TTL cleanup, matching send_image.
+    assert wav_path.exists()
     assert transport.sent_voices == []
     assert worker.recent_logs() == []
 
@@ -637,12 +638,50 @@ async def test_deadline_releases_worker_for_next_chat(tmp_path: Path, fault: str
 async def test_fallback_and_tts_share_generation_budget(tmp_path: Path) -> None:
     cfg = replace(
         _cfg(tmp_path), llm_provider="openai", llm_model="primary", llm_fallback_model="backup",
-        openai_api_key="test", llm_timeout_sec=0.08, tts_timeout_sec=0.25,
+        openai_api_key="test", llm_timeout_sec=0.15, tts_timeout_sec=0.35,
     )
     settings = AccountSettingsStore(cfg.settings_file)
     settings.set_mode("10001", "voice")
     models = []
 
+    async def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        models.append(model)
+        if model == "primary":
+            # Uncommitted retryable failure (HTTP 429) is safe to fall back.
+            await asyncio.sleep(0.08)
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        await asyncio.sleep(0.04)
+        return httpx.Response(200, json={"output_text": "reply"})
+
+    synthesis_started = asyncio.Event()
+
+    class SlowTTS(FakeTTS):
+        async def synthesize(self, *args, **kwargs):
+            synthesis_started.set()
+            # Fits the configured TTS timeout alone but exceeds the remaining task budget.
+            await asyncio.sleep(0.30)
+            return await super().synthesize(*args, **kwargs)
+
+    transport = FakeTransport()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        tts = SlowTTS(cfg.outbox_dir)
+        worker = BridgeWorker(cfg, settings, CloudLLMClient(cfg, http), tts, transport)
+        await worker.process_one(_task("chat", "hello"))
+    assert synthesis_started.is_set()
+    assert models == ["primary", "backup"]
+    assert worker.recent_logs()[0]["status"] == "timeout"
+    assert transport.sent_voices == []
+    assert not tts.created_files
+
+
+@pytest.mark.asyncio
+async def test_committed_stream_timeout_closes_stream_without_fallback(tmp_path: Path) -> None:
+    cfg = replace(
+        _cfg(tmp_path), llm_provider="openai", llm_model="primary", llm_fallback_model="backup",
+        openai_api_key="test", llm_timeout_sec=0.08,
+    )
+    models = []
     stream_closed = asyncio.Event()
 
     class DripStream(httpx.AsyncByteStream):
@@ -659,29 +698,15 @@ async def test_fallback_and_tts_share_generation_budget(tmp_path: Path) -> None:
         models.append(model)
         if model == "primary":
             return httpx.Response(200, stream=DripStream())
-        await asyncio.sleep(0.04)
         return httpx.Response(200, json={"output_text": "reply"})
 
-    synthesis_started = asyncio.Event()
-
-    class SlowTTS(FakeTTS):
-        async def synthesize(self, *args, **kwargs):
-            synthesis_started.set()
-            # Fits the configured TTS timeout alone but exceeds the remaining task budget.
-            await asyncio.sleep(0.21)
-            return await super().synthesize(*args, **kwargs)
-
-    transport = FakeTransport()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        tts = SlowTTS(cfg.outbox_dir)
-        worker = BridgeWorker(cfg, settings, CloudLLMClient(cfg, http), tts, transport)
-        await worker.process_one(_task("chat", "hello"))
-    assert synthesis_started.is_set()
+        client = CloudLLMClient(cfg, http)
+        with pytest.raises(LLMRetryableError) as caught:
+            await client._dispatch("", [], "hello")
+    assert caught.value.committed
     assert stream_closed.is_set()
-    assert models == ["primary", "backup"]
-    assert worker.recent_logs()[0]["status"] == "timeout"
-    assert transport.sent_voices == []
-    assert not tts.created_files
+    assert models == ["primary"]
 
 
 @pytest.mark.asyncio

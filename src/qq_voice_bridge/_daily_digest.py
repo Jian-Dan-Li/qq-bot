@@ -4,15 +4,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from ._proactive import ProactiveRequest
+from ._proactive import ProactiveRequest, allows_generation
 from ._group_message import DIGEST_BUFFER_SIZE, _collect_group_summary_lines
 from ._group_policy import GroupPolicy, is_group_id
-from ._llm_budget import BudgetDeniedError
+from ._llm_budget import BudgetDeniedError, estimate_tokens
+from .onebot_client import OneBotUncertainSendError
 from ._llm_router import CallContext
 from .models import CommandTask, SessionState
 
@@ -30,6 +31,7 @@ class DigestTask(CommandTask):
     policy: GroupPolicy
     reserved_day: str | None = None
     previous_day: str | None = None
+    generated: bool = False
 
     @property
     def chat_key(self) -> str:
@@ -59,9 +61,9 @@ class DailyDigest:
         }
         if status == "queued":
             return
-        if not task.manual and self.worker.proactive is not None and status in ("sent", "failed"):
+        if not task.manual and self.worker.proactive is not None and status in ("sent", "failed", "unknown"):
             self.worker.proactive.record_outcome(status)
-        if self.worker._health_stats:
+        if self.worker._health_stats and status != "unknown":
             self.worker._health_stats.record({
                 "sent": "digest_success", "skipped": "digest_skipped", "failed": "digest_failure",
             }[status])
@@ -124,11 +126,15 @@ class DailyDigest:
         proactive = self.worker.proactive
         if proactive is None:
             return True
-        decision = proactive.evaluate(ProactiveRequest(
+        return allows_generation(proactive.evaluate(self._request(task)))
+
+    @staticmethod
+    def _request(task: DigestTask, tokens: int = 0) -> ProactiveRequest:
+        return ProactiveRequest(
+            need_llm=not task.generated, estimated_tokens=tokens,
             kind="digest", account_id=task.account_id, group_id=task.group_id,
             user_id=task.target_id if task.chat_type == "private" else None,
-        ))
-        return decision.reason not in {"paused", "denied", "opt_out"}
+        )
 
     def _online(self, session: SessionState) -> bool:
         return bool(
@@ -259,6 +265,8 @@ class DailyDigest:
         except asyncio.CancelledError:
             self._record(task, "skipped", "服务停止")
             raise
+        except OneBotUncertainSendError:
+            status, reason = "unknown", "投递结果未确认"
         except BudgetDeniedError as exc:
             status, reason = "skipped", f"budget_denied:{exc.dimension}.{exc.metric}"
         except TimeoutError:
@@ -291,22 +299,37 @@ class DailyDigest:
                 lines = [line for start in starts for line in lines[start:start + size]]
                 scope += f"（抽取 {len(lines)} 条）"
             transcript = "\n".join(lines)
-            with worker._stage("llm"):
-                if worker._llm_runtime is not None:
-                    context = worker._llm_context_for_task(task, task.policy.persona or self.settings.get_persona())
-                    ctx = CallContext(
-                        account_id=task.account_id, chat_type="group", chat_target=task.group_id,
-                        purpose="digest", scope_group_id=task.group_id, scope_user_id="",
-                    )
-                    text = await worker._llm_runtime.summarize_group_chat(
-                        transcript, scope_label=scope, purpose="digest", call_ctx=ctx, context=context,
-                    )
-                else:
-                    text = await worker._llm.summarize_group_chat(transcript, scope_label=scope)
+            request = self._request(task, estimate_tokens(transcript))
+            if worker.proactive is not None and not allows_generation(worker.proactive.evaluate(request)):
+                return "skipped", "主动消息策略或预算限制"
+            if worker._llm_runtime is not None:
+                context = await asyncio.to_thread(
+                    worker._llm_context_for_task, task, task.policy.persona or self.settings.get_persona(),
+                )
+                ctx = CallContext(
+                    account_id=task.account_id, chat_type="group", chat_target=task.group_id,
+                    purpose="digest", scope_group_id=task.group_id, scope_user_id="",
+                )
+                generation = worker._llm_runtime.summarize_group_chat(
+                    transcript, scope_label=scope, purpose="digest", call_ctx=ctx, context=context,
+                )
+            else:
+                generation = worker._llm.summarize_group_chat(transcript, scope_label=scope)
+            text = ""
+            try:
+                with worker._stage("llm"):
+                    text = await generation
+            except BudgetDeniedError:
+                # The provider was never called.
+                request = None
+                raise
+            finally:
+                if worker.proactive is not None and request is not None:
+                    worker.proactive.record_llm_usage(request, request.estimated_tokens + estimate_tokens(text))
         if not text.strip():
             return "failed", "日报内容为空"
         sent = await worker._deliver_text(
-            task, f"【群聊日报｜群 {task.group_id} · {scope}】\n{text.strip()}",
+            replace(task, generated=True), f"【群聊日报｜群 {task.group_id} · {scope}】\n{text.strip()}",
             "text", version, task.enqueued_monotonic, stage="digest_send",
         )
         if not sent:

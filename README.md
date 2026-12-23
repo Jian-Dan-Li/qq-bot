@@ -11,7 +11,9 @@ QQ Voice Bridge 通过 OneBot 11 正向 WebSocket 接入 LLBot，调用 Gemini�
 - **多轮记忆与多套人设预设**。多轮记忆按登录账号与会话隔离保存，可在管理台展开查看各会话对话明细，支持清空单会话/全部记忆或精确删除单条跑偏记忆（强制 `revision` 版本校验防索引漂移误删，并递增 `clear_generation` 防并发回复复活）。支持保存多套命名人设预设一键应用到全局，也支持在分群策略中为不同群分别绑定专属人设。
 - **表情包与拍一拍**。表情包按 `tsundere`、`happy`、`laugh`、`angry`、`question`、`comfort`、`sleepy` 分类。管理台支持上传、预览、删除和调整发送概率。启用后，有可用图片的纯文字聊天回复可附带表情包。拍一拍独立使用本地台词和反拍概率。
 - **云端模型与按需识图**。支持 Gemini、OpenAI 或 DeepSeek，并可设置同供应商备用模型在限流、上游报错或超时时自动重试。Gemini 支持在私聊发图、群聊 `@` 机器人带图及引用消息中按需识图（默认最多 2 张、单张 3 MiB），下载校验公开网络地址及重定向目标并限制体积。
-- **运行健康统计与一键自检**。纯内存有界 24 小时滑动统计（回复总量、来源分布、主/备模型切换次数、TTS 成败计数与最近 10 条脱敏错误摘要），管理台提供「一键自检」实时探测 OneBot 连接态、主/备 LLM 延迟、GPT-SoVITS 可达性与状态码及本地存储读写健康。
+- **运行健康统计、运维中心与一键自检**。提供 8 服务运行健康状态、24h/7d/30d 趋势、P50/P95 延迟与脱敏请求追踪、异常聚合与自动归档、可选本地参考成本估算（默认关闭、零联网、非真实账单）、基于 SQLite Online Backup API 的私有托管备份与独立临时目录恢复演练、配置变更历史对比与乐观锁回滚、可选 UTF-8 滚动脱敏文件日志（`LOG_FILE`）以及零外部请求的发布前只读配置自检。
+- **智能模型路由、分层长期记忆、拟人化对话与主动定时调度**。支持按复杂度路由与付费模型显式白名单、SQLite 原子全局额度账本与 Prompt Caching 统计、SQLite FTS5 分层长期事实记忆与多账号/群隔离、10 类对话意图与有界自然衰减情绪状态、以及默认关闭的统一主动交互引擎与多实例防重持久化定时任务。
+- **运维文档与变更日志**。发布、升级、自检、备份与三类回滚步骤见 [docs/RELEASE_AND_OPERATIONS.md](docs/RELEASE_AND_OPERATIONS.md)，版本演进见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录与处理流程
 
@@ -89,6 +91,8 @@ python -m venv .venv
 | `ADMIN_HOST`、`ADMIN_PORT`、`ADMIN_TOKEN` | 管理台的回环监听地址、端口和自定义随机凭据。 |
 | `ADMIN_ALLOWED_HOSTS` | 额外允许的 HTTP Host，默认留空。多个精确主机名或 IP 地址用逗号分隔，省略协议、端口和路径。 |
 | `GROUP_SUMMARY_*`、`GROUP_REPEAT_*`、`STICKER_*` | 群聊总结、+1 复读和表情包各有启用开关及独立限制，默认值见模板。 |
+| `LOG_FILE`、`LOG_MAX_BYTES`、`LOG_BACKUP_COUNT` | 可选滚动文件日志（默认留空仅输出标准流，兼容 `systemd`/`journald` 与 Windows；默认 10 MiB × 5 份，默认对凭据脱敏）。 |
+| `LLM_BUDGET_*`、`LLM_SMART_ROUTING_ENABLED`、`LLM_PAID_MODELS_ALLOWED` | 全局额度账本路径与保留天数（默认 90 天）、智能路由开关（默认关闭）与付费模型显式白名单（默认留空拒绝）。 |
 
 ```powershell
 # 正常模式，连接 LLBot
@@ -131,4 +135,4 @@ python -m compileall -q src tests
 python -m pytest -q
 ```
 
-GitHub Actions 在向 `main` 推送及提交拉取请求时运行 CI，使用 `ubuntu-latest`、Python 3.12 与 Node.js 22，依次校验全部管理台前端 JS 语法与行为测试、安装 Python 依赖、编译源码与测试文件，再运行全量 `pytest -q`（当前 500+ 项单元测试）。
+GitHub Actions 在向 `main` 推送及提交拉取请求时运行 CI，使用 `ubuntu-latest`、Python 3.12 与 Node.js 22，依次校验全部管理台前端 JS 语法与行为测试、安装 Python 依赖、编译源码与测试文件，再运行全量 `pytest -q`（当前 1,800+ 项自动化测试）。

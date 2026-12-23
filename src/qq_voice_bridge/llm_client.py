@@ -109,6 +109,12 @@ def _check_http_response(
         kind = ErrorCategory.MODEL_UNAVAILABLE
     elif status >= 500 and retry_server_errors:
         error_type = LLMRetryableError
+        # Preserve legacy fallback for an explicit service-unavailable rejection.
+        # A bare status or an ambiguous upstream error still has unknown outcome.
+        if status == 503 and re.fullmatch(
+            r"(?:service|upstream|server|model) (?:unavailable|busy|overloaded)", lowered.strip(),
+        ):
+            kind = ErrorCategory.MODEL_UNAVAILABLE
     raise error_type(f"{provider} HTTP {status}: {detail}", secrets=secrets,
                      error_kind=kind, committed=kind == ErrorCategory.UNKNOWN_OUTCOME, submitted=True)
 
@@ -365,7 +371,7 @@ class CloudLLMClient:
         try:
             return await attempt(primary)
         except LLMRetryableError as exc:
-            if not fallback or fallback == primary:
+            if exc.committed or not fallback or fallback == primary:
                 raise
             remaining_generation_time(self._config.llm_timeout_sec)
             logger.warning("Model %s failed (%s); falling back to %s.", primary, exc, fallback)

@@ -252,7 +252,9 @@ class SettingsHandlers:
         if request.method in ("GET", "HEAD"):
             try:
                 offset = int(request.query.get("offset", "0"))
-                tasks = store.list_tasks(scope=scope, limit=51, offset=offset)
+                tasks = await asyncio.to_thread(
+                    store.list_tasks, scope=scope, limit=51, offset=offset
+                )
             except ValueError:
                 return web.json_response({"error": "分页参数无效。"}, status=400)
             return web.json_response({"tasks": [_public_scheduled_task(task) for task in tasks[:50]],
@@ -276,18 +278,20 @@ class SettingsHandlers:
                     raise ValueError
                 scope = TaskScope(account_id=account, chat_type=chat_type, target_id=target,
                                   creator_id=target if chat_type == "private" else account, is_admin=True)
-                task = store.create_task(scope=scope, **body)
+                task = await asyncio.to_thread(store.create_task, scope=scope, **body)
             else:
                 task_id = body.pop("task_id", None)
                 if not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{32}", task_id):
                     raise ValueError
                 if action == "update":
-                    task = store.update_task(task_id, scope=scope, **body)
+                    task = await asyncio.to_thread(
+                        store.update_task, task_id, scope=scope, **body
+                    )
                 elif action == "toggle" and body.keys() == {"action"} and body["action"] in ("pause", "resume"):
                     toggle = store.pause_task if body["action"] == "pause" else store.resume_task
-                    task = toggle(task_id, scope=scope)
+                    task = await asyncio.to_thread(toggle, task_id, scope=scope)
                 elif action == "delete" and not body:
-                    task = store.cancel_task(task_id, scope=scope)
+                    task = await asyncio.to_thread(store.cancel_task, task_id, scope=scope)
                 else:
                     raise ValueError
         except PermissionError:
@@ -305,6 +309,8 @@ class SettingsHandlers:
             long_memory=getattr(self._worker, "long_memory", None), scheduler=self._scheduler,
             proactive=self._settings.get_proactive_policy(), llm_runtime=self._llm_runtime,
             tts_client=self._tts, temp_media=self._temp_media,
+            proactive_state=getattr(self._worker, "proactive_state", None),
+            backup_manager=self._backup_manager,
         )
         return web.json_response(result)
 
@@ -683,7 +689,7 @@ class SettingsHandlers:
             persona.encode("utf-8")
         except UnicodeEncodeError:
             return web.json_response({"error": "人设提示词包含无效字符。"}, status=400)
-        saved = self._settings.set_persona(persona)
+        saved = await asyncio.to_thread(self._settings.set_persona, persona)
 
         return web.json_response({"persona": saved})
 
@@ -720,7 +726,9 @@ class SettingsHandlers:
         chat_key = request.query.get("chat_key", "").strip()
         if len(request.query) != 1 or not chat_key:
             return web.json_response({"error": "请指定唯一会话。"}, status=400)
-        messages, revision = self._worker.memory.session_snapshot(account, chat_key)
+        messages, revision = await asyncio.to_thread(
+            self._worker.memory.session_snapshot, account, chat_key
+        )
         return web.json_response({
             "account_id": account, "chat_key": chat_key, "revision": revision,
             "messages": [{"index": index, **asdict(msg)} for index, msg in enumerate(messages)],
@@ -745,8 +753,9 @@ class SettingsHandlers:
         ):
             return web.json_response({"error": "请指定有效会话和非负整数索引。"}, status=400)
         try:
-            removed = self._worker.memory.delete_message(
-                account, chat_key, index, expected_revision=revision
+            removed = await asyncio.to_thread(
+                self._worker.memory.delete_message,
+                account, chat_key, index, expected_revision=revision,
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=409)
@@ -774,16 +783,18 @@ class SettingsHandlers:
         if body.keys() == {"account_id", "chat_key"} and valid_account and valid_chat:
             if account_id.strip() != active_account:
                 return web.json_response({"error": "只能清理当前活跃账号的记忆。"}, status=409)
-            cleared = self._worker.memory.clear_chat(active_account, chat_key)
+            cleared = await asyncio.to_thread(
+                self._worker.memory.clear_chat, active_account, chat_key
+            )
             await self._worker.reset_agy_session(active_account, chat_key)
         elif body.keys() == {"scope", "account_id"} and body["scope"] == "account" and valid_account:
             if account_id.strip() != active_account:
                 return web.json_response({"error": "只能清理当前活跃账号的记忆。"}, status=409)
-            cleared = self._worker.memory.clear_all(active_account)
+            cleared = await asyncio.to_thread(self._worker.memory.clear_all, active_account)
             await self._worker.reset_all_agy_sessions(active_account)
         elif body.keys() == {"scope", "confirm"} and body["scope"] == "all" and body["confirm"] is True:
             # Cross-account wipes are forbidden: "all" only clears the active account.
-            cleared = self._worker.memory.clear_all(active_account)
+            cleared = await asyncio.to_thread(self._worker.memory.clear_all, active_account)
             await self._worker.reset_all_agy_sessions(active_account)
         else:
             return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)

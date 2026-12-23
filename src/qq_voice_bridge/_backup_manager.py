@@ -43,7 +43,7 @@ def validate_backup_policy(policy):
 
 def _open(path, mode="ro"):
     return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=" + mode,
-                                   uri=True, timeout=0))
+                                   uri=True, timeout=2.0))
 
 
 def _size(path):
@@ -69,7 +69,10 @@ def _inspect(path, required, *, live=False, counts=False):
     with _open(path, "ro" if live else "ro&immutable=1") as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        # Live audit favors quick_check so busy writers cannot stall the admin UI.
+        # Backups and restore drills still run the full integrity check.
+        pragma = "PRAGMA quick_check" if live else "PRAGMA integrity_check"
+        if db.execute(pragma).fetchall() != [("ok",)]:
             raise ValueError("Integrity check failed")
         tables = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
@@ -85,10 +88,15 @@ def _inspect(path, required, *, live=False, counts=False):
 
 
 def _status(exc):
-    if isinstance(exc, ValueError) or getattr(exc, "sqlite_errorcode", 0) & 255 in (
+    code = getattr(exc, "sqlite_errorcode", 0) or 0
+    if isinstance(code, int):
+        code &= 255
+    if isinstance(exc, ValueError) or code in (
         sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT,
     ):
         return "corrupt"
+    if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "busy"
     return "unavailable"
 
 
@@ -202,7 +210,8 @@ class BackupManager:
             for group in groups.values():
                 newest, *older = sorted(group, reverse=True)
                 if not self.verify_backup(newest):
-                    return []
+                    # Skip only this source group; other sources can still be pruned.
+                    continue
                 for rank, path in enumerate(older, 2):
                     expired = path.stat().st_mtime < cutoff or rank > self.policy["keep_count"]
                     candidates.append((not expired, path))

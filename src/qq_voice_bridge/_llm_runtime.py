@@ -137,11 +137,15 @@ class LLMRuntime:
         if self._maintenance_closed:
             raise RuntimeError("LLM runtime is closed")
         stop = threading.Event()
-        job = asyncio.create_task(asyncio.to_thread(
-            self.ledger.prune_expired_history,
-            retention_days=self._retention_days(), batch_yield_sec=0.01,
-            _stop_event=stop, _retention_days_fn=self._retention_days,
-        ))
+
+        def maintain():
+            self.ledger.recover_stale_reservations()
+            return self.ledger.prune_expired_history(
+                retention_days=self._retention_days(), batch_yield_sec=0.01,
+                _stop_event=stop, _retention_days_fn=self._retention_days,
+            )
+
+        job = asyncio.create_task(asyncio.to_thread(maintain))
         self._maintenance_jobs[job] = stop
         job.add_done_callback(self._finish_maintenance)
         try:
@@ -193,6 +197,7 @@ class LLMRuntime:
                 model_override=profile.model,
                 account_id=ctx.account_id if ctx.purpose in {"chat", "ask", "chime"} else "",
                 chat_key=context.chat_key,
+                **({"stateless": True} if ctx.purpose == "ask" and ctx.stateless else {}),
                 persona=context.persona,
                 leading_context=built.leading_context,
                 clear_generation=context.clear_generation,
@@ -423,15 +428,36 @@ class LLMRuntime:
                         submission_callback.reset(token)
                 except BaseException as exc:
                     outcome = classify_llm_error(exc)
-                    if not submitted and outcome.committed:
+                    failure = exc
+                    if isinstance(exc, TimeoutError) and exc.__cause__ and getattr(exc, "usage", None) is None:
+                        failure = exc.__cause__
+                    observed = getattr(failure, "usage", None)
+                    actual = (isinstance(observed, UsageReport) and observed.source == "actual"
+                              and (observed.input_tokens > 0 or observed.output_tokens > 0))
+                    if actual:
+                        submitted = True
+                        charged_tokens = observed.input_tokens + observed.output_tokens
+                        outcome = replace(outcome, committed=True, retryable=False)
+                    elif not submitted and outcome.committed:
                         kind = (ErrorCategory.NETWORK if outcome.error_kind == ErrorCategory.UNKNOWN_OUTCOME
                                 else outcome.error_kind)
                         outcome = replace(outcome, committed=False, error_kind=kind)
                     elapsed_ms = (time.monotonic() - started) * 1000
-                    if outcome.committed:
+                    unknown = outcome.committed and (not actual or outcome.error_kind == ErrorCategory.UNKNOWN_OUTCOME)
+                    if actual:
+                        self.ledger.settle(
+                            attempt_id, usage=observed, status="unknown_outcome" if unknown else "failed",
+                            error_kind=outcome.error_kind, latency_ms=elapsed_ms,
+                            degraded_from=degraded_from, committed=True,
+                        )
+                    elif outcome.committed:
+                        wrapped = getattr(failure, "wrapped_input", 0) if profile.provider == "agy" else 0
+                        uncertain_input = max(estimated_input, wrapped)
+                        uncertain_output = max(estimated_output, getattr(failure, "visible_output", 0))
+                        charged_tokens = uncertain_input + uncertain_output
                         self.ledger.settle(
                             attempt_id, usage=UsageReport(
-                                estimated_input, estimated_output, source="estimated",
+                                uncertain_input, uncertain_output, source="estimated",
                                 cache_source="unavailable" if profile.provider == "agy" else "estimated",
                             ),
                             status="unknown_outcome", error_kind=ErrorCategory.UNKNOWN_OUTCOME,
@@ -450,7 +476,7 @@ class LLMRuntime:
                         if self.resilience.record_failure(profile.provider, profile.model, outcome):
                             self.ledger.record_event("circuit_open", account_id=ctx.account_id,
                                                      reason=outcome.error_kind)
-                    if outcome.committed:
+                    if unknown:
                         self.ledger.record_event("unknown_outcome", account_id=ctx.account_id)
                     if (not proactive and outcome.retryable and outcome.error_kind == ErrorCategory.NETWORK and retry < 2
                             and await self.resilience.wait_to_retry(retry, deadline)):
@@ -459,6 +485,13 @@ class LLMRuntime:
                         raise LLMError(f"LLM attempt failed ({outcome.error_kind.value}).",
                                        error_kind=outcome.error_kind, committed=outcome.committed) from None
                     raise
+                if usage is None or usage.source != "actual":
+                    report = usage or UsageReport(0, 0)
+                    usage = replace(
+                        report, source="estimated", input_tokens=max(estimated_input, report.input_tokens),
+                        output_tokens=max(report.output_tokens, estimate_tokens(text),
+                                          estimated_output if profile.provider == "agy" else 0),
+                    )
                 charged_tokens = usage.input_tokens + usage.output_tokens
                 self.ledger.settle(
                     attempt_id, usage=usage, status="success" if text.strip() else "failed",

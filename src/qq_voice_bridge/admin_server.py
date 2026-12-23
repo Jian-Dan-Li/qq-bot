@@ -8,7 +8,6 @@ import math
 import os
 import re
 from collections import OrderedDict
-from dataclasses import asdict
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -313,10 +312,10 @@ class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
         return await handler(request)
 
     async def _set_response_headers(self, request: web.Request, response: web.StreamResponse) -> None:
+        if "X-Content-Type-Options" not in response.headers:
+            response.headers["X-Content-Type-Options"] = "nosniff"
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
-        if request.path in {"/", "/manifest.json", "/assets/app-icon.svg"} or request.path in self._admin_assets:
-            response.headers["X-Content-Type-Options"] = "nosniff"
         if request.path == "/":
             response.headers["Content-Security-Policy"] = _ADMIN_CSP
             response.headers["Referrer-Policy"] = "no-referrer"

@@ -17,7 +17,7 @@ from ._runtime_ops import RuntimeOpsMonitor
 from ._trace import RequestTracer, classify_error
 from ._bilibili import BilibiliResolver
 from ._group_understanding import GroupContextTracker
-from ._proactive import ProactiveEngine, ProactiveRequest
+from ._proactive import ProactiveEngine, ProactiveRequest, allows_generation
 from ._scheduler import TaskScheduler
 from ._tools import InternalToolRegistry
 from ._group_message import OWNER_ONLY_COMMANDS
@@ -30,7 +30,7 @@ from ._worker_delivery import (
     BUSY_NOTICE_COOLDOWN_SEC, MAX_BUSY_NOTICES, TEXT_BUSY_MESSAGE, DeliveryTimeout,
     WorkerDelivery, _mode_sends_text,
 )
-from ._llm_budget import BudgetDeniedError, BUDGET_LIMIT_MESSAGE
+from ._llm_budget import BudgetDeniedError, BUDGET_LIMIT_MESSAGE, estimate_tokens
 from ._llm_context import ContextInput
 from ._llm_router import CallContext
 from ._llm_runtime import LLMRuntime
@@ -62,6 +62,9 @@ from .tts_client import (
 )
 
 logger = logging.getLogger(__name__)
+_prepared_context: ContextVar[tuple[str, ContextInput] | None] = ContextVar(
+    "prepared_context", default=None,
+)
 _memory_delivery_guard: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
     "memory_delivery_guard", default=None,
 )
@@ -83,6 +86,7 @@ class _Observation:
     trace: Any
     error: str | None = None
     service: str | None = None
+    llm_started: bool = False
 
 
 class BridgeWorker(WorkerDelivery):
@@ -218,6 +222,8 @@ class BridgeWorker(WorkerDelivery):
     @contextmanager
     def _stage(self, name):
         observation = self._observation.get()
+        if name == "llm" and observation is not None:
+            observation.llm_started = True
         trace = observation.trace if observation else None
         service = {"llm": "llm", "tts": "tts", "send": "onebot",
                    "media": "storage", "memory": "sqlite"}.get(name)
@@ -500,6 +506,7 @@ class BridgeWorker(WorkerDelivery):
     def _same_sender_scope(left: CommandTask, right: CommandTask) -> bool:
         return (
             left.account_id == right.account_id
+            and left.trigger_kind == right.trigger_kind
             and left.chat_key == right.chat_key
             and left.sender_id == right.sender_id
             and left.connection_id == right.connection_id
@@ -518,6 +525,12 @@ class BridgeWorker(WorkerDelivery):
         return combined[:max_chars]
 
     async def enqueue(self, task: CommandTask) -> bool:
+        generation = None
+        if task.command in {"chat", "ask"}:
+            generation = await asyncio.to_thread(self._memory.get_clear_generation, task.account_id, task.chat_key)
+        if not self._trigger_allowed(task, need_llm=True):
+            return False
+        supersede = None
         now = time.monotonic()
         if not task.enqueued_monotonic:
             task = replace(task, enqueued_monotonic=now)
@@ -540,6 +553,7 @@ class BridgeWorker(WorkerDelivery):
                 if (
                     self._same_sender_scope(waiting, task)
                     and waiting.request_id != task.request_id
+                    and self._task_enqueue_mem_gen.get(waiting.request_id) == generation
                     and self._is_coalescable_chat(waiting)
                 ):
                     merged = replace(
@@ -570,15 +584,14 @@ class BridgeWorker(WorkerDelivery):
             if (
                 waiting is None
                 and in_flight is not None
+                and self._task_enqueue_mem_gen.get(in_flight.request_id) == generation
                 and self._is_coalescable_chat(in_flight)
                 and self._same_sender_scope(in_flight, task)
                 and in_flight.request_id != task.request_id
                 and in_flight.request_id not in self._delivering_requests
                 and in_flight.request_id not in self._superseded_requests
             ):
-                self._superseded_requests.add(in_flight.request_id)
-                if len(self._superseded_requests) > 256:
-                    self._superseded_requests.pop()
+                supersede = in_flight.request_id
                 task = replace(
                     task,
                     argument=self._merge_arguments(in_flight.argument, task.argument),
@@ -610,12 +623,10 @@ class BridgeWorker(WorkerDelivery):
                 break
         else:
             self._queue.append(task)
-        if task.command in {"chat", "ask"}:
-            self._task_enqueue_mem_gen[task.request_id] = self._memory.get_clear_generation(
-                task.account_id, task.chat_key
-            )
-            if len(self._task_enqueue_mem_gen) > 256:
-                self._task_enqueue_mem_gen.pop(next(iter(self._task_enqueue_mem_gen)), None)
+        if supersede is not None:
+            self._superseded_requests.add(supersede)
+        if generation is not None:
+            self._task_enqueue_mem_gen[task.request_id] = generation
         self._queue_event.set()
         return True
 
@@ -687,6 +698,10 @@ class BridgeWorker(WorkerDelivery):
         )
 
     def _llm_context_for_task(self, task: CommandTask, persona: str) -> ContextInput:
+        # prepare_reply uses this synchronous interface. Reuse the request's off-loop snapshot.
+        prepared = _prepared_context.get()
+        if prepared is not None and prepared[0] == task.request_id:
+            return replace(prepared[1], persona=persona)
         _, revision = self._memory.session_snapshot(task.account_id, task.chat_key)
         short_gen = self._memory.get_clear_generation(task.account_id, task.chat_key)
         long_gen = (self._long_memory.get_clear_generation(task.account_id, task.chat_key)
@@ -703,7 +718,27 @@ class BridgeWorker(WorkerDelivery):
             clear_generation=short_gen, long_clear_generation=long_gen, generation_is_current=current,
         )
 
-    def _is_task_still_valid(self, task: CommandTask, expected_mode_version: int) -> tuple[bool, str]:
+    def _trigger_allowed(self, task: CommandTask, *, need_llm: bool = False) -> bool:
+        if self.proactive is None:
+            return True
+        if task.is_chime_in:
+            return allows_generation(self.proactive.evaluate(self._chime_request(task, need_llm=need_llm)))
+        if task.trigger_kind == "keyword":
+            decision = self.proactive.evaluate(ProactiveRequest(
+                kind="keyword", account_id=task.account_id, user_id=task.sender_id, group_id=task.target_id,
+            ))
+            return decision.allowed or decision.reason == "disabled"
+        return True
+
+    async def _delivery_valid(self, task: CommandTask, version: int, *, continuing_chime: bool = False):
+        guard = _memory_delivery_guard.get()
+        if guard is not None and guard[0] == task.request_id and not await asyncio.to_thread(guard[1]):
+            return False, "memory_context_changed"
+        return self._is_task_still_valid(task, version, continuing_chime=continuing_chime)
+
+    def _is_task_still_valid(
+        self, task: CommandTask, expected_mode_version: int, *, continuing_chime: bool = False,
+    ) -> tuple[bool, str]:
         session = self._transport.session_state
         if not session.connected or not session.authorized:
             return False, "session_disconnected_or_unauthorized"
@@ -729,12 +764,13 @@ class BridgeWorker(WorkerDelivery):
         ):
             return False, "group_banned"
         if task.is_chime_in and self.proactive is not None:
-            decision = self.proactive.reverify_before_send(self._chime_request(task))
+            decision = self.proactive.reverify_before_send(self._chime_request(
+                task, continuing_chime=continuing_chime and task.request_id in self._recorded_chimes,
+            ))
             if not decision.allowed:
                 return False, decision.reason
-        guard = _memory_delivery_guard.get()
-        if guard is not None and guard[0] == task.request_id and not guard[1]():
-            return False, "memory_context_changed"
+        if task.trigger_kind == "keyword" and not self._trigger_allowed(task):
+            return False, "keyword_blocked"
         if task.request_id in self._superseded_requests:
             return False, "superseded_by_followup"
         current_version = self._settings.get_version(task.account_id)
@@ -743,8 +779,10 @@ class BridgeWorker(WorkerDelivery):
         return True, ""
 
     @staticmethod
-    def _chime_request(task: CommandTask) -> ProactiveRequest:
+    def _chime_request(task: CommandTask, *, need_llm: bool = False, continuing_chime: bool = False) -> ProactiveRequest:
         return ProactiveRequest(
+            need_llm=need_llm, continuing_chime=continuing_chime,
+            estimated_tokens=estimate_tokens(task.argument) if need_llm else 0,
             kind="chime_in", account_id=task.account_id, user_id=task.sender_id or None,
             group_id=task.target_id,
         )
@@ -760,6 +798,7 @@ class BridgeWorker(WorkerDelivery):
                 self._failure(observation.service, classify_error(exc))
             raise
         finally:
+            self._task_enqueue_mem_gen.pop(task.request_id, None)
             self._observation.reset(token)
             if trace:
                 trace.finish(error=observation.error, service=observation.service)
@@ -773,6 +812,7 @@ class BridgeWorker(WorkerDelivery):
         if self._config.agy_enabled and self._agy is not None:
             budget = max(budget, self._config.agy_timeout_sec + self._config.llm_timeout_sec)
         token = generation_deadline.set(start_ts + budget)
+        context_token = _prepared_context.set(None)
         guard_token = _memory_delivery_guard.set(None)
         try:
             await self._process_one(task, start_ts, budget)
@@ -786,12 +826,13 @@ class BridgeWorker(WorkerDelivery):
                 status="timeout", start_ts=start_ts, detail=str(exc) or "stage deadline expired",
             )
         finally:
+            _prepared_context.reset(context_token)
             _memory_delivery_guard.reset(guard_token)
             generation_deadline.reset(token)
 
     async def _process_one(self, task: CommandTask, start_ts: float, budget: float) -> None:
         with self._stage("route"):
-            enqueue_mem_gen = self._task_enqueue_mem_gen.pop(task.request_id, None)
+            enqueue_mem_gen = self._task_enqueue_mem_gen.get(task.request_id)
             mode, mode_version = self._settings.get_mode_and_version(task.account_id)
 
             valid, reason = self._is_task_still_valid(task, mode_version)
@@ -809,7 +850,7 @@ class BridgeWorker(WorkerDelivery):
         if (
             enqueue_mem_gen is not None
             and task.command in {"chat", "ask"}
-            and enqueue_mem_gen != self._memory.get_clear_generation(task.account_id, task.chat_key)
+            and enqueue_mem_gen != await asyncio.to_thread(self._memory.get_clear_generation, task.account_id, task.chat_key)
         ):
             self._record_log(
                 task,
@@ -867,24 +908,34 @@ class BridgeWorker(WorkerDelivery):
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.
         with self._stage("memory"):
-            memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
-            long_memory_generation = (
-                self._long_memory.get_clear_generation(task.account_id, task.chat_key)
-                if self._long_memory is not None
-                else None
-            )
+            context = await asyncio.to_thread(self._llm_context_for_task, task, "")
+            memory_generation = context.clear_generation
+            if enqueue_mem_gen is not None and memory_generation != enqueue_mem_gen:
+                return
+            long_memory_generation = context.long_clear_generation
+        if not self._trigger_allowed(task, need_llm=True):
+            return
+        _prepared_context.set((task.request_id, context))
         send_text = _mode_sends_text(mode)
         send_voice, voice_reason = self._should_attach_voice(mode, task)
-        async with asyncio.timeout(remaining_generation_time(budget)):
-            reply = await _worker_reply.prepare_reply(
-                self,
-                task,
-                send_text=send_text,
-                send_voice=send_voice,
-                download_images_for_vision=download_images_for_vision,
-                infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
-                get_logger=lambda: logger,
-            )
+        reply = None
+        try:
+            async with asyncio.timeout(remaining_generation_time(budget)):
+                reply = await _worker_reply.prepare_reply(
+                    self,
+                    task,
+                    send_text=send_text,
+                    send_voice=send_voice,
+                    download_images_for_vision=download_images_for_vision,
+                    infer_voice_emotion=lambda text, available: infer_voice_emotion(text, available),
+                    get_logger=lambda: logger,
+                )
+        finally:
+            if (task.is_chime_in and self.proactive is not None
+                    and self._observation.get().llm_started and not isinstance(reply, BudgetDeniedError)):
+                request = self._chime_request(task, need_llm=True)
+                tokens = request.estimated_tokens + estimate_tokens(getattr(reply, "text", ""))
+                self.proactive.record_llm_usage(request, tokens)
         if isinstance(reply, BudgetDeniedError):
             self._record_log(
                 task, mode=mode, stage="llm", status="skipped", start_ts=start_ts,
@@ -927,7 +978,7 @@ class BridgeWorker(WorkerDelivery):
         if reply.memory_is_current is not None:
             _memory_delivery_guard.set((task.request_id, reply.memory_is_current))
         # Re-check validity before delivery / TTS
-        valid, reason = self._is_task_still_valid(task, mode_version)
+        valid, reason = await self._delivery_valid(task, mode_version)
         if not valid:
             self._record_log(
                 task,
@@ -1061,7 +1112,8 @@ class BridgeWorker(WorkerDelivery):
                 append_kwargs["persona_hash"] = reply.persona_hash
             with self._stage("memory"):
                 if not reply.memory_derived_reply:
-                    self._memory.append_turn(
+                    await asyncio.to_thread(
+                        self._memory.append_turn,
                         task.account_id,
                         task.chat_key,
                         reply.memory_user_text,
@@ -1137,9 +1189,11 @@ class BridgeWorker(WorkerDelivery):
         if not reliable_user_text(text) or is_memory_command_form(text):
             return
         scope = (task.account_id, task.chat_key)
-        if memory_generation != self._memory.get_clear_generation(*scope):
+        if memory_generation != await asyncio.to_thread(self._memory.get_clear_generation, *scope):
             return
-        expected_long = long_memory_generation if long_memory_generation is not None else store.get_clear_generation(*scope)
+        expected_long = long_memory_generation
+        if expected_long is None:
+            expected_long = await asyncio.to_thread(store.get_clear_generation, *scope)
         event_id = task.message_id or task.request_id
         evidence = analyze_utterance(text, speaker_id=task.sender_id, chat_type=task.chat_key)
         if evidence is None and not is_explicit_unstructured_assertion(text):
@@ -1197,7 +1251,7 @@ class BridgeWorker(WorkerDelivery):
         if user is None or not reliable_user_text(user.content) or is_memory_command_form(user.content):
             return
         if expected_long_generation is None:
-            expected_long_generation = store.get_clear_generation(account_id, chat_key)
+            expected_long_generation = await asyncio.to_thread(store.get_clear_generation, account_id, chat_key)
 
         def current() -> bool:
             return (
@@ -1206,7 +1260,7 @@ class BridgeWorker(WorkerDelivery):
                 and expected_long_generation == store.get_clear_generation(account_id, chat_key)
             )
 
-        if not current():
+        if not await asyncio.to_thread(current):
             return
         sys_prompt, user_prompt = build_fact_extraction_prompts([user], [], chat_type=eff_chat_type)
         sys_prompt += "\n只提取这条用户原话明确声明的事实。不得推断、补充或将引用当作自述。"
@@ -1229,7 +1283,7 @@ class BridgeWorker(WorkerDelivery):
                     )
                 else:
                     raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)
-            if not current():
+            if not await asyncio.to_thread(current):
                 return
             original = analyze_utterance(user.content, speaker_id=speaker_id, chat_type=chat_key)
             for text, importance, category in parse_extracted_scoped_facts(raw):

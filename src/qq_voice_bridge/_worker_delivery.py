@@ -54,6 +54,11 @@ class WorkerDelivery:
                 or session.connection_id != task.connection_id
             ):
                 return
+            if (task.chat_type == "group"
+                    and self._settings.resolve_group_policy(task.target_id, self._config).muted):
+                return
+            if not self._trigger_allowed(task):
+                return
             if not _mode_sends_text(self._settings.get_mode(task.account_id)):
                 return
             try:
@@ -107,7 +112,7 @@ class WorkerDelivery:
         text_lang: str | None = None,
         emotion: str | None = None,
     ) -> bool:
-        valid, reason = self._is_task_still_valid(task, mode_version)
+        valid, reason = await self._delivery_valid(task, mode_version)
         if not valid:
             self._record_log(
                 task,
@@ -223,7 +228,7 @@ class WorkerDelivery:
         sending = False
         try:
             async with self._delivery_window():
-                valid, reason = self._is_task_still_valid(task, mode_version)
+                valid, reason = await self._delivery_valid(task, mode_version)
                 if not valid:
                     self._record_log(
                         task,
@@ -256,6 +261,8 @@ class WorkerDelivery:
                 start_ts=start_ts,
                 detail="日报投递失败" if task.command == "digest" else str(exc),
             )
+            if task.command == "digest" and not isinstance(exc, OneBotSendError):
+                raise OneBotUncertainSendError("Digest receipt uncertain") from exc
             return False
 
         self._record_reply(task)
@@ -375,7 +382,9 @@ class WorkerDelivery:
             sending = False
             try:
                 async with self._delivery_window():
-                    valid, reason = self._is_task_still_valid(task, mode_version)
+                    valid, reason = await self._delivery_valid(
+                        task, mode_version, continuing_chime=idx > 0 and task.is_chime_in,
+                    )
                     if not valid:
                         self._record_log(
                             task,
@@ -496,7 +505,7 @@ class WorkerDelivery:
         chosen_cat, image_path = picked
 
         async with self._delivery_window():
-            valid, reason = self._is_task_still_valid(task, mode_version)
+            valid, reason = await self._delivery_valid(task, mode_version)
             if not valid:
                 return False
             try:
@@ -577,7 +586,7 @@ class WorkerDelivery:
         sending = False
         try:
             async with self._delivery_window():
-                valid, reason = self._is_task_still_valid(task, mode_version)
+                valid, reason = await self._delivery_valid(task, mode_version)
                 if not valid:
                     self._record_log(
                         task,
@@ -596,6 +605,9 @@ class WorkerDelivery:
                             task.chat_type, task.target_id, wav_path
                         )
                     self._notify_sent_receipt(task, receipt)
+                except asyncio.CancelledError:
+                    should_cleanup = False
+                    raise
                 except OneBotUncertainSendError:
                     should_cleanup = False
                     self._record_log(

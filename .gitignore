@@ -11,6 +11,9 @@ __pycache__/
 data/
 *.wav
 *.log
+*.log.*
+*.bundle
+*.sha256
 
 # Personal server docs & local shortcuts (contain private IP / SSH alias / local paths)
 WINDOWS_SSH_SCP_DEPLOY_GUIDE.md

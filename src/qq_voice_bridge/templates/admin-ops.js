@@ -7,6 +7,13 @@ const opsDashboard = (() => {
     paused: "已暂停", archived: "已归档", resolved: "已恢复", active: "活跃" };
   const pct = n => n == null ? "—" : (100 * n).toFixed(1) + "%";
   const size = n => n == null ? "—" : (n / 1048576).toFixed(2) + " MiB";
+  const bytes = n => {
+    if (n == null || !Number.isFinite(Number(n))) return "—";
+    const value = Number(n);
+    if (value < 1024) return value + " B";
+    if (value < 1048576) return (value / 1024).toFixed(1) + " KiB";
+    return (value / 1048576).toFixed(2) + " MiB";
+  };
   const time = t => new Date(typeof t === "number" ? t * 1000 : t).toLocaleString();
   const values = (map, format = String) => Object.entries(map).map(([k, v]) =>
     (labels[k] || k) + " " + format(v)).join(" · ") || "无";
@@ -22,6 +29,10 @@ const opsDashboard = (() => {
     return b;
   };
   let active = 0, page = 1, account, controller, writing = false, last = 0;
+  let costPolicy = null, costRevision = null, costLoading = false, costForm = null, costController = null;
+  const CURRENCIES = ["USD", "CNY", "EUR", "JPY", "GBP"];
+  const BILLING_MODES = ["free", "subscription", "pay_as_you_go", "unknown"];
+  const BILLING_LABELS = { free: "免费", subscription: "订阅", pay_as_you_go: "按量", unknown: "未知" };
 
   function table(parent, title, headings, rows) {
     parent.append(element("h3", "", title));
@@ -101,6 +112,11 @@ const opsDashboard = (() => {
   function overview(d) {
     const box = $("opsOverview");
     const { today: m, llm, tts, proactive: p, temp_files: temp } = d;
+    const log = d.logging || {};
+    const logMode = log.mode === "rotating_file" ? "文件轮转" : "标准输出";
+    const logLine = element("p", "", "日志 " + logMode + " · 活动 " + bytes(log.active_bytes ?? 0) +
+      " / 总计 " + bytes(log.total_bytes ?? 0) + " · 轮转 " + (log.rotated_count ?? 0) +
+      " 个 · 单文件上限 " + bytes(log.max_bytes) + " · 保留 " + (log.backup_count ?? "—") + " 份");
     const grid = element("div", "ops-grid");
     box.replaceChildren(element("p", "", (d.online ? "在线" : "离线") + " · 整体" + labels[d.status] +
       " · 已运行 " + Math.floor(d.uptime_sec / 3600) + " 小时 " + Math.floor(d.uptime_sec / 60 % 60) + " 分钟"), grid);
@@ -132,12 +148,264 @@ const opsDashboard = (() => {
         " · 拦截 " + values(p.blocked) + " · 定时任务 " + d.scheduled_tasks),
       element("p", "", "记忆 " + d.memory_count + " 条 · 数据库 " + size(d.sqlite_bytes) + " · 临时文件 " +
         temp.file_count + " 个 / " + size(temp.total_bytes) + " · 磁盘可用 " + size(d.disk_free_bytes)),
+      logLine,
       row(action(p.paused ? "恢复主动消息" : "暂停主动消息", { paused: !p.paused }, "/api/proactive/pause"),
         check, action("清理过期临时文件", { action: "cleanup_temp" })));
     table(box, "后台任务", ["任务", "状态", "重启次数", "操作"], d.tasks.map(t =>
       [t.name, labels[t.status] || t.status, t.restarts, t.controllable ?
         action(t.paused ? "恢复" : "暂停", { name: t.name, action: t.paused ? "resume" : "pause" },
           "/api/ops/tasks/toggle") : "系统托管"]));
+  }
+
+  function costNotice(cost) {
+    const enabled = cost.enabled === true;
+    const parts = ["成本参考估算"];
+    if (enabled) {
+      const total = cost.total_estimated_cost;
+      parts.push("合计 " + (total == null ? "—" : total) + " " + (cost.currency || ""));
+      if (cost.has_unknown) parts.push("含未知模型");
+    } else {
+      parts.push("未启用");
+    }
+    parts.push(cost.disclaimer || "仅本地参考估算，非真实账单");
+    if (!parts.includes("仅本地参考估算，非真实账单")) parts.push("仅本地参考估算，非真实账单");
+    return element("p", "meta", parts.join(" · "));
+  }
+
+  function costInput(id, type, labelText) {
+    const label = element("label", "", labelText);
+    const input = element("input");
+    input.id = id;
+    input.type = type;
+    if (type === "number") {
+      input.step = "any";
+      input.min = "0";
+    }
+    label.append(input);
+    return { label, input };
+  }
+
+  function showCostMsg(text, isError) {
+    if (!costForm) return;
+    costForm.msg.className = "msg" + (isError ? " err" : " ok");
+    costForm.msg.textContent = text;
+  }
+
+  function renderCostModelList() {
+    if (!costForm || !costPolicy) return;
+    const box = costForm.modelList;
+    box.replaceChildren();
+    const models = costPolicy.models && typeof costPolicy.models === "object" ? costPolicy.models : {};
+    const entries = Object.entries(models);
+    if (!entries.length) {
+      box.append(element("p", "meta", "暂无本地模型单价。"));
+      return;
+    }
+    const list = element("div", "ops-cost-models");
+    for (const [model, entry] of entries) {
+      const item = element("div", "ops-row");
+      item.append(element("span", "", model + " · " +
+        (BILLING_LABELS[entry.billing_mode] || entry.billing_mode || "未知") +
+        " · 输入 " + (entry.input_per_1m ?? "—") + " / 输出 " + (entry.output_per_1m ?? "—") +
+        " / 缓存 " + (entry.cached_input_per_1m ?? "—")));
+      const edit = element("button", "secondary small", "编辑");
+      edit.type = "button";
+      edit.addEventListener("click", () => {
+        costForm.model.value = model;
+        costForm.modeSelect.value = entry.billing_mode || "unknown";
+        costForm.input.value = entry.input_per_1m == null ? "" : String(entry.input_per_1m);
+        costForm.output.value = entry.output_per_1m == null ? "" : String(entry.output_per_1m);
+        costForm.cached.value = entry.cached_input_per_1m == null ? "" : String(entry.cached_input_per_1m);
+      });
+      item.append(edit);
+      list.append(item);
+    }
+    box.append(list);
+  }
+
+  function fillCostForm() {
+    if (!costForm || !costPolicy) return;
+    costForm.enabledInput.checked = costPolicy.enabled === true;
+    const currency = costPolicy.currency || "USD";
+    if (!Array.from(costForm.currencySelect.children).some(option => option.value === currency)) {
+      const option = element("option", "", currency);
+      option.value = currency;
+      costForm.currencySelect.append(option);
+    }
+    costForm.currencySelect.value = currency;
+    renderCostModelList();
+  }
+
+  async function ensureCostPolicy() {
+    if (!authenticated || costLoading) return;
+    if (costPolicy) {
+      fillCostForm();
+      return;
+    }
+    costLoading = true;
+    costController?.abort();
+    const controller = costController = new AbortController();
+    const generation = authGeneration;
+    try {
+      const res = await adminFetch("/api/ops/cost-pricing", { signal: controller.signal });
+      if (generation !== authGeneration || controller.signal.aborted) return;
+      const data = await res.json();
+      if (generation !== authGeneration || controller.signal.aborted) return;
+      if (!res.ok) throw new Error(data.error || "读取失败");
+      const policy = data.policy && typeof data.policy === "object" ? data.policy : {};
+      costPolicy = {
+        enabled: policy.enabled === true,
+        currency: policy.currency || "USD",
+        models: { ...(policy.models || {}) },
+      };
+      costRevision = Number.isInteger(data.revision) ? data.revision : null;
+      fillCostForm();
+    } catch (error) {
+      if (generation === authGeneration && !controller.signal.aborted) {
+        showCostMsg("读取成本估算设置失败，请刷新重试。", true);
+      }
+    } finally {
+      if (costController === controller) {
+        costController = null;
+        costLoading = false;
+      }
+    }
+  }
+
+  function readRate(input) {
+    const raw = String(input.value ?? "").trim();
+    if (!raw) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : NaN;
+  }
+
+  function applyModelRate() {
+    if (!costForm || !costPolicy) return;
+    const model = String(costForm.model.value || "").trim();
+    const mode = costForm.modeSelect.value || "unknown";
+    const input = readRate(costForm.input);
+    const output = readRate(costForm.output);
+    const cached = readRate(costForm.cached);
+    if (!model) {
+      showCostMsg("请填写模型标识。", true);
+      return;
+    }
+    if ([input, output, cached].some(value => Number.isNaN(value))) {
+      showCostMsg("单价必须为非负数字。", true);
+      return;
+    }
+    if (mode === "pay_as_you_go" && [input, output, cached].some(value => value == null)) {
+      showCostMsg("按量计费需填写三项单价（可填 0）。", true);
+      return;
+    }
+    if (!costPolicy.models || typeof costPolicy.models !== "object") costPolicy.models = {};
+    costPolicy.models[model] = {
+      billing_mode: mode, input_per_1m: input, output_per_1m: output, cached_input_per_1m: cached,
+    };
+    renderCostModelList();
+    showCostMsg("已更新本地模型单价（保存后生效）。", false);
+  }
+
+  async function saveCostPolicy() {
+    if (!authenticated || writing || !costForm) return;
+    if (!costPolicy) costPolicy = { enabled: false, currency: "USD", models: {} };
+    const payload = {
+      enabled: Boolean(costForm.enabledInput.checked),
+      currency: String(costForm.currencySelect.value || "USD").trim().toUpperCase(),
+      models: { ...(costPolicy.models || {}) },
+    };
+    const body = { policy: payload };
+    if (costRevision != null) body.expected_revision = costRevision;
+    const generation = authGeneration;
+    costForm.saveBtn.disabled = true;
+    try {
+      const res = await adminFetch("/api/ops/cost-pricing", {
+        method: "POST", body: JSON.stringify(body),
+      });
+      if (generation !== authGeneration) return;
+      const data = await res.json();
+      if (generation !== authGeneration) return;
+      if (!res.ok) throw new Error(data.error || "保存失败");
+      const policy = data.policy && typeof data.policy === "object" ? data.policy : payload;
+      costPolicy = {
+        enabled: policy.enabled === true,
+        currency: policy.currency || "USD",
+        models: { ...(policy.models || {}) },
+      };
+      costRevision = Number.isInteger(data.revision) ? data.revision : costRevision;
+      fillCostForm();
+      showCostMsg("已保存本地参考成本估算设置。", false);
+      if (active === 1) await run(load);
+    } catch (error) {
+      if (generation === authGeneration) showCostMsg(error.message || "保存失败，请重试。", true);
+    } finally {
+      if (generation === authGeneration && costForm) costForm.saveBtn.disabled = false;
+    }
+  }
+
+  function buildCostForm() {
+    if (costForm) return costForm.details;
+    const details = element("details", "ops-cost-details");
+    details.id = "opsCostDetails";
+    const summary = element("summary", "", "本地参考成本估算设置");
+    details.append(summary);
+    const form = element("form", "ops-cost-form");
+    form.id = "opsCostForm";
+    const enabledLabel = element("label", "ops-cost-check");
+    const enabledInput = element("input");
+    enabledInput.type = "checkbox";
+    enabledInput.id = "opsCostEnabled";
+    enabledLabel.append(enabledInput, element("span", "", "启用本地参考成本估算"));
+    const currencyLabel = element("label", "", "货币");
+    const currencySelect = element("select");
+    currencySelect.id = "opsCostCurrency";
+    for (const code of CURRENCIES) {
+      const option = element("option", "", code);
+      option.value = code;
+      currencySelect.append(option);
+    }
+    currencyLabel.append(currencySelect);
+    const modelField = costInput("opsCostModel", "text", "模型标识");
+    const modeLabel = element("label", "", "计费方式");
+    const modeSelect = element("select");
+    modeSelect.id = "opsCostBillingMode";
+    for (const mode of BILLING_MODES) {
+      const option = element("option", "", BILLING_LABELS[mode]);
+      option.value = mode;
+      modeSelect.append(option);
+    }
+    modeLabel.append(modeSelect);
+    const inputField = costInput("opsCostInputPer1m", "number", "输入 / 百万 Token");
+    const outputField = costInput("opsCostOutputPer1m", "number", "输出 / 百万 Token");
+    const cachedField = costInput("opsCostCachedInputPer1m", "number", "缓存输入 / 百万 Token");
+    const modelList = element("div", "ops-cost-models");
+    modelList.id = "opsCostModels";
+    const applyBtn = element("button", "secondary", "添加/更新模型单价");
+    applyBtn.type = "button";
+    applyBtn.id = "opsCostApplyModel";
+    const saveBtn = element("button", "", "保存估算设置");
+    saveBtn.type = "submit";
+    saveBtn.id = "opsCostSave";
+    const msg = element("p", "msg", "");
+    msg.id = "opsCostMsg";
+    msg.setAttribute?.("role", "status");
+    form.append(enabledLabel, currencyLabel, modelField.label, modeLabel, inputField.label,
+      outputField.label, cachedField.label, row(applyBtn), row(saveBtn), modelList, msg);
+    details.append(form);
+    costForm = {
+      details, form, enabledInput, currencySelect, modeSelect, modelList, msg,
+      model: modelField.input, input: inputField.input, output: outputField.input,
+      cached: cachedField.input, applyBtn, saveBtn,
+    };
+    applyBtn.addEventListener("click", () => applyModelRate());
+    form.addEventListener("submit", event => {
+      event?.preventDefault?.();
+      saveCostPolicy();
+    });
+    details.addEventListener("toggle", () => {
+      if (details.open) ensureCostPolicy();
+    });
+    return details;
   }
 
   function trends(d) {
@@ -150,10 +418,27 @@ const opsDashboard = (() => {
       }
       d.error_types.forEach(k => $("opsError").append(element("option", "", k)));
     }
-    box.replaceChildren(element("p", "", "周期可用率 · " + values(d.service_availability, pct)));
-    for (const [label, data] of [["模型", d.by_model], ["场景", d.by_scene]]) {
-      table(box, label + "成本分布", [label, "调用", "Token 用量"], Object.entries(data).map(([k, v]) => [k === "archived" ? "已归档（场景未知）" : k, v.calls, v.tokens]));
-    }
+    const cost = d.cost_estimation || {};
+    const costEnabled = cost.enabled === true;
+    box.replaceChildren(
+      element("p", "", "周期可用率 · " + values(d.service_availability, pct)),
+      costNotice(cost),
+    );
+    const modelHeadings = ["模型", "调用", "Token 用量"];
+    if (costEnabled) modelHeadings.push("参考成本");
+    table(box, "模型成本分布", modelHeadings, Object.entries(d.by_model || {}).map(([k, v]) => {
+      const cells = [k, v.calls, v.tokens];
+      if (costEnabled) {
+        const entry = (cost.by_model || {})[k];
+        cells.push(entry && entry.estimated_cost != null
+          ? String(entry.estimated_cost) + " " + (entry.currency || cost.currency || "")
+          : "未知");
+      }
+      return cells;
+    }));
+    table(box, "场景成本分布", ["场景", "调用", "Token 用量"], Object.entries(d.by_scene || {}).map(([k, v]) =>
+      [k === "archived" ? "已归档（场景未知）" : k, v.calls, v.tokens]));
+    box.append(buildCostForm());
     table(box, "每小时请求与错误", ["时间", "请求", "成功", "失败"], d.items.map(i =>
       [time(i.timestamp), i.total, i.successes, i.failures]));
     const pages = Math.ceil(d.total / d.page_size);
@@ -268,6 +553,12 @@ const opsDashboard = (() => {
 
   function clear() {
     controller?.abort();
+    costController?.abort();
+    costController = null;
+    costLoading = false;
+    costPolicy = null;
+    costRevision = null;
+    costForm = null;
     controller = account = null;
     writing = false;
     last = 0;

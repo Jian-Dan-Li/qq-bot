@@ -293,19 +293,36 @@ class TempMediaManager:
 
     # --- lifecycle operations -------------------------------------------------
 
-    def recover_orphans(self, now: float | None = None) -> int:
+    def recover_orphans(
+        self,
+        now: float | None = None,
+        *,
+        max_age_sec: int | float | None = None,
+    ) -> int:
         """Startup recovery for leftovers from an abnormal previous exit."""
         current = float(now) if now is not None else float(self._clock())
         policy = self.policy()
         ttl_sec = float(policy["ttl_sec"])
+        orphan_ttl = float(policy["orphan_tmp_ttl_sec"])
+        if max_age_sec is not None:
+            tmp_ttl = self._coerce_override(max_age_sec, orphan_ttl, allow_zero=True)
+        elif (
+            self._settings is None
+            and self._config is None
+            and orphan_ttl == float(DEFAULT_TEMP_ORPHAN_TMP_TTL_SEC)
+        ):
+            # Unconfigured legacy managers reclaimed crash leftovers immediately.
+            tmp_ttl = 0.0
+        else:
+            tmp_ttl = orphan_ttl
         removed = 0
         with self._lock:
             for path, _size, mtime in self._scan_locked():
                 key = self._normalize(path)
                 if self._leases.get(key, 0) > 0:
                     continue
-                is_tmp = _is_tmp_name(path.name)
-                if is_tmp or (current - mtime) >= ttl_sec:
+                threshold = tmp_ttl if _is_tmp_name(path.name) else ttl_sec
+                if (current - mtime) >= threshold:
                     if self._unlink_locked(path):
                         removed += 1
                         self._orphan_cleaned_total += 1

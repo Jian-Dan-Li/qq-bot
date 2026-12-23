@@ -33,6 +33,7 @@ _IMAGE_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _MAX_IMAGE_REDIRECTS = 3
 _VISION_CACHE_TTL_SECONDS = 30.0
 _VISION_CACHE_MAX_ENTRIES = 128
+_VISION_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 _VISION_DOWNLOAD_CONCURRENCY = 4
 
 
@@ -146,10 +147,12 @@ class _VisionDownloadCache:
         *,
         ttl_sec: float = _VISION_CACHE_TTL_SECONDS,
         max_entries: int = _VISION_CACHE_MAX_ENTRIES,
+        max_total_bytes: int = _VISION_CACHE_MAX_TOTAL_BYTES,
         concurrency: int = _VISION_DOWNLOAD_CONCURRENCY,
     ) -> None:
         self._ttl = ttl_sec
         self._max_entries = max(0, max_entries)
+        self._max_total_bytes = max(0, int(max_total_bytes))
         self._concurrency = max(1, concurrency)
         self._entries: OrderedDict[tuple[str, str], _CachedVisionImage] = OrderedDict()
         self._inflight: dict[tuple[str, str], asyncio.Task] = {}
@@ -186,10 +189,20 @@ class _VisionDownloadCache:
     def put(self, key: tuple[str, str], entry: _CachedVisionImage) -> None:
         if self._max_entries <= 0:
             return
+        now = time.monotonic()
+        for cached_key, cached in list(self._entries.items()):
+            # Compare against the incoming expiry as well so synthetic entries
+            # with an arbitrary clock cannot purge one another.
+            if cached.expires_at <= now and cached.expires_at < entry.expires_at:
+                self._entries.pop(cached_key, None)
         self._entries[key] = entry
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_entries:
             self._entries.popitem(last=False)
+        total_bytes = sum(cached.result.size for cached in self._entries.values())
+        while self._entries and total_bytes > self._max_total_bytes:
+            _, evicted = self._entries.popitem(last=False)
+            total_bytes -= evicted.result.size
 
     def inflight(self, key: tuple[str, str]) -> asyncio.Task | None:
         task = self._inflight.get(key)
@@ -498,9 +511,8 @@ async def download_images_for_vision(
         if allowed_hosts is not None else None
     )
     scope = str(scope_key or "")
+    pending: list[tuple[str, Callable[[str], bool] | None]] = []
     for url in urls:
-        if len(results) >= max_images:
-            break
         raw_url = str(url or "").strip()
         validator = url_validator
         if per_url_validators is not None:
@@ -509,16 +521,30 @@ async def download_images_for_vision(
                 mapped = per_url_validators.get(str(url or ""))
             if mapped is not None:
                 validator = mapped
-        attachment = await _acquire_vision_image(
-            raw_url,
-            max_bytes=max_bytes,
-            timeout_sec=timeout_sec,
-            allowed_hosts=hosts,
-            url_validator=validator,
-            scope_key=scope,
-        )
-        if attachment is not None:
+        pending.append((raw_url, validator))
+
+    index = 0
+    while index < len(pending) and len(results) < max_images:
+        remaining = max_images - len(results)
+        batch = pending[index : index + remaining]
+        index += len(batch)
+        attachments = await asyncio.gather(*(
+            _acquire_vision_image(
+                raw_url,
+                max_bytes=max_bytes,
+                timeout_sec=timeout_sec,
+                allowed_hosts=hosts,
+                url_validator=validator,
+                scope_key=scope,
+            )
+            for raw_url, validator in batch
+        ))
+        for attachment in attachments:
+            if attachment is None:
+                continue
             results.append(attachment)
+            if len(results) >= max_images:
+                break
     return results
 
 

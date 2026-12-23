@@ -149,6 +149,7 @@ class ProactiveRequest:
     dedup_key: str | None = None
     need_llm: bool = False
     estimated_tokens: int = 0
+    continuing_chime: bool = False
 
     def __post_init__(self) -> None:
         if self.kind not in _KINDS:
@@ -163,7 +164,7 @@ class ProactiveRequest:
             raise ValueError("Invalid proactive deduplication key")
         for name in (
             "explicit_authorization", "session_allowed", "opt_out", "session_online",
-            "group_muted", "emergency", "skip_quiet_hours", "need_llm",
+            "group_muted", "emergency", "skip_quiet_hours", "need_llm", "continuing_chime",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"Invalid proactive request value for {name}")
@@ -195,6 +196,14 @@ _OPT_OUT_SCENES = {
     "chime_in": r"插话",
     "digest": r"(?:群聊)?日报|群聊总结",
 }
+
+
+def allows_generation(decision: ProactiveDecision) -> bool:
+    # These scenes cannot fall back to a prewritten message.
+    return decision.reason == "disabled" or (
+        decision.allowed and not decision.degrade_to_plain_text
+        and decision.reason not in {"llm_budget", "llm_budget_exceeded"}
+    )
 
 
 def _detect_command(text: str, command: re.Pattern) -> tuple[bool, str]:
@@ -632,7 +641,8 @@ class ProactiveEngine:
             return ProactiveDecision(False, "daily_limit")
         if history:
             elapsed = (now - history.last_sent).total_seconds()
-            if "min_interval_sec" in enforced and elapsed < policy["min_interval_sec"]:
+            if ("min_interval_sec" in enforced and elapsed < policy["min_interval_sec"]
+                    and not (request.kind == "chime_in" and request.continuing_chime)):
                 return ProactiveDecision(False, "min_interval")
             # A cooldown expires, but the unanswered streak only resets on real activity.
             if (enforced & _STREAK_FIELDS and request.group_id is None

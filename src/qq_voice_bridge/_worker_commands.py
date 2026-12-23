@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -304,7 +305,11 @@ async def handle_draw(
                                    start_ts=start_ts, detail=reason or "生图权限已变更")
                 return
             try:
-                with worker._stage("send"):
+                manager = (getattr(client, "temp_manager", None) or getattr(client, "_temp_manager", None)
+                           or getattr(worker, "temp_manager", None) or getattr(worker, "_temp_media", None)
+                           or worker._temp_manager())
+                lease_image = getattr(manager, "lease", None)
+                with (lease_image(image_path) if lease_image else nullcontext()), worker._stage("send"):
                     receipt = await worker._transport.send_image(
                         task.chat_type, task.target_id, image_path, as_sticker=False
                     )
@@ -451,7 +456,9 @@ async def handle_summary(
         with worker._stage("llm"):
             if worker._llm_runtime is not None:
                 policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
-                context = worker._llm_context_for_task(task, policy.persona or worker._settings.get_persona())
+                context = await asyncio.to_thread(
+                    worker._llm_context_for_task, task, policy.persona or worker._settings.get_persona(),
+                )
                 digest = await worker._llm_runtime.summarize_group_chat(
                     transcript, scope_label=task.argument,
                     call_ctx=worker._llm_call_context(task, "summary"), context=context,

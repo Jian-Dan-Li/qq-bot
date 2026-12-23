@@ -392,6 +392,8 @@ def _scheduler_counts(db, now):
 
 
 _HH_MM = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+from ._scheduler import resolve_timezone as _resolve_timezone
+
 _UTC_OFFSET = re.compile(r"(?:UTC)?[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 
@@ -400,10 +402,9 @@ def _timezone_and_quiet_hours(settings, scheduler, proactive):
     zones = [_value(source, "timezone") for source in (scheduler, proactive, settings)]
     for zone in (value for value in zones if value is not None):
         try:
-            if zone not in {"UTC", "Etc/UTC", "Asia/Shanghai"} and not _UTC_OFFSET.fullmatch(zone):
-                ZoneInfo(zone)
+            _resolve_timezone(zone)
         except (ValueError, TypeError, KeyError):
-            errors.append("时区无法解析。")
+            errors.append("时区无法解析（未知时区或当前系统缺少 tzdata 数据）。")
     if all(zone is None for zone in zones):
         details.append("未指定时区，定时日报使用系统本地时间。")
     for source in (proactive, settings):
