@@ -24,8 +24,9 @@ from weakref import WeakValueDictionary
 from ._llm_prompts import sanitize_error_detail
 from ._memory_intelligence import (
     DEFAULT_TTL, MEMORY_KINDS, MEMORY_STATUSES, classify_fact_relation,
-    contains_sensitive_text, compute_effective_score, expand_query_terms, memory_query_slots,
-    memory_value, query_context_score, query_term_weights, should_recall_memory, timestamp,
+    contains_sensitive_text, compute_effective_score, expand_query_terms, is_follow_up_query,
+    memory_query_slots, memory_value, query_context_score, query_term_weights,
+    should_recall_memory, timestamp,
 )
 from .config import validate_memory_backup_policy
 from .models import ChatMessage, utc_now_iso
@@ -1082,20 +1083,24 @@ class LongTermMemoryStore:
         self, account_id: str, chat_key: str, query_text: str, *, limit: int = 6,
         subject_id: str | None = None, persona_key: str | None = None,
         recent_context: str = "", apply_topic_gate: bool = False, token_budget: int | None = None,
+        topic_shift: bool = False,
     ) -> list[LongTermFact]:
         acct, chat = account_id.strip(), chat_key.strip()
         cap = max(1, min(20, int(limit)))
         with self._lock:
             self._add_telemetry(acct, "recall_queries", 1)
-            if apply_topic_gate and not should_recall_memory(query_text, recent_context=recent_context):
+            if apply_topic_gate and not should_recall_memory(
+                query_text, recent_context=recent_context, topic_shift=topic_shift,
+            ):
                 self._add_telemetry(acct, "recall_skipped", 1)
                 return []
             if not acct or not chat or not self._has_db():
                 return []
             now = time.time()
-            topical, evidence = query_term_weights(query_text[:512], tokenize_cjk_terms)
-            if apply_topic_gate and query_text.strip("？?。 ") in {"然后呢", "后来呢", "那个呢"}:
-                topical, evidence = query_term_weights(recent_context[-512:], tokenize_cjk_terms)
+            effective_query = query_text
+            if recent_context.strip() and is_follow_up_query(query_text):
+                effective_query = recent_context[-512:]
+            topical, evidence = query_term_weights(effective_query[:512], tokenize_cjk_terms)
             expanded = expand_query_terms(topical)
             terms = sorted({token for term in topical | expanded for token in tokenize_cjk_terms(term)})
             where = (
@@ -1107,7 +1112,7 @@ class LongTermMemoryStore:
                 where += " AND f.subject_id IN (?, ?)"
                 args.extend((subject_id, chat if chat.startswith("group:") else subject_id))
             scored = {}
-            slots = memory_query_slots(query_text)
+            slots = memory_query_slots(effective_query)
             if topical:
                 slots = tuple(slot for slot in slots if slot not in {"food_like", "food_dislike"})
             with self._open_conn() as conn:
@@ -1125,7 +1130,7 @@ class LongTermMemoryStore:
                         tokens = set(row["tokens"].split())
                         direct = topical & tokens
                         entity = memory_value(content, row["slot"])
-                        exact_entity = entity in topical or entity == query_text.strip().lower()
+                        exact_entity = entity in topical or entity == effective_query.strip().lower()
                         direct.update(term for term in topical if term in content and len(term) == 1)
                         related = any(term in content for term in expanded)
                         tier = 4 if exact_entity else 3 if direct else 1 if related else 0
@@ -1147,10 +1152,12 @@ class LongTermMemoryStore:
                         if row["id"] not in scored or scored[row["id"]][0] < score:
                             scored[row["id"]] = (score, row)
                 preference_request = re.fullmatch(
-                    r"(?:你)?(?:还)?(?:记得|记不记得)我(?:平时)?喜欢什么(?:吗)?[？?。]?", query_text.strip()
+                    r"(?:你)?(?:还)?(?:记得|记不记得)我(?:平时)?喜欢什么(?:吗)?[？?。]?",
+                    effective_query.strip(),
                 )
                 broad_request = re.fullmatch(
-                    r"(?:你)?(?:还)?(?:记得|记住了)(?:些什么|什么|哪些事)[？?。]?", query_text.strip()
+                    r"(?:你)?(?:还)?(?:记得|记住了)(?:些什么|什么|哪些事)[？?。]?",
+                    effective_query.strip(),
                 )
                 if broad_request or preference_request:
                     preference_filter = (

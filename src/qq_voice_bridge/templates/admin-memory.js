@@ -575,12 +575,15 @@ function renderMemoryBackups(data) {
   const rows = backups.map(backup => {
     const verified = Boolean(backup && backup.verified);
     const status = element("span", verified ? "badge badge-ok" : "badge badge-warn", verified ? "已校验" : "未校验");
-    return tableRow([
+    const row = tableRow([
       element("span", "memory-backup-name", String(backup?.name ?? "—")),
       formatMemoryBackupTime(backup?.created_at),
       formatMemoryBackupSize(backup?.size_bytes),
       status,
     ]);
+    const labels = ["备份名", "时间", "大小", "校验状态"];
+    row.children?.forEach?.((cell, idx) => cell.setAttribute?.("data-label", labels[idx] || ""));
+    return row;
   });
   memoryBackupRows.replaceChildren(...(rows.length ? rows : [emptyRow(4, "暂无备份记录")]));
   const policy = payload.policy && typeof payload.policy === "object" ? payload.policy : {};

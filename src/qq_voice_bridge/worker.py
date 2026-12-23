@@ -6,6 +6,7 @@ import random
 import time
 from collections import OrderedDict, deque
 from contextvars import ContextVar
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
@@ -151,7 +152,10 @@ class BridgeWorker(WorkerDelivery):
             frozenset(vision_allowed_hosts) if vision_allowed_hosts is not None else None
         )
         self._sticker_last_sent: dict[str, float] = {}
+        self._sticker_last_category: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._task_enqueue_mem_gen: dict[str, tuple[int, int, int]] = {}
+        self._superseded_requests: set[str] = set()
+        self._delivering_requests: set[str] = set()
 
         self._queue: deque[CommandTask] = deque()
         self._queue_event = asyncio.Event()
@@ -384,11 +388,91 @@ class BridgeWorker(WorkerDelivery):
         self._queue = kept
         return dropped
 
+    @staticmethod
+    def _is_coalescable_chat(task: CommandTask) -> bool:
+        return (
+            task.command in {"chat", "ask"}
+            and not task.is_chime_in
+            and not task.image_urls
+            and not task.quoted_context
+            and not task.wants_voice
+            and not task.voice_emotion
+            and not task.is_quote_only
+            and bool(task.argument.strip())
+        )
+
+    @staticmethod
+    def _same_sender_scope(left: CommandTask, right: CommandTask) -> bool:
+        return (
+            left.account_id == right.account_id
+            and left.chat_key == right.chat_key
+            and left.sender_id == right.sender_id
+            and left.connection_id == right.connection_id
+        )
+
+    @staticmethod
+    def _merge_arguments(first: str, second: str, *, max_chars: int = 1200) -> str:
+        left = first.strip()
+        right = second.strip()
+        if not left:
+            return right[:max_chars]
+        if not right or right == left:
+            return left[:max_chars]
+        combined = f"{left}\n{right}"
+        return combined[:max_chars]
+
     async def enqueue(self, task: CommandTask) -> bool:
         now = time.monotonic()
         mode = self._settings.get_mode(task.account_id)
         vip_ids = self._config.effective_group_vip_qq()
         priority = self._queue_priority(task, vip_ids)
+
+        # Coalesce rapid consecutive plain chat messages from the same sender in queue.
+        if self._is_coalescable_chat(task):
+            for idx in range(len(self._queue) - 1, -1, -1):
+                waiting = self._queue[idx]
+                if (
+                    self._is_coalescable_chat(waiting)
+                    and self._same_sender_scope(waiting, task)
+                    and waiting.request_id != task.request_id
+                ):
+                    merged = replace(
+                        waiting,
+                        argument=self._merge_arguments(waiting.argument, task.argument),
+                        message_id=task.message_id or waiting.message_id,
+                        enqueued_monotonic=task.enqueued_monotonic or waiting.enqueued_monotonic,
+                    )
+                    self._queue[idx] = merged
+                    self._record_log(
+                        task,
+                        mode=mode,
+                        stage="queue",
+                        status="coalesced",
+                        start_ts=now,
+                        detail=f"merged_into={waiting.request_id}",
+                    )
+                    self._queue_event.set()
+                    return True
+
+            # If the same sender supplements info while an earlier plain turn is still generating
+            # (before delivery has started), supersede the stale generation and carry its text forward.
+            in_flight = self._in_flight
+            if (
+                in_flight is not None
+                and self._is_coalescable_chat(in_flight)
+                and self._same_sender_scope(in_flight, task)
+                and in_flight.request_id != task.request_id
+                and in_flight.request_id not in self._delivering_requests
+                and in_flight.request_id not in self._superseded_requests
+            ):
+                self._superseded_requests.add(in_flight.request_id)
+                if len(self._superseded_requests) > 256:
+                    self._superseded_requests.pop()
+                task = replace(
+                    task,
+                    argument=self._merge_arguments(in_flight.argument, task.argument),
+                )
+
         # Preserve the existing VIP reserve for interactive requests.
         queue_cap = self._config.max_pending_queue + (2 if priority == 0 and task.sender_id in vip_ids else 0)
 
@@ -476,6 +560,8 @@ class BridgeWorker(WorkerDelivery):
                     detail=type(exc).__name__,
                 )
             finally:
+                self._delivering_requests.discard(task.request_id)
+                self._superseded_requests.discard(task.request_id)
                 self._in_flight = None
 
     def _group_muted_for_task(self, task: CommandTask) -> bool:
@@ -539,6 +625,8 @@ class BridgeWorker(WorkerDelivery):
         guard = _memory_delivery_guard.get()
         if guard is not None and guard[0] == task.request_id and not guard[1]():
             return False, "memory_context_changed"
+        if task.request_id in self._superseded_requests:
+            return False, "superseded_by_followup"
         current_version = self._settings.get_version(task.account_id)
         if current_version != expected_mode_version:
             return False, "mode_switched_during_processing"
@@ -729,6 +817,7 @@ class BridgeWorker(WorkerDelivery):
         )
 
         # 2. Deliver text first when mode includes text (text / both / text_mostly)
+        self._delivering_requests.add(task.request_id)
         if send_text and not sticker_only_turn:
             delivery_start = time.monotonic()
             text_ok, sent_text = await self._deliver_text_bubbles_with_text(
@@ -740,6 +829,7 @@ class BridgeWorker(WorkerDelivery):
                 stage="send_text",
                 extra_detail=f"voice={voice_reason}" if mode == "text_mostly" else "",
                 allow_split=(not send_voice),
+                preserve_structure=reply.preserve_structure,
             )
             deadline = generation_deadline.get()
             if deadline is not None:

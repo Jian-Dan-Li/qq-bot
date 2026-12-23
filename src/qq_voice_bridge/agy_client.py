@@ -23,6 +23,13 @@ from ._llm_budget import UsageReport, estimate_tokens, parse_usage
 from ._llm_context import ContextBuilder
 from ._llm_resilience import ErrorCategory, mark_llm_submitted
 from ._llm_router import CallContext
+from ._persona_engine import (
+    DialogueEngine,
+    MEMORY_GUIDANCE,
+    PERSONA_CONSISTENCY_RULES,
+    dialogue_policy_defaults,
+    merge_dialogue_policy,
+)
 from .settings import validate_llm_model
 from ._health_stats import HealthStats
 from ._llm_prompts import (
@@ -500,6 +507,7 @@ class AgyCliClient:
         failure_cooldown_sec: float = DEFAULT_FAILURE_COOLDOWN_SEC,
         summary_generator: Callable[[str, str], Awaitable[str]] | None = None,
         scoped_summary_generator: Callable[..., Awaitable[str]] | None = None,
+        dialogue_engine: Any | None = None,
     ) -> None:
         self._config = config
         self._long_memory = long_memory
@@ -509,6 +517,9 @@ class AgyCliClient:
         self._settings = settings
         self._summary_generator = summary_generator
         self._scoped_summary_generator = scoped_summary_generator
+        self._dialogue_engine = (
+            dialogue_engine if dialogue_engine is not None else DialogueEngine()
+        )
         self._rate_limit_cooldown_sec = max(5.0, float(rate_limit_cooldown_sec))
         self._failure_threshold = max(1, int(failure_threshold))
         self._failure_cooldown_sec = max(5.0, float(failure_cooldown_sec))
@@ -530,6 +541,40 @@ class AgyCliClient:
             if resolved:
                 return resolved
         return default_model
+
+    @property
+    def dialogue_engine(self) -> DialogueEngine:
+        return self._dialogue_engine
+
+    def _dialogue_policy(self) -> dict[str, Any]:
+        getter = getattr(self._settings, "get_dialogue_policy", None) if self._settings is not None else None
+        if callable(getter):
+            try:
+                policy = getter()
+            except (TypeError, ValueError):
+                policy = None
+            if isinstance(policy, dict):
+                try:
+                    return merge_dialogue_policy(dialogue_policy_defaults(), policy)
+                except ValueError:
+                    pass
+        return dialogue_policy_defaults()
+
+    def _plan_dialogue(
+        self, *, account_id: str, chat_key: str, message: str, history: Sequence[ChatMessage] = (),
+        sticker_categories: Sequence[str] = (), memory_injected: bool = False,
+    ):
+        policy = self._dialogue_policy()
+        key = str(chat_key or "")
+        chat_type = "group" if key.startswith("group:") else "private" if key.startswith("private:") else "unknown"
+        decision = self._dialogue_engine.plan(
+            account_id=account_id or "", chat_key=key, message=message,
+            history=tuple(history or ()), policy=policy,
+            sticker_categories=tuple(sticker_categories or ()),
+            chat_type=chat_type, memory_injected=memory_injected, record=True,
+        )
+        guidance = self._dialogue_engine.guidance(decision, policy)
+        return decision, policy, guidance
 
     def circuit_status(self) -> dict[str, Any]:
         now = self._clock()
@@ -1002,6 +1047,7 @@ class AgyCliClient:
         staged_images: Sequence[Path],
         handoff_summary: str = "",
         preserve_history: bool = False,
+        dialogue_guidance: str = "",
     ) -> str:
         parts: list[str] = []
         if is_fresh_session:
@@ -1033,6 +1079,13 @@ class AgyCliClient:
             # Keep compact output format reminder on resumed turns so bilingual/sticker tags stay reliable.
             parts.append(f"【本轮回复格式提醒】\n{system_prompt}")
 
+        guidance = (dialogue_guidance or "").strip()
+        if guidance:
+            guidance_lines = [guidance]
+            if long_memory_block:
+                guidance_lines.append(MEMORY_GUIDANCE)
+            parts.append("【本轮表达指引】\n" + "\n".join(guidance_lines))
+
         if staged_images:
             img_lines = "\n".join(f"- {path}" for path in staged_images)
             parts.append(
@@ -1060,6 +1113,7 @@ class AgyCliClient:
         long_clear_generation: tuple[int, int, int] | None = None,
         generation_is_current: Callable[[], bool] | None = None,
         memory_session_key: str = "",
+        dialogue_guidance: str = "",
     ) -> str:
         runtime_budget = stream_budget
         is_probe = self._acquire_circuit_slot() if runtime_budget is None else False
@@ -1144,6 +1198,7 @@ class AgyCliClient:
                         staged_images=staged_images,
                         handoff_summary=active_handoff if is_fresh else "",
                         preserve_history=runtime_budget is not None,
+                        dialogue_guidance=dialogue_guidance,
                     )
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
                     turn_deadline = self._clock() + timeout_sec
@@ -1343,32 +1398,51 @@ class AgyCliClient:
         if not clean_prompt:
             raise AgyError("Prompt is empty.")
         valid_cats = [c.strip().lower() for c in (sticker_categories or ()) if c.strip()]
+        history_tuple = tuple(history or ())
+        decision, _, guidance = self._plan_dialogue(
+            account_id=account_id, chat_key=chat_key, message=clean_prompt,
+            history=history_tuple, sticker_categories=valid_cats,
+            memory_injected=bool(long_memory_block),
+        )
         system_prompt = build_spoken_system_prompt(
             self._config.max_reply_chars,
             persona=persona,
             sticker_categories=valid_cats or None,
+            persona_anchor=PERSONA_CONSISTENCY_RULES if guidance else "",
         )
         raw = await self._execute_session_turn(
             account_id=account_id,
             chat_key=chat_key,
             system_prompt=system_prompt,
             user_prompt=clean_prompt,
-            history=list(history or ()),
+            history=list(history_tuple),
             persona=persona or self._config.bot_persona,
             long_memory_block=long_memory_block,
             images=images,
             model_override=model_override,
             memory_session_key=memory_session_key,
             generation_is_current=generation_is_current,
+            dialogue_guidance=guidance,
         )
         stripped, chosen = extract_sticker_tag(raw, allowed_categories=valid_cats)
-        cleaned = sanitize_spoken_text(stripped, self._config.max_reply_chars)
+        preserve_structure = bool(guidance) and decision.intent.is_serious
+        cleaned = sanitize_spoken_text(
+            stripped, self._config.max_reply_chars, preserve_structure=preserve_structure,
+        )
         if not cleaned:
             if chosen and valid_cats:
+                self._dialogue_engine.record_reply(
+                    account_id, chat_key, "", user_message=clean_prompt, sticker_category=chosen,
+                )
                 return "", chosen
-            cleaned = sanitize_spoken_text(raw, self._config.max_reply_chars)
+            cleaned = sanitize_spoken_text(
+                raw, self._config.max_reply_chars, preserve_structure=preserve_structure,
+            )
         if not cleaned:
             raise AgyError("Antigravity CLI returned an empty reply.")
+        self._dialogue_engine.record_reply(
+            account_id, chat_key, cleaned, user_message=clean_prompt, sticker_category=chosen,
+        )
         return cleaned, chosen
 
     async def generate_bilingual_ja_reply(
@@ -1390,38 +1464,59 @@ class AgyCliClient:
         if not clean_prompt:
             raise AgyError("Prompt is empty.")
         valid_emos = [e.strip().lower() for e in (voice_emotions or ()) if e.strip()]
+        history_tuple = tuple(history or ())
+        decision, _, guidance = self._plan_dialogue(
+            account_id=account_id, chat_key=chat_key, message=clean_prompt,
+            history=history_tuple, memory_injected=bool(long_memory_block),
+        )
         system_prompt = build_bilingual_ja_system_prompt(
             self._config.max_reply_chars,
             persona=persona,
             voice_emotions=valid_emos if len(valid_emos) > 1 else None,
+            persona_anchor=PERSONA_CONSISTENCY_RULES if guidance else "",
         )
         raw = await self._execute_session_turn(
             account_id=account_id,
             chat_key=chat_key,
             system_prompt=system_prompt,
             user_prompt=clean_prompt,
-            history=list(history or ()),
+            history=list(history_tuple),
             persona=persona or self._config.bot_persona,
             long_memory_block=long_memory_block,
             images=images,
             model_override=model_override,
             memory_session_key=memory_session_key,
             generation_is_current=generation_is_current,
+            dialogue_guidance=guidance,
         )
+        preserve_structure = bool(guidance) and decision.intent.is_serious
         parsed = _parse_bilingual_json(raw)
         if parsed is not None:
             zh_raw, ja_raw, emo = parsed
-            zh = sanitize_spoken_text(zh_raw, self._config.max_reply_chars)
+            zh = sanitize_spoken_text(
+                zh_raw, self._config.max_reply_chars, preserve_structure=preserve_structure,
+            )
             ja = sanitize_spoken_text(ja_raw, self._config.max_reply_chars)
             valid_emo = emo if (emo and emo in valid_emos) else None
             if zh and ja and _contains_japanese_kana(ja):
+                self._dialogue_engine.record_reply(
+                    account_id, chat_key, zh, user_message=clean_prompt,
+                )
                 return BilingualReply(text=zh, voice_text=ja, emotion=valid_emo)
             if zh:
+                self._dialogue_engine.record_reply(
+                    account_id, chat_key, zh, user_message=clean_prompt,
+                )
                 return BilingualReply(text=zh, voice_text=zh, emotion=valid_emo)
 
-        fallback_text = sanitize_spoken_text(raw, self._config.max_reply_chars)
+        fallback_text = sanitize_spoken_text(
+            raw, self._config.max_reply_chars, preserve_structure=preserve_structure,
+        )
         if not fallback_text:
             raise AgyError("Antigravity CLI returned an empty bilingual reply.")
+        self._dialogue_engine.record_reply(
+            account_id, chat_key, fallback_text, user_message=clean_prompt,
+        )
         return BilingualReply(text=fallback_text, voice_text=fallback_text, emotion=None)
 
 

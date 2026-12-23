@@ -18,7 +18,85 @@ from .long_memory import LongTermMemoryStore
 from ._llm_context import ContextBuilder
 from ._llm_cache import PromptCacheHelper
 from ._memory_intelligence import should_recall_memory
+from ._persona_engine import classify_dialogue_intent
 from .models import CommandTask, ImageAttachment
+
+_SERIOUS_NO_STICKER_INTENTS = frozenset({
+    "serious_question",
+    "study_tech",
+    "farewell",
+    "emotional_venting",
+})
+_DIALOGUE_TO_VOICE_EMOTION: dict[str, tuple[str, ...]] = {
+    "caring": ("soft", "normal"),
+    "surprised": ("surprised", "normal"),
+    "serious": ("stern", "normal"),
+    "happy": ("happy", "normal"),
+    "curious": ("normal", "surprised"),
+    "calm": ("normal",),
+}
+
+
+def _filter_stickers_for_context(
+    categories: Sequence[str],
+    *,
+    intent_name: str,
+    is_serious: bool,
+    frequency: str,
+    mode: str,
+    last_category: str = "",
+) -> list[str]:
+    if frequency == "off":
+        return []
+    cats = [c for c in categories if c]
+    if not cats:
+        return []
+    if mode != "raw":
+        if is_serious or intent_name in _SERIOUS_NO_STICKER_INTENTS:
+            return []
+        if intent_name == "seeking_comfort":
+            return [c for c in cats if c.lower() == "comfort"]
+        if last_category and len(cats) > 1:
+            filtered = [c for c in cats if c.lower() != last_category.lower()]
+            if filtered:
+                return filtered
+    return cats
+
+
+def _align_voice_emotion(
+    dialogue_emotion: str,
+    intent_name: str,
+    reply_text: str,
+    available: Sequence[str],
+    infer_fn: Callable[[str, Sequence[str]], str],
+) -> str | None:
+    if not available:
+        return None
+    avail_map = {e.strip().lower(): e.strip().lower() for e in available if e and e.strip()}
+    if not avail_map:
+        return None
+    inferred = infer_fn(reply_text, available)
+    if inferred and inferred != "normal" and inferred in avail_map:
+        return inferred
+    if intent_name in {"seeking_comfort", "emotional_venting"} and "soft" in avail_map:
+        return "soft"
+    for candidate in _DIALOGUE_TO_VOICE_EMOTION.get(dialogue_emotion, ()):
+        if candidate in avail_map:
+            return candidate
+    return inferred or next(iter(avail_map.values()))
+
+
+def _is_aligned_ja_voice(reply_text: str, voice_text: str) -> bool:
+    clean_ja = (voice_text or "").strip()
+    if len(clean_ja) < 2 or not _contains_japanese_kana(clean_ja):
+        return False
+    clean_zh = (reply_text or "").strip()
+    if len(clean_zh) >= 12:
+        if len(clean_ja) < max(3, len(clean_zh) // 6):
+            return False
+        if len(clean_ja) > max(180, len(clean_zh) * 6):
+            return False
+    return True
 
 if TYPE_CHECKING:
     from .worker import BridgeWorker
@@ -38,6 +116,9 @@ class _PreparedReply:
     used_agy: bool = False
     memory_is_current: Callable[[], bool] | None = None
     memory_derived_reply: bool = False
+    preserve_structure: bool = False
+    dialogue_intent: str = ""
+    dialogue_emotion: str = ""
 
 
 def _cancelled_reply(reason: str) -> _PreparedReply:
@@ -208,7 +289,26 @@ async def prepare_reply(
         if (send_voice and hasattr(worker._tts, "available_emotions"))
         else []
     )
-    avail_stickers: list[str] = (
+    dialogue_policy = (
+        worker._settings.get_dialogue_policy()
+        if hasattr(worker._settings, "get_dialogue_policy")
+        else {"mode": "natural", "conciseness": "balanced", "sticker_frequency": "normal"}
+    )
+    dialogue_intent = (
+        classify_dialogue_intent(
+            task.argument,
+            (),
+            conciseness=dialogue_policy.get("conciseness", "balanced"),
+        )
+        if is_llm_turn
+        else None
+    )
+    dialogue_emotion = "calm"
+    preserve_structure = False
+    last_sticker_cat = getattr(worker, "_sticker_last_category", {}).get(
+        (task.account_id, task.chat_key), ""
+    )
+    raw_stickers: list[str] = (
         worker._stickers.available_categories()
         if (
             is_llm_turn
@@ -217,6 +317,18 @@ async def prepare_reply(
             and worker._can_send_sticker_now(task)
             and worker._stickers is not None
         )
+        else []
+    )
+    avail_stickers: list[str] = (
+        _filter_stickers_for_context(
+            raw_stickers,
+            intent_name=dialogue_intent.intent if dialogue_intent is not None else "casual_chat",
+            is_serious=bool(dialogue_intent.is_serious) if dialogue_intent is not None else False,
+            frequency=str(dialogue_policy.get("sticker_frequency", "normal")),
+            mode=str(dialogue_policy.get("mode", "natural")),
+            last_category=last_sticker_cat,
+        )
+        if raw_stickers
         else []
     )
 
@@ -387,17 +499,49 @@ async def prepare_reply(
         except (sqlite3.Error, OSError):
             return _cancelled_reply("bridge_source_unavailable")
         recent_context = "\n".join(item.content for item in history[-4:] if item.role == "user")
+        dialogue_intent = classify_dialogue_intent(
+            task.argument,
+            history,
+            conciseness=dialogue_policy.get("conciseness", "balanced"),
+        )
+        preserve_structure = (
+            dialogue_policy.get("mode", "natural") != "raw" and dialogue_intent.is_serious
+        )
+        if raw_stickers:
+            avail_stickers = _filter_stickers_for_context(
+                raw_stickers,
+                intent_name=dialogue_intent.intent,
+                is_serious=dialogue_intent.is_serious,
+                frequency=str(dialogue_policy.get("sticker_frequency", "normal")),
+                mode=str(dialogue_policy.get("mode", "natural")),
+                last_category=last_sticker_cat,
+            )
+        if runtime is not None and hasattr(runtime, "dialogue_engine"):
+            dialogue_emotion = runtime.dialogue_engine.emotion_store.get(
+                task.account_id, task.chat_key
+            )
         if use_long_memory and worker._long_memory is not None:
             def recall_sync():
                 store = worker._long_memory
+                recall_kwargs: dict[str, object] = {
+                    "limit": worker._config.long_memory_recall_limit,
+                    "subject_id": task.sender_id,
+                    "persona_key": active_persona_hash,
+                    "recent_context": recent_context,
+                    "apply_topic_gate": True,
+                }
+                if _accepts_keyword(store.recall_facts, "topic_shift"):
+                    recall_kwargs["topic_shift"] = dialogue_intent.topic_shift
                 recalled = store.recall_facts(
                     task.account_id, task.chat_key, task.argument,
-                    limit=worker._config.long_memory_recall_limit,
-                    subject_id=task.sender_id, persona_key=active_persona_hash,
-                    recent_context=recent_context, apply_topic_gate=True,
+                    **recall_kwargs,
                 )
                 highlights = ()
-                if bridge_states and should_recall_memory(task.argument, recent_context=recent_context):
+                if bridge_states and should_recall_memory(
+                    task.argument,
+                    recent_context=recent_context,
+                    topic_shift=dialogue_intent.topic_shift,
+                ):
                     highlights = store.recall_group_highlights_for_owner(
                         task.account_id, task.argument, limit=2,
                         allowed_group_ids=[key[6:] for key in bridge_states],
@@ -504,12 +648,23 @@ async def prepare_reply(
                 return _cancelled_reply("memory_cleared")
             reply_text, voice_text, chosen_sticker = result.text, result.voice_text, result.sticker
             answered_by_agy = result.provider == "agy"
-            if tts_lang == "all_ja" and not _contains_japanese_kana(voice_text):
+            if runtime is not None and hasattr(runtime, "dialogue_engine"):
+                dialogue_emotion = runtime.dialogue_engine.emotion_store.get(
+                    task.account_id, task.chat_key
+                )
+            if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
+                voice_text = reply_text
                 tts_lang = None
             if result.emotion:
                 voice_emotion = result.emotion
             elif send_voice and not voice_emotion and avail_emotions:
-                voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                voice_emotion = _align_voice_emotion(
+                    dialogue_emotion,
+                    dialogue_intent.intent if dialogue_intent else "casual_chat",
+                    reply_text,
+                    avail_emotions,
+                    infer_voice_emotion,
+                )
         elif use_agy and worker._agy is not None:
             method = worker._agy.generate_bilingual_ja_reply if use_ja_voice else worker._agy.generate_reply_with_sticker
             isolation = {}
@@ -531,12 +686,19 @@ async def prepare_reply(
                     )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
-                    if tts_lang == "all_ja" and voice_text == reply_text and not _contains_japanese_kana(voice_text):
+                    if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
+                        voice_text = reply_text
                         tts_lang = None
                     if bilingual.emotion:
                         voice_emotion = bilingual.emotion
                     elif avail_emotions:
-                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                        voice_emotion = _align_voice_emotion(
+                            dialogue_emotion,
+                            dialogue_intent.intent if dialogue_intent else "casual_chat",
+                            reply_text,
+                            avail_emotions,
+                            infer_voice_emotion,
+                        )
                 else:
                     reply_text, chosen_sticker = await worker._agy.generate_reply_with_sticker(
                         llm_prompt,
@@ -591,10 +753,19 @@ async def prepare_reply(
                     )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
+                    if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
+                        voice_text = reply_text
+                        tts_lang = None
                     if bilingual.emotion:
                         voice_emotion = bilingual.emotion
                     elif avail_emotions:
-                        voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
+                        voice_emotion = _align_voice_emotion(
+                            dialogue_emotion,
+                            dialogue_intent.intent if dialogue_intent else "casual_chat",
+                            reply_text,
+                            avail_emotions,
+                            infer_voice_emotion,
+                        )
                 elif (avail_stickers or cloud_vision_images) and hasattr(
                     worker._llm, "generate_reply_with_sticker"
                 ):
@@ -643,6 +814,9 @@ async def prepare_reply(
         used_agy=answered_by_agy or (runtime is not None and use_agy),
         memory_is_current=memory_is_current,
         memory_derived_reply=memory_derived_reply,
+        preserve_structure=preserve_structure,
+        dialogue_intent=dialogue_intent.intent if dialogue_intent is not None else "",
+        dialogue_emotion=dialogue_emotion,
     )
 
 

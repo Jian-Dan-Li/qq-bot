@@ -15,6 +15,11 @@ from ._llm_budget import validate_retention_days
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
 from ._image_gen import VALID_IMAGE_GEN_SCOPES
 from ._media_temp import merge_temp_policy, temp_policy_defaults, validate_temp_policy
+from ._persona_engine import (
+    dialogue_policy_defaults,
+    merge_dialogue_policy,
+    validate_dialogue_policy,
+)
 from ._voice_policy import merge_voice_policy, validate_voice_policy, voice_policy_defaults
 from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig, validate_memory_backup_policy
 from .models import ReplyMode, VoiceLanguage
@@ -233,6 +238,7 @@ class AccountSettingsStore:
         self._tts_tuning: dict[str, Any] = {}
         self._voice_policy: dict[str, Any] = {}
         self._temp_policy: dict[str, Any] = {}
+        self._dialogue_policy: dict[str, Any] = {}
         self._persona_presets: dict[str, str] = {}
         self._default_persona: str = default_persona
         self._default_voice_prob: float = default_voice_prob
@@ -265,6 +271,7 @@ class AccountSettingsStore:
             self._memory_backup_policy = {}
             self._voice_policy = {}
             self._temp_policy = {}
+            self._dialogue_policy = {}
             self._llm_policy = {}
             self._llm_policy_revision = 0
             # Keep write protection until a complete, clean load succeeds.
@@ -306,6 +313,11 @@ class AccountSettingsStore:
                 self._temp_policy = validate_temp_policy(raw.get("temp_policy", {}))
             except (ValueError, OverflowError, RecursionError):
                 logger.warning("Invalid temp policy; blocking settings writes until recovery.")
+                healthy = False
+            try:
+                self._dialogue_policy = validate_dialogue_policy(raw.get("dialogue_policy", {}))
+            except ValueError:
+                logger.warning("Invalid dialogue policy; blocking settings writes until recovery.")
                 healthy = False
             if "memory_backup_policy" in raw:
                 policy = raw["memory_backup_policy"]
@@ -782,6 +794,31 @@ class AccountSettingsStore:
             self._voice_policy = candidate
             return self.get_voice_policy()
 
+    def get_dialogue_policy(self) -> dict[str, Any]:
+        with self._lock:
+            return merge_dialogue_policy(dialogue_policy_defaults(), self._dialogue_policy)
+
+    def set_dialogue_policy(self, patch: Any = None, *, reset: bool = False) -> dict[str, Any]:
+        reset_requested = reset or patch is None or patch == "reset"
+        if isinstance(patch, dict) and (not patch or patch == {"reset": True}):
+            reset_requested = True
+        if reset_requested:
+            with self._lock:
+                self._ensure_loaded_locked()
+                self._write_atomic(self._build_payload(dialogue_policy={}))
+                self._dialogue_policy = {}
+                return self.get_dialogue_policy()
+        validated = validate_dialogue_policy(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = {**self._dialogue_policy, **validated}
+            self._write_atomic(self._build_payload(dialogue_policy=candidate))
+            self._dialogue_policy = candidate
+            return self.get_dialogue_policy()
+
+    def reset_dialogue_policy(self) -> dict[str, Any]:
+        return self.set_dialogue_policy(reset=True)
+
     def get_temp_policy(self, config: BridgeConfig | None = None) -> dict[str, Any]:
         with self._lock:
             return merge_temp_policy(temp_policy_defaults(config), self._temp_policy)
@@ -946,6 +983,7 @@ class AccountSettingsStore:
         tts_tuning: dict[str, Any] | None = None,
         persona_presets: dict[str, str] | None = None,
         agy_model: str | None = None,
+        dialogue_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if occasional_voice_prob is None:
             occasional_voice_prob = self._occasional_voice_prob
@@ -958,6 +996,9 @@ class AccountSettingsStore:
         tuning = self._tts_tuning if tts_tuning is None else tts_tuning
         presets = self._persona_presets if persona_presets is None else persona_presets
         eff_agy_model = self._agy_model if agy_model is None else agy_model
+        eff_dialogue_policy = (
+            self._dialogue_policy if dialogue_policy is None else dialogue_policy
+        )
         return {
             "account_modes": self._account_modes if account_modes is None else account_modes,
             "occasional_voice_prob": round(occasional_voice_prob, 3),
@@ -972,6 +1013,7 @@ class AccountSettingsStore:
             **({"tts_tuning": tuning} if tuning else {}),
             **({"voice_policy": self._voice_policy} if self._voice_policy else {}),
             **({"temp_policy": self._temp_policy} if self._temp_policy else {}),
+            **({"dialogue_policy": eff_dialogue_policy} if eff_dialogue_policy else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
             **({"media_tools": self._media_tools} if self._media_tools else {}),

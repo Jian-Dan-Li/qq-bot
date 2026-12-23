@@ -9,6 +9,7 @@ from typing import Callable
 from ._llm_cache import PromptCacheHelper
 from ._llm_budget import estimate_tokens
 from ._memory_intelligence import analyze_utterance, classify_fact_relation, normalize_memory_text
+from ._persona_engine import MEMORY_GUIDANCE, PERSONA_CONSISTENCY_RULES
 from .models import ChatMessage
 
 
@@ -33,6 +34,7 @@ class ContextInput:
     handoff_summary: str = ""
     memory_session_key: str = ""
     injection_observer: Callable[[BuiltContext, bool], None] | None = None
+    dialogue_guidance: str = ""
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class BuiltContext:
     memory_tokens: int = 0
     memory_fingerprint: str = ""
     bridge_sources: tuple[str, ...] = ()
+    dialogue_guidance: str = ""
 
 
 class ContextBuilder:
@@ -147,7 +150,12 @@ class ContextBuilder:
         return summary
 
     def build(self, source: ContextInput, *, max_chars: int, summary_enabled=True) -> BuiltContext:
-        stable = "\n\n".join(part for part in (source.persona, source.behavior_rules) if part)
+        guidance = (source.dialogue_guidance or "").strip()
+        stable_parts = [source.persona]
+        if guidance:
+            stable_parts.append(PERSONA_CONSISTENCY_RULES)
+        stable_parts.append(source.behavior_rules)
+        stable = "\n\n".join(part for part in stable_parts if part)
         persona_hash = source.persona_hash or PromptCacheHelper.digest(source.persona)
         required = "\n\n".join(
             part for part in ("引用\n" + "\n".join(source.quotes) if source.quotes else "", source.prompt)
@@ -238,9 +246,17 @@ class ContextBuilder:
         )
         fill("群聊背景", background)
         background_section = sections.pop("\u7fa4\u804a\u80cc\u666f", "")
-        tail = "\n\n".join(part for part in (background_section, required) if part)
+        guidance_block = ""
+        if guidance:
+            guidance_lines = [guidance]
+            if memory_lines:
+                guidance_lines.append(MEMORY_GUIDANCE)
+            guidance_block = "【本轮表达指引】\n" + "\n".join(guidance_lines)
+        tail = "\n\n".join(
+            part for part in (background_section, guidance_block, required) if part
+        )
         return BuiltContext(
             stable, tail, kept_messages, persona_hash, "\n\n".join(sections.values()),
             len(memory_lines), memory_tokens, PromptCacheHelper.digest(memory_keys) if memory_keys else "",
-            tuple(sorted(bridge_sources)),
+            tuple(sorted(bridge_sources)), guidance,
         )

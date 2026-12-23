@@ -68,8 +68,12 @@ def build_spoken_system_prompt(
     max_chars: int,
     persona: str | None = None,
     sticker_categories: Sequence[str] | None = None,
+    *,
+    persona_anchor: str = "",
 ) -> str:
     base_persona = (persona or DEFAULT_PERSONA).strip()
+    anchor = (persona_anchor or "").strip()
+    header = f"{base_persona}\n\n{anchor}" if anchor else base_persona
     sticker_rule = ""
     if sticker_categories:
         cats = ", ".join(sticker_categories)
@@ -79,7 +83,7 @@ def build_spoken_system_prompt(
             "若当前只需用一个表情包就能传神接话（如纯接梗、无语、贴贴、晚安等），也可以只输出 [EMO:分类名] 不写文字。"
         )
     return (
-        f"{base_persona}\n\n"
+        f"{header}\n\n"
         "【回复要求】\n"
         "1. 像真实朋友发 QQ 消息一样自然口语化回复，结合上下文记住之前聊过的内容。\n"
         f"2. 回复简洁，通常 1 到 3 句话，总字数尽量控制在 {max_chars} 个汉字以内。\n"
@@ -93,8 +97,12 @@ def build_bilingual_ja_system_prompt(
     max_chars: int,
     persona: str | None = None,
     voice_emotions: Sequence[str] | None = None,
+    *,
+    persona_anchor: str = "",
 ) -> str:
     base_persona = (persona or DEFAULT_PERSONA).strip()
+    anchor = (persona_anchor or "").strip()
+    header = f"{base_persona}\n\n{anchor}" if anchor else base_persona
     valid_emos = [e.strip().lower() for e in (voice_emotions or ()) if e.strip()]
     if len(valid_emos) > 1:
         emo_desc = "、".join(
@@ -116,7 +124,7 @@ def build_bilingual_ja_system_prompt(
         )
         emo_rule = ""
     return (
-        f"{base_persona}\n\n"
+        f"{header}\n\n"
         "【双语回复要求】\n"
         "你需要同时生成一份中文聊天文字和一份对应的自然口语日语语音台词，严格只输出一个 JSON 对象，不要包含任何额外说明或代码块标记：\n"
         f"{json_schema}\n"
@@ -128,6 +136,14 @@ def build_bilingual_ja_system_prompt(
 
 
 _URL_PRESENT_RE = re.compile(r"https?://", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```|~~~")
+_FORMULA_RE = re.compile(
+    r"(?:\$\$?[^$\n]{1,160}\$\$?)"
+    r"|(?:\\\(|\\\[|\\begin\{|\\end\{)"
+    r"|(?:\\(?:frac|sqrt|sum|int|prod|lim|alpha|beta|gamma|delta|theta|lambda|sigma|omega|times|cdot|leq|geq|neq|infty|partial)\b)"
+    r"|(?:\b[A-Za-z]\s*[\^_]\s*(?:\{|[A-Za-z0-9]))",
+    re.IGNORECASE,
+)
 _SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n…]+(?:[。！？!?…]+[”’\"」』）)]*)?")
 _MAX_BUBBLE_INPUT_CHARS = 2000
 
@@ -153,15 +169,31 @@ def split_natural_bubbles(
     max_parts: int = 3,
     min_total_chars: int = 24,
     min_part_chars: int = 6,
+    preference: str = "auto",
+    preserve_structure: bool = False,
 ) -> list[str]:
     """Split a natural chat reply into 1..max_parts conversational bubbles safely."""
     cleaned = (text or "").strip()
     if not cleaned:
         return []
-    cap = max(1, min(4, int(max_parts)))
-    if cap == 1 or len(cleaned) < min_total_chars or len(cleaned) > _MAX_BUBBLE_INPUT_CHARS:
+    pref = preference if isinstance(preference, str) and preference in {
+        "auto", "single", "conversational",
+    } else "auto"
+    if pref == "single" or preserve_structure:
         return [cleaned]
-    if _URL_PRESENT_RE.search(cleaned) or _has_numbered_list_line(cleaned):
+    cap = max(1, min(4, int(max_parts)))
+    if cap == 1:
+        return [cleaned]
+    effective_min_total = min_total_chars if pref == "auto" else min(min_total_chars, 10)
+    effective_min_part = min_part_chars if pref == "auto" else min(min_part_chars, 4)
+    if len(cleaned) < effective_min_total or len(cleaned) > _MAX_BUBBLE_INPUT_CHARS:
+        return [cleaned]
+    if (
+        _URL_PRESENT_RE.search(cleaned)
+        or _CODE_FENCE_RE.search(cleaned)
+        or _FORMULA_RE.search(cleaned)
+        or _has_numbered_list_line(cleaned)
+    ):
         return [cleaned]
 
     raw_sentences: list[str] = []
@@ -184,7 +216,7 @@ def split_natural_bubbles(
         if not merged:
             merged.append(seg)
             continue
-        if len(seg) < min_part_chars or len(merged[-1]) < min_part_chars:
+        if len(seg) < effective_min_part or len(merged[-1]) < effective_min_part:
             sep = "" if (merged[-1][-1] in "。！？!?…，、；：,;:~～") else " "
             merged[-1] = f"{merged[-1]}{sep}{seg}"
         else:
@@ -210,17 +242,63 @@ def split_natural_bubbles(
     return [part for part in merged if part.strip()] or [cleaned]
 
 
-def sanitize_spoken_text(raw: str, max_chars: int) -> str:
-    text = raw.strip()
-    text = re.sub(r"```[\s\S]*?```", "", text)
-    text = re.sub(r"[`*_#>~]", "", text)
-    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    # Strip stage-direction brackets like (叹气) / （微笑） / [摸头]
-    text = re.sub(r"[（(\[][^）)\]]{1,20}[）)\]]", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    hard_limit = max(max_chars * 2, max_chars + 40)
+def sanitize_spoken_text(raw: str, max_chars: int, *, preserve_structure: bool = False) -> str:
+    if not preserve_structure:
+        text = raw.strip()
+        text = re.sub(r"```[\s\S]*?```", "", text)
+        text = re.sub(r"[`*_#>~]", "", text)
+        text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+        # Strip stage-direction brackets like (叹气) / （微笑） / [摸头]
+        text = re.sub(r"[（(\[][^）)\]]{1,20}[）)\]]", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        hard_limit = max(max_chars * 2, max_chars + 40)
+        if len(text) > hard_limit:
+            text = text[:hard_limit].rstrip("，、；：,;: ") + "。"
+        return text
+
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return ""
+    lines: list[str] = []
+    in_code = False
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_code = not in_code
+            continue
+        if in_code:
+            lines.append(line)
+            continue
+        cleaned_line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
+        cleaned_line = cleaned_line.replace("`", "")
+        cleaned_line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1", cleaned_line)
+        # Strip Markdown bold markers without touching Python exponents like 2**3.
+        cleaned_line = re.sub(r"(?<!\d)\*\*(?!\d)", "", cleaned_line)
+        # Strip only clearly Chinese stage directions; keep formulas like (x+1) and [1].
+        cleaned_line = re.sub(r"[（(][\u4e00-\u9fff][^）)]{0,19}[）)]", "", cleaned_line)
+        lines.append(cleaned_line.rstrip())
+
+    result: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if line.strip():
+            blank_run = 0
+            result.append(line)
+        else:
+            blank_run += 1
+            if blank_run <= 1 and result:
+                result.append("")
+    while result and not result[-1].strip():
+        result.pop()
+    text = "\n".join(result).strip()
+    hard_limit = max(max_chars * 4, max_chars + 200)
     if len(text) > hard_limit:
-        text = text[:hard_limit].rstrip("，、；：,;: ") + "。"
+        cut = text[:max(1, hard_limit - 1)]
+        newline = cut.rfind("\n")
+        if newline >= hard_limit // 2:
+            cut = cut[:newline]
+        text = cut.rstrip("，、；：,;: \n") + "…"
     return text
 
 

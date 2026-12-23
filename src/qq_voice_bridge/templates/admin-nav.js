@@ -14,6 +14,20 @@ let activeRailLink = railLinks.find(link => link.classList?.contains?.("active")
 let railClickTimer = null;
 let railScrollRaf = null;
 
+function syncRailNavAffordance() {
+  if (!railNav) return;
+  const sw = typeof railNav.scrollWidth === "number" ? railNav.scrollWidth : 0;
+  const cw = typeof railNav.clientWidth === "number" ? railNav.clientWidth : 0;
+  const sl = typeof railNav.scrollLeft === "number" ? railNav.scrollLeft : 0;
+  const canScroll = sw > cw + 2;
+  const hasLeft = canScroll && sl > 2;
+  const hasRight = canScroll && (sl + cw) < (sw - 2);
+  railNav.classList?.toggle?.("can-scroll-left", hasLeft);
+  railNav.classList?.toggle?.("can-scroll-right", hasRight);
+  railNav.setAttribute?.("data-scroll-left", hasLeft ? "true" : "false");
+  railNav.setAttribute?.("data-scroll-right", hasRight ? "true" : "false");
+}
+
 function setActiveRailLink(targetLink, { scrollNav = true, behavior = "smooth" } = {}) {
   if (!targetLink) return;
   const changed = activeRailLink !== targetLink;
@@ -32,6 +46,7 @@ function setActiveRailLink(targetLink, { scrollNav = true, behavior = "smooth" }
       railNav.scrollLeft = left;
     }
   }
+  syncRailNavAffordance();
 }
 
 function getRailTriggerOffset() {
@@ -73,9 +88,11 @@ function scheduleRailScrollSync() {
     railScrollRaf = window.requestAnimationFrame(() => {
       railScrollRaf = null;
       syncActiveRailFromScroll();
+      syncRailNavAffordance();
     });
   } else {
     syncActiveRailFromScroll();
+    syncRailNavAffordance();
   }
 }
 
@@ -98,4 +115,8 @@ if (railItems.length) {
   if (workspace && window.ResizeObserver) {
     new window.ResizeObserver(scheduleRailScrollSync).observe(workspace);
   }
+}
+if (railNav && typeof railNav.addEventListener === "function") {
+  railNav.addEventListener("scroll", syncRailNavAffordance, { passive: true });
+  syncRailNavAffordance();
 }

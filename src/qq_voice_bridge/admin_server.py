@@ -51,6 +51,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-stickers.js": ("text/javascript", "admin-stickers.js"),
     "/assets/admin-llm.js": ("text/javascript", "admin-llm.js"),
     "/assets/admin-voice.js": ("text/javascript", "admin-voice.js"),
+    "/assets/admin-dialogue.js": ("text/javascript", "admin-dialogue.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
@@ -220,6 +221,9 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_post("/api/group-digest/trigger", self._handle_digest_trigger)
         app.router.add_post("/api/persona", self._handle_set_persona)
         app.router.add_post("/api/persona-presets", self._handle_persona_presets)
+        app.router.add_get("/api/dialogue/policy", self._handle_dialogue_policy)
+        app.router.add_post("/api/dialogue/policy", self._handle_dialogue_policy)
+        app.router.add_get("/api/dialogue/decisions", self._handle_dialogue_decisions)
         app.router.add_post("/api/tts/tuning", self._handle_tts_tuning)
         app.router.add_post("/api/tts/preview", self._handle_tts_preview)
         app.router.add_get("/api/voice-media/status", self._handle_voice_media_status)

@@ -28,6 +28,7 @@ from ._message_content import (
     MessageCacheKey,
     _extract_sender_id,
     _extract_sender_name,
+    _format_group_speaker_tag,
     detect_voice_intent,
     extract_message_content,
     extract_message_parts,
@@ -51,6 +52,20 @@ def _event_chat_key(event: dict[str, Any]) -> str | None:
     if message_type == "private":
         return f"private:{_extract_sender_id(event)}"
     return None
+
+
+def _attribute_group_quoted_context(
+    quoted_context: str, *, sender_id: str, quoted_sender_id: str, is_reply_to_bot: bool,
+) -> str:
+    """Name the current speaker and quoted speaker so quotes are never misattributed."""
+    if not quoted_context.startswith("（对方引用了"):
+        return quoted_context
+    current_tag = _format_group_speaker_tag(sender_id)
+    updated = quoted_context.replace("（对方引用了", f"（[{current_tag}] 引用了", 1)
+    if not is_reply_to_bot and not quoted_sender_id:
+        updated = updated.replace("之前的消息", "某位群友的消息", 1)
+        updated = updated.replace(" 之前的 一张图片", " 某位群友的 一张图片", 1)
+    return updated
 
 
 class MessageDeduplicator:
@@ -345,6 +360,13 @@ class MessageHandler:
                     )
             except TimeoutError:
                 logger.warning("Quote lookup exceeded shared event budget for %s:%s.", chat_type, target_id)
+        if quoted_context and chat_type == "group":
+            quoted_context = _attribute_group_quoted_context(
+                quoted_context,
+                sender_id=sender_id,
+                quoted_sender_id=quoted_sender_id,
+                is_reply_to_bot=is_reply_to_bot,
+            )
         is_direct_for_forward = (
             chat_type == "private"
             or account_id in mentions
@@ -488,6 +510,7 @@ class MessageHandler:
             combined_images=combined_images,
             now=now,
             policy=policy,
+            quoted_sender_id=quoted_sender_id,
         )
 
     def _check_group_cooldown(

@@ -268,6 +268,7 @@ class WorkerDelivery:
         stage: str,
         extra_detail: str = "",
         allow_split: bool = False,
+        preserve_structure: bool = False,
     ) -> bool:
         ok, _ = await self._deliver_text_bubbles_with_text(
             task,
@@ -278,6 +279,7 @@ class WorkerDelivery:
             stage=stage,
             extra_detail=extra_detail,
             allow_split=allow_split,
+            preserve_structure=preserve_structure,
         )
         return ok
 
@@ -292,12 +294,25 @@ class WorkerDelivery:
         stage: str,
         extra_detail: str = "",
         allow_split: bool = False,
+        preserve_structure: bool = False,
     ) -> tuple[bool, str]:
+        dialogue_policy = (
+            self._settings.get_dialogue_policy()
+            if hasattr(self._settings, "get_dialogue_policy")
+            else {"mode": "natural", "multi_bubble_preference": "auto"}
+        )
+        bubble_pref = (
+            str(dialogue_policy.get("multi_bubble_preference", "auto"))
+            if dialogue_policy.get("mode", "natural") != "raw"
+            else "auto"
+        )
         if (
             not allow_split
             or stage != "send_text"
             or task.command not in {"chat", "ask"}
             or not self._settings.get_multi_bubble_enabled()
+            or bubble_pref == "single"
+            or preserve_structure
         ):
             ok = await self._deliver_text(
                 task,
@@ -313,6 +328,8 @@ class WorkerDelivery:
         bubbles = split_natural_bubbles(
             text,
             max_parts=self._config.multi_bubble_max_parts,
+            preference=bubble_pref,
+            preserve_structure=preserve_structure,
         )
         if len(bubbles) <= 1:
             ok = await self._deliver_text(
@@ -337,7 +354,7 @@ class WorkerDelivery:
 
         sent_bubbles: list[str] = []
         total_chars = 0
-        delay_sec = max(0.0, float(self._config.multi_bubble_delay_sec))
+        delay_sec = min(2.0, max(0.0, float(self._config.multi_bubble_delay_sec)))
         for idx, bubble in enumerate(bubbles):
             if idx > 0 and delay_sec > 0.0:
                 await asyncio.sleep(delay_sec)
@@ -433,13 +450,30 @@ class WorkerDelivery:
     ) -> bool:
         if not self._can_send_sticker_now(task):
             return False
+        dialogue_policy = (
+            self._settings.get_dialogue_policy()
+            if hasattr(self._settings, "get_dialogue_policy")
+            else {"sticker_frequency": "normal"}
+        )
+        freq = str(dialogue_policy.get("sticker_frequency", "normal"))
+        if freq == "off" and not force_prob:
+            return False
         if not force_prob:
-            prob = self._settings.get_sticker_prob()
+            scale = {"low": 0.5, "normal": 1.0, "high": 1.5}.get(freq, 1.0)
+            prob = min(1.0, max(0.0, self._settings.get_sticker_prob() * scale))
             if prob <= 0.0 or self._random() >= prob:
                 return False
         assert self._stickers is not None
+        scope = (task.account_id, task.chat_key)
+        last_cat_map = getattr(self, "_sticker_last_category", None)
+        last_cat = last_cat_map.get(scope, "") if isinstance(last_cat_map, dict) else ""
+        effective_categories = tuple(categories)
+        if last_cat and len(effective_categories) > 1:
+            non_repeat = tuple(c for c in effective_categories if c.lower() != last_cat.lower())
+            if non_repeat:
+                effective_categories = non_repeat
         picked = self._stickers.pick_from_any(
-            categories, task.chat_key, random_fn=self._random
+            effective_categories, task.chat_key, random_fn=self._random
         )
         if picked is None:
             return False
@@ -469,6 +503,20 @@ class WorkerDelivery:
         self._sticker_last_sent[cd_key] = self._delivery_clock()
         if len(self._sticker_last_sent) > 512:
             self._sticker_last_sent.pop(next(iter(self._sticker_last_sent)), None)
+        if isinstance(last_cat_map, dict):
+            last_cat_map[scope] = chosen_cat
+            if hasattr(last_cat_map, "move_to_end"):
+                last_cat_map.move_to_end(scope)
+            while len(last_cat_map) > 512:
+                last_cat_map.pop(next(iter(last_cat_map)), None)
+        runtime = getattr(self, "_llm_runtime", None)
+        if runtime is not None and hasattr(runtime, "dialogue_engine"):
+            runtime.dialogue_engine.record_reply(
+                task.account_id,
+                task.chat_key,
+                "",
+                sticker_category=chosen_cat,
+            )
         self._record_log(
             task,
             mode=mode,

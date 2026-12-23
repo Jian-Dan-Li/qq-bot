@@ -48,6 +48,19 @@ function respondDashboard(requests) {
     backups: [{ name: "snapshot.db", created_at: "2026-12-01T08:00:00Z", size_bytes: 2048, verified: true }],
     policy: { keep_count: 2, max_age_days: 30 }, safety_note: "代码版本回滚不恢复用户数据",
   }) });
+  if (requests[0]?.url === "/api/dialogue/policy") {
+    const dlgPol = requests.shift();
+    dlgPol.resolve({ ok: true, status: 200, json: async () => ({
+      dialogue_policy: {
+        mode: "natural", conciseness: "balanced", emotion_enabled: true,
+        emotion_intensity: "normal", multi_bubble_preference: "auto", sticker_frequency: "normal",
+      },
+    }) });
+  }
+  if (requests[0]?.url === "/api/dialogue/decisions") {
+    const dlgDec = requests.shift();
+    dlgDec.resolve({ ok: true, status: 200, json: async () => ({ decisions: [] }) });
+  }
   return status;
 }
 
@@ -1457,6 +1470,116 @@ async function testPhase4MediaToolsAndGroupPolicies() {
   assert.equal(getNode("mediaToolsMsg").textContent, "");
 }
 
+async function testPhase5DialoguePolicyAndRailAffordance() {
+  const requests = [];
+  class Element {
+    constructor() {
+      this.value = "";
+      this.checked = false;
+      this.disabled = false;
+      this.textContent = "";
+      this.children = [];
+      this.attrs = {};
+      this.classSet = new Set();
+      this.classList = {
+        add: c => this.classSet.add(c),
+        remove: c => this.classSet.delete(c),
+        toggle: (c, force) => (force === undefined ? (this.classSet.has(c) ? this.classSet.delete(c) : this.classSet.add(c)) : (force ? this.classSet.add(c) : this.classSet.delete(c))),
+        contains: c => this.classSet.has(c),
+      };
+      this.listeners = {};
+    }
+    get firstChild() { return this.children[0]; }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    addEventListener(type, fn) { this.listeners[type] = fn; }
+  }
+  const nodes = new Map();
+  const getNode = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  const railNav = new Element();
+  railNav.scrollWidth = 520;
+  railNav.clientWidth = 280;
+  railNav.scrollLeft = 40;
+  const localStorage = storage("token-p5");
+  const sessionStorage = storage("");
+  const context = vm.createContext({
+    AbortController, DOMException, Headers, Node: Element, Date,
+    URL: { createObjectURL: () => "blob:1", revokeObjectURL: () => {} },
+    document: {
+      getElementById: getNode,
+      querySelectorAll: () => [],
+      querySelector: sel => (sel === ".rail-nav" ? railNav : null),
+      createElement: () => new Element(),
+    },
+    window: {
+      localStorage, sessionStorage, confirm: () => true,
+      addEventListener: () => {},
+    },
+    setInterval: () => 1, clearInterval: () => {}, setTimeout: () => {}, clearTimeout: () => {},
+    fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  loadScripts(context);
+  const run = code => vm.runInContext(code, context);
+  assert.equal(railNav.attrs["data-scroll-left"], "true");
+  assert.equal(railNav.attrs["data-scroll-right"], "true");
+
+  // Authenticate and load dialogue policy + sanitized decisions
+  requests.length = 0;
+  run("authenticated = true;");
+  const loading = run("refreshDialoguePanel(true)");
+  const polReq = requests.shift();
+  const decReq = requests.shift();
+  assert.equal(polReq.url, "/api/dialogue/policy");
+  assert.equal(decReq.url, "/api/dialogue/decisions");
+  polReq.resolve({
+    ok: true, status: 200,
+    json: async () => ({
+      dialogue_policy: {
+        mode: "natural", conciseness: "concise", emotion_enabled: true,
+        emotion_intensity: "subtle", multi_bubble_preference: "single", sticker_frequency: "low",
+      },
+    }),
+  });
+  decReq.resolve({
+    ok: true, status: 200,
+    json: async () => ({
+      decisions: [{
+        timestamp: 1734930000, chat_type: "private", mode: "natural",
+        intent: "seeking_comfort", emotion: "caring", length_tier: "medium",
+        memory_mode: "injected", bubble_plan: "single", sticker_gate: "low",
+        anti_repeat_flags: ["ending_question"],
+      }],
+    }),
+  });
+  await loading;
+  assert.equal(getNode("dialogueModeSelect").value, "natural");
+  assert.equal(getNode("dialogueConcisenessSelect").value, "concise");
+  assert.equal(getNode("dialogueDecisionsBody").children.length, 1);
+
+  // Switch to raw mode disables natural-only sub-controls and saves
+  getNode("dialogueModeSelect").value = "raw";
+  getNode("dialogueModeSelect").listeners.change();
+  assert.equal(getNode("dialogueConcisenessSelect").disabled, true);
+  const saving = getNode("dialoguePolicySaveBtn").listeners.click();
+  const saveReq = requests.shift();
+  assert.equal(saveReq.url, "/api/dialogue/policy");
+  assert.equal(JSON.parse(saveReq.options.body).dialogue_policy.mode, "raw");
+  saveReq.resolve({
+    ok: true, status: 200,
+    json: async () => ({ dialogue_policy: { mode: "raw", conciseness: "concise", emotion_enabled: true, emotion_intensity: "subtle", multi_bubble_preference: "single", sticker_frequency: "low" } }),
+  });
+  await saving;
+  assert.equal(getNode("dialogueModeBadge").textContent, "原始模式");
+
+  // Logout clears state
+  run("clearDialogueUI()");
+  assert.equal(getNode("dialogueModeBadge").textContent, "");
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
@@ -1465,6 +1588,7 @@ Promise.resolve()
   .then(() => testAgyModelHotSwitchAndCircuit())
   .then(() => testPhase3MultiBubbleAndLongMemoryCategories())
   .then(() => testPhase4MediaToolsAndGroupPolicies())
+  .then(() => testPhase5DialoguePolicyAndRailAffordance())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

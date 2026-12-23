@@ -15,10 +15,12 @@ SINGLE_VALUE_SLOTS = frozenset({"nickname", "location", "job", "birthday", "sche
 
 CHINESE_STOPWORDS = frozenset("的 了 吗 嘛 呢 啊 呀 吧 么 什么 怎么 如何 请问 是否".split())
 GENERIC_LOW_WEIGHT_TERMS = frozenset(
-    "喜欢 平时 觉得 经常 比较 一般 有点 时候 东西 今天 通常 可能 感觉 真的 好累".split()
+    "喜欢 平时 觉得 经常 比较 一般 有点 时候 东西 今天 通常 可能 感觉 真的 好累 "
+    "路上 街上 外面 里面 这边 那边 附近 刚才 刚刚 待会 等会 一会儿 等下 "
+    "之前 后来 然后 接着 随便 聊聊 说说 那个 这个 那次 这次 具体 一下".split()
 )
 _NEGATION_TERMS = frozenset("不 不再 讨厌 忌口 别 没".split())
-_TIME_TERMS = frozenset("今天 今晚 明天 昨天 这周 本周 这几天 最近 以前 现在 以后".split())
+_TIME_TERMS = frozenset("今天 今晚 明天 昨天 这周 本周 这几天 最近 以前 现在 以后 刚才 刚刚".split())
 _SUPPORTING_QUERY_TERMS = CHINESE_STOPWORDS | GENERIC_LOW_WEIGHT_TERMS | _NEGATION_TERMS | _TIME_TERMS | {
     "我", "你", "他", "她", "我们", "你们", "他们", "记得", "记不记得",
 }
@@ -27,18 +29,19 @@ _SUPPORTING_QUERY_PATTERN = re.compile("|".join(
 ))
 SYNONYM_GROUPS = (
     ("运动", "打球", "羽毛球", "篮球", "跑步", "健身"),
-    ("咖啡", "拿铁", "美式", "摩卡", "馥芮白"),
+    ("咖啡", "拿铁", "美式", "摩卡", "馥芮白", "提神饮品", "早咖"),
     ("饮品", "奶茶", "果茶", "饮料"),
-    ("猫", "猫咪", "喵星人"), ("狗", "狗狗", "汪星人"),
-    ("上班", "工作", "通勤", "加班"),
+    ("猫", "猫咪", "喵星人", "喵咪", "小猫"), ("狗", "狗狗", "汪星人"),
+    ("住在", "居住地", "住址", "定居", "落户"),
+    ("上班", "工作", "通勤", "加班", "地铁"),
     ("程序员", "开发", "写代码", "码农", "编程"),
     ("吃辣", "川菜", "火锅", "麻辣"),
     ("游戏", "打游戏", "手游", "端游"),
     ("动漫", "二次元", "追番", "看番"),
-    ("音乐", "听歌", "唱歌"),
+    ("音乐", "听歌", "唱歌", "放点歌", "放歌", "听什么歌", "歌单"),
     ("旅行", "旅游", "出游"),
     ("学习", "考研", "考试", "复习"),
-    ("睡觉", "熬夜", "早睡"),
+    ("睡觉", "熬夜", "早睡", "作息", "睡眠"),
     ("水果", "苹果", "草莓", "西瓜"),
 )
 
@@ -67,8 +70,18 @@ def query_term_weights(
     topical = set(tokenize(_SUPPORTING_QUERY_PATTERN.sub(" ", text))) - _SUPPORTING_QUERY_TERMS
     topical = {term for term in topical if len(term) > 1}
     entities = {term for group in SYNONYM_GROUPS for term in group if term in text}
+    # Longest match wins: "提神饮品" must not also expand the generic "饮品" group.
+    entities = {
+        term for term in entities
+        if not any(term != other and term in other for other in entities)
+    }
     if len(text) == 1 and text not in _SUPPORTING_QUERY_TERMS and text.isalpha():
         entities.add(text)
+    if entities:
+        topical = {
+            term for term in topical
+            if not any(term != entity and term in entity for entity in entities)
+        }
     evidence = set(tokenize(text)) | {term for term in _SUPPORTING_QUERY_TERMS if term in text}
     return topical | entities, evidence - CHINESE_STOPWORDS
 
@@ -353,7 +366,7 @@ def cjk_bigrams(text: str) -> set[str]:
 def memory_query_slots(text: str) -> tuple[str, ...]:
     terms = {
         "nickname": ("昵称", "称呼", "叫什么", "名字"),
-        "location": ("住哪", "住在", "居住地", "家在哪"),
+        "location": ("住哪", "住在", "居住地", "住址", "家在哪", "定居", "落户"),
         "job": ("职业", "做什么工作", "在哪工作"),
         "birthday": ("生日",),
         "hobby": ("爱好", "兴趣"),
@@ -412,17 +425,60 @@ def classify_fact_relation(existing, incoming) -> str:
     return "distinct"
 
 
-def should_recall_memory(query_text: str, *, recent_context="") -> bool:
+_FOLLOW_UP_RE = re.compile(
+    r"^(?:那)?(?:然后|后来|那个|那次|具体|接着|继续|还有|为什么|为啥|怎么说|展开)"
+    r"(?:呢|吗|啊|呀|吧|来着|说说|讲讲|说|讲|怎么样|怎么样呢|看)?$"
+)
+_TOPIC_TRANSITION_RE = re.compile(
+    r"^(?:那|嗯|哦|好|行|算了)?(?:"
+    r"换个话题|换一个话题|换话题|聊点别的|聊别的|说点别的|说别的|"
+    r"不说这个|不聊这个|不提这个|别提这个|先不说这个|不说这些|不聊这些|"
+    r"说回正题|言归正传|话说回来|对了|话说|扯远了|跑题了|转话题|"
+    r"就这样|先这样|不提了|不说了|算了|结束这个话题)(?:吧|了|啊|呀|呢|哈|嘛)*$"
+)
+_EXPLICIT_RECALL_RE = re.compile(
+    r"记得|记不记得|忘了|待办|喜欢|偏好|我(?:叫|的|住|上次)|日程"
+)
+_ALNUM_TERM_RE = re.compile(r"[a-z0-9][a-z0-9+#.-]+")
+
+
+def is_follow_up_query(text: str) -> bool:
+    """Return True for short elliptical follow-ups such as 然后呢 / 具体说说."""
+    compact = re.sub(r"[\s,，。!?！？~～]", "", _clean(text))
+    return bool(compact) and bool(_FOLLOW_UP_RE.fullmatch(compact))
+
+
+def _substantive_terms(text: str) -> set[str]:
+    """Extract concrete topical terms, ignoring chatter, time and generic connectors."""
+    cleaned = _clean(text).lower()
+    compact = re.sub(r"[\s,，。!?！？~～]", "", cleaned)
+    if not compact or _CHATTER.fullmatch(compact):
+        return set()
+    masked = _SUPPORTING_QUERY_PATTERN.sub(" ", cleaned)
+    terms = cjk_bigrams(masked)
+    terms |= set(_ALNUM_TERM_RE.findall(masked))
+    return terms
+
+
+def should_recall_memory(
+    query_text: str, *, recent_context: str = "", topic_shift: bool = False,
+) -> bool:
     cleaned = _clean(query_text)
     compact = re.sub(r"[\s,，。!?！？~～]", "", cleaned)
     if not compact or _CHATTER.fullmatch(compact) or len(compact) < 2:
         return False
-    if re.search(r"记得|记不记得|忘了|待办|喜欢|偏好|我(?:叫|的|住|上次)|日程", compact):
-        return True
-    terms = cjk_bigrams(compact)
-    if compact in {"然后呢", "后来呢", "那个呢"}:
-        return bool(cjk_bigrams(recent_context))
-    return bool(terms or re.search(r"[A-Za-z0-9][A-Za-z0-9+#.-]+", compact))
+    if _EXPLICIT_RECALL_RE.search(compact):
+        return not (topic_shift and _TOPIC_TRANSITION_RE.fullmatch(compact))
+    if topic_shift:
+        if (
+            _TOPIC_TRANSITION_RE.fullmatch(compact)
+            or is_follow_up_query(compact)
+            or not _substantive_terms(compact)
+        ):
+            return False
+    if is_follow_up_query(compact):
+        return bool(_substantive_terms(recent_context))
+    return bool(_substantive_terms(compact))
 
 
 def timestamp(value) -> float:

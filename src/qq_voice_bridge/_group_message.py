@@ -52,6 +52,21 @@ def _contains_trigger_keyword(text: str, keywords: frozenset[str]) -> bool:
     return False
 
 
+def _format_ambient_text(text: str, mentions: set[str], account_id: str) -> str:
+    """Attribute @ targets explicitly so group background never loses who was addressed."""
+    targets: list[str] = []
+    for mention in sorted(mentions):
+        if not mention or mention == account_id:
+            continue
+        label = "@全体成员" if mention == "all" else f"@{_format_group_speaker_tag(mention)}"
+        if label not in targets:
+            targets.append(label)
+    body = text.strip()
+    if not targets:
+        return body
+    return f"{' '.join(targets)} {body}".strip()
+
+
 def parse_summary_scope(
     raw_arg: str,
     *,
@@ -189,6 +204,7 @@ async def _handle_group_message(
     combined_images: tuple[str, ...],
     now: float,
     policy: GroupPolicy,
+    quoted_sender_id: str = "",
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
     is_owner = sender_id in handler._config.allowed_private_qq
@@ -224,8 +240,9 @@ async def _handle_group_message(
     speaker_tag = _format_group_speaker_tag(sender_id)
     is_draw = owner_slash is not None and owner_slash[0] == "draw"
     memory_request = policy.long_memory_enabled and bool(rich_text) and is_explicit_memory_request(rich_text)
-    if plain_text and not is_draw and not memory_request:
-        ambient_buf.append(f"[{speaker_tag}]: {plain_text}")
+    ambient_text = _format_ambient_text(plain_text, mentions, account_id)
+    if ambient_text and not is_draw and not memory_request:
+        ambient_buf.append(f"[{speaker_tag}]: {ambient_text}")
     handler._record_group_speaker(target_id, sender_id, now)
 
     size = handler._config.group_summary_buffer_size
@@ -241,10 +258,20 @@ async def _handle_group_message(
     is_mentioned = account_id in mentions
     is_direct = is_mentioned or is_reply_to_bot or memory_request
     is_at_all_only = ("all" in mentions) and not is_direct
+    other_member_mentions = mentions - {account_id, "all"}
+    if quoted_sender_id:
+        # QQ auto-prepends @quoted_sender when quoting; that is not a targeted @.
+        other_member_mentions.discard(quoted_sender_id)
+    is_at_other_only = (
+        bool(other_member_mentions)
+        and not is_mentioned
+        and not is_reply_to_bot
+    )
     is_keyword_hit = (
         not policy.muted
         and ban_remaining <= 0
         and not is_at_all_only
+        and not is_at_other_only
         and policy.keyword_enabled
         and not is_direct
         and bool(rich_text)
@@ -427,6 +454,9 @@ async def _handle_group_message(
             return False
         ambient_snapshot = tuple(ambient_buf)
     else:
+        # Targeted member-to-member @ exchanges are not ambient chatter for the bot.
+        if is_at_other_only:
+            return False
         # Ambient group message without @, quote-reply, or keyword -> low-frequency chime-in
         handler._group_msgs_since_reply[target_id] = (
             handler._group_msgs_since_reply.get(target_id, 0) + 1

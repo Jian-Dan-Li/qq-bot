@@ -16,6 +16,7 @@ from ._llm_budget import BudgetLedger
 from ._llm_router import ModelRouter
 from ._media_temp import validate_temp_policy
 from ._memory_intelligence import MEMORY_KINDS, MEMORY_STATUSES
+from ._persona_engine import dialogue_policy_defaults
 from ._voice_policy import validate_voice_policy
 from .long_memory import FactRevisionConflictError, VALID_FACT_CATEGORIES
 from .settings import (
@@ -883,3 +884,50 @@ class SettingsHandlers:
             return web.json_response({"error": "此接口不接受多余参数。"}, status=400)
         self._worker.reset_agy_circuit()
         return web.json_response({"agy_circuit": self._worker.agy_circuit_status()})
+
+    async def _handle_dialogue_policy(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        defaults = dialogue_policy_defaults()
+        if request.method == "GET":
+            return web.json_response({
+                "dialogue_policy": self._settings.get_dialogue_policy(),
+                "defaults": defaults,
+            })
+        body = await self._read_json_object(request, max_bytes=4096)
+        if not body:
+            return web.json_response({"error": "请提交对话策略字段或 reset: true。"}, status=400)
+        try:
+            if body.keys() == {"reset"} and body["reset"] is True:
+                updated = await asyncio.to_thread(self._settings.reset_dialogue_policy)
+            elif body.keys() == {"dialogue_policy"}:
+                if not isinstance(body["dialogue_policy"], dict) or not body["dialogue_policy"]:
+                    raise ValueError("dialogue_policy 必须为非空对象。")
+                updated = await asyncio.to_thread(
+                    self._settings.set_dialogue_policy, body["dialogue_policy"]
+                )
+            else:
+                updated = await asyncio.to_thread(self._settings.set_dialogue_policy, body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"dialogue_policy": updated, "defaults": defaults})
+
+    async def _handle_dialogue_decisions(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        runtime = getattr(self, "_llm_runtime", None)
+        engine = getattr(runtime, "dialogue_engine", None) if runtime is not None else None
+        raw = engine.decision_log.snapshot() if engine is not None else ()
+        allowed_keys = (
+            "timestamp", "chat_type", "mode", "intent", "emotion",
+            "length_tier", "memory_mode", "bubble_plan", "sticker_gate", "anti_repeat_flags",
+        )
+        decisions = []
+        for entry in reversed(raw[-60:]):
+            clean = {k: entry.get(k) for k in allowed_keys}
+            flags = clean.get("anti_repeat_flags")
+            clean["anti_repeat_flags"] = list(flags) if isinstance(flags, (list, tuple)) else []
+            decisions.append(clean)
+        return web.json_response({"decisions": decisions})

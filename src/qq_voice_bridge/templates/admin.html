@@ -18,6 +18,7 @@
   <script src="/assets/admin-stickers.js" defer></script>
   <script src="/assets/admin-llm.js" defer></script>
   <script src="/assets/admin-voice.js" defer></script>
+  <script src="/assets/admin-dialogue.js" defer></script>
   <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
@@ -515,6 +516,84 @@
           </button>
         </div>
         <div class="msg" id="personaMsg"></div>
+        <div class="dialogue-policy-panel" id="dialoguePolicyPanel">
+          <div class="row digest-heading">
+            <h3>自然对话与人格策略</h3>
+            <span class="badge" id="dialogueModeBadge">自然对话</span>
+          </div>
+          <p class="meta">保留原有人设正文不变；切回「原始模式」将关闭额外对话指导、情绪状态与去重提示。</p>
+          <div class="dialogue-policy-grid">
+            <label>对话模式
+              <select id="dialogueModeSelect" disabled>
+                <option value="natural">自然对话模式</option>
+                <option value="raw">原始模式</option>
+              </select>
+            </label>
+            <label>回复简洁程度
+              <select id="dialogueConcisenessSelect" disabled>
+                <option value="concise">简洁</option>
+                <option value="balanced">均衡</option>
+                <option value="detailed">详尽</option>
+              </select>
+            </label>
+            <label>情绪表达强度
+              <select id="dialogueEmotionIntensity" disabled>
+                <option value="subtle">克制</option>
+                <option value="normal">自然</option>
+                <option value="expressive">丰富</option>
+              </select>
+            </label>
+            <label>多气泡偏好
+              <select id="dialogueBubblePref" disabled>
+                <option value="auto">自动判断</option>
+                <option value="single">单条完整</option>
+                <option value="conversational">自然分段</option>
+              </select>
+            </label>
+            <label>表情包频率
+              <select id="dialogueStickerFreq" disabled>
+                <option value="off">关闭自动</option>
+                <option value="low">低频</option>
+                <option value="normal">正常</option>
+                <option value="high">高频</option>
+              </select>
+            </label>
+            <label class="dialogue-policy-check">
+              <input type="checkbox" id="dialogueEmotionEnabled" checked disabled />
+              <span>启用短期情绪状态</span>
+            </label>
+          </div>
+          <div class="row dialogue-policy-actions">
+            <button type="button" id="dialoguePolicySaveBtn" disabled>保存对话策略</button>
+            <button type="button" class="secondary" id="dialoguePolicyResetBtn" disabled>恢复默认</button>
+          </div>
+          <div class="msg" id="dialoguePolicyMsg" role="status"></div>
+          <details class="dialogue-decisions-details" id="dialogueDecisionsDetails">
+            <summary>最近回复策略决策（脱敏）</summary>
+            <div class="dialogue-decisions-body">
+              <div class="row dialogue-decisions-bar">
+                <p class="meta">仅展示脱敏策略维度，不包含聊天原文、用户隐私或模型推理过程。</p>
+                <button type="button" class="secondary small" id="dialogueDecisionsRefreshBtn" disabled>刷新决策</button>
+              </div>
+              <div class="table-wrap" role="region" aria-label="脱敏回复策略决策" tabindex="0">
+                <table class="mobile-stack-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">场景</th>
+                      <th scope="col">意图</th>
+                      <th scope="col">情绪</th>
+                      <th scope="col">策略依据</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dialogueDecisionsBody">
+                    <tr><td colspan="5" class="meta">暂无策略决策记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+        </div>
       </section>
 
       <section class="card" id="sec-group-policy" aria-labelledby="groupPolicyTitle">

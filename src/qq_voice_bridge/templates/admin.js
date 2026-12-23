@@ -281,6 +281,7 @@ function updateActionButtons() {
   multiBubbleInput.disabled = !authenticated || !displayedAccountId;
   if (typeof updateAgyControls === "function") updateAgyControls();
   if (typeof updateMediaToolsControls === "function") updateMediaToolsControls();
+  if (typeof updateDialogueControls === "function") updateDialogueControls();
 }
 
 function showUnauthenticated(message) {
@@ -339,6 +340,7 @@ function showUnauthenticated(message) {
   if (typeof clearAgyControls === "function") clearAgyControls();
   if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
   if (typeof clearVoiceMediaUI === "function") clearVoiceMediaUI();
+  if (typeof clearDialogueUI === "function") clearDialogueUI();
   if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();
   showAuthMessage(message);

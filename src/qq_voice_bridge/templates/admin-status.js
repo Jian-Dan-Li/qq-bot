@@ -578,6 +578,7 @@ function renderStatus(data, syncForms) {
   if (authenticated && syncForms) {
     refreshVoiceMediaStatus();
     refreshMemoryBackups();
+    if (typeof refreshDialoguePanel === "function") refreshDialoguePanel(true);
   }
 
   const logs = data.logs || [];

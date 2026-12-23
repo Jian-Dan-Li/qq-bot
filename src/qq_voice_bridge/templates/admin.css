@@ -682,10 +682,20 @@ code {
     flex: 1;
     min-width: 0;
     overflow-x: auto;
+    scroll-padding-inline: 14px;
     scrollbar-width: none;
     -ms-overflow-style: none;
     gap: 6px;
-    padding-top: 0;
+    padding: 0 4px;
+  }
+  .rail-nav.can-scroll-left {
+    box-shadow: inset 12px 0 10px -10px rgba(83, 70, 168, 0.35);
+  }
+  .rail-nav.can-scroll-right {
+    box-shadow: inset -12px 0 10px -10px rgba(83, 70, 168, 0.35);
+  }
+  .rail-nav.can-scroll-left.can-scroll-right {
+    box-shadow: inset 12px 0 10px -10px rgba(83, 70, 168, 0.35), inset -12px 0 10px -10px rgba(83, 70, 168, 0.35);
   }
   .rail-nav::-webkit-scrollbar { display: none; }
   .rail-link {
@@ -1175,15 +1185,120 @@ code {
   .card, .stat-grid { scroll-margin-top: 72px; }
   .voice-policy-details summary,
   .memory-backup-details summary,
+  .dialogue-decisions-details summary,
   .long-memory-add summary {
     min-height: 44px;
     display: flex;
     align-items: center;
   }
   .long-memory-panel input:not([type="checkbox"]),
-  .long-memory-panel select { min-height: 44px; }
-  .voice-ops-actions button, .memory-backup-actions button, #voicePolicySaveBtn { min-height: 44px; }
-  #sec-memory .memory-backup-details table { display: table; min-width: 32rem; width: 100%; }
-  #sec-memory .memory-backup-details thead { display: table-header-group; }
-  #sec-memory .memory-backup-details .table-wrap { overflow-x: auto; }
+  .long-memory-panel select,
+  .dialogue-policy-grid select { min-height: 44px; }
+  .voice-ops-actions button, .memory-backup-actions button, #voicePolicySaveBtn,
+  .dialogue-policy-actions button, #dialogueDecisionsRefreshBtn { min-height: 44px; }
+}
+
+/* Dialogue & persona strategy */
+.dialogue-policy-panel {
+  margin-top: 16px;
+  min-width: 0;
+}
+.dialogue-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 10px 12px;
+  margin-top: 10px;
+  align-items: end;
+}
+.dialogue-policy-grid label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.dialogue-policy-grid select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+}
+.dialogue-policy-grid .dialogue-policy-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  font-size: var(--fs-body);
+  color: var(--text);
+  cursor: pointer;
+}
+.dialogue-policy-check input[type="checkbox"] { margin: 0; flex-shrink: 0; }
+.dialogue-policy-actions { margin-top: 12px; }
+.dialogue-decisions-details {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.dialogue-decisions-details summary {
+  cursor: pointer;
+  padding: 6px 0;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--text);
+}
+.dialogue-decisions-body { display: grid; gap: 10px; min-width: 0; padding-top: 6px; }
+.dialogue-decisions-bar { justify-content: space-between; align-items: center; }
+.dialogue-decisions-bar .meta { margin: 0; }
+
+@media (max-width: 580px) {
+  .dialogue-policy-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 480px) {
+  .mobile-stack-table,
+  #sec-memory .memory-backup-details table {
+    display: block;
+    min-width: 0 !important;
+    width: 100%;
+  }
+  .mobile-stack-table thead,
+  #sec-memory .memory-backup-details thead {
+    display: none;
+  }
+  .mobile-stack-table tbody,
+  #sec-memory .memory-backup-details tbody {
+    display: grid;
+    gap: 8px;
+  }
+  .mobile-stack-table tr,
+  #sec-memory .memory-backup-details tr {
+    display: grid;
+    gap: 4px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+  }
+  .mobile-stack-table td,
+  #sec-memory .memory-backup-details td {
+    display: grid;
+    grid-template-columns: minmax(70px, auto) minmax(0, 1fr);
+    gap: 8px;
+    padding: 2px 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .mobile-stack-table td[colspan],
+  #sec-memory .memory-backup-details td[colspan] {
+    display: block;
+    grid-template-columns: none;
+  }
+  .mobile-stack-table td[data-label]::before,
+  #sec-memory .memory-backup-details td[data-label]::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: var(--fs-meta);
+    font-weight: 600;
+  }
 }
