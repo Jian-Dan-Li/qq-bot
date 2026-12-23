@@ -158,7 +158,12 @@ def test_restore_reapplies_deleted_facts_and_scoped_clears(tmp_path):
 
 @pytest.mark.asyncio
 async def test_backup_routes_auth_validation_and_persistence(tmp_path):
-    config = replace(_cfg(tmp_path), admin_token="synthetic-phase4", long_memory_backup_keep_count=4)
+    config = replace(
+        _cfg(tmp_path),
+        admin_token="synthetic-phase4",
+        long_memory_backup_keep_count=4,
+        stickers_dir=tmp_path / "stickers",
+    )
     settings = AccountSettingsStore(config.settings_file)
     transport = FakeTransport()
     store = LongTermMemoryStore(tmp_path / "memory.db")

@@ -611,7 +611,12 @@ async def test_handler_cancellation_before_enqueue_releases_dedup(tmp_path: Path
 
 @pytest.mark.asyncio
 async def test_app_and_onebot_stop_clean_all_resources_despite_step_error(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
+    cfg = replace(
+        _cfg(tmp_path),
+        stickers_dir=tmp_path / "stickers",
+        long_memory_file=tmp_path / "long_memory.db",
+        llm_budget_file=tmp_path / "llm_budget.db",
+    )
     app = BridgeApplication(cfg, demo_mode=True)
     app._admin.stop = AsyncMock(side_effect=RuntimeError("admin stop boom"))  # type: ignore[method-assign]
     worker_stop = AsyncMock(wraps=app._worker.stop)
@@ -641,7 +646,13 @@ async def test_app_and_onebot_stop_clean_all_resources_despite_step_error(tmp_pa
 
 @pytest.mark.asyncio
 async def test_admin_status_retries_for_consistent_snapshot_on_account_switch(tmp_path: Path) -> None:
-    cfg = replace(_cfg(tmp_path), admin_token="tok-123")
+    cfg = replace(
+        _cfg(tmp_path),
+        admin_token="tok-123",
+        stickers_dir=tmp_path / "stickers",
+        long_memory_file=tmp_path / "long_memory.db",
+        llm_budget_file=tmp_path / "llm_budget.db",
+    )
     settings = AccountSettingsStore(cfg.settings_file)
     transport = FakeTransport(account_id="10001")
     worker = BridgeWorker(cfg, settings, FakeLLM(), FakeTTS(cfg.outbox_dir), transport)
