@@ -33,6 +33,7 @@ class RequestKey:
     input_digest: str
     media_digest: str
     memory_gen: tuple
+    memory_fingerprint: str = ""
 
 
 @dataclass

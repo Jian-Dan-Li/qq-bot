@@ -163,6 +163,7 @@ class LLMRuntime:
                 clear_generation=context.clear_generation,
                 long_clear_generation=context.long_clear_generation,
                 generation_is_current=context.generation_is_current,
+                **({"memory_session_key": context.memory_session_key} if context.memory_session_key else {}),
                 handoff_context=replace(
                     ctx, purpose="handoff", provider="", images=(), required_capabilities=frozenset(),
                     agy_origin=True, cloud_only=True,
@@ -267,6 +268,7 @@ class LLMRuntime:
                     ctx.account_id, ctx.chat_type, ctx.chat_target, ctx.sender_id, built.persona_hash,
                     ctx.purpose, profile.id, prompt_version, PromptCacheHelper.digest((stable_hash, input_digest)),
                     media_digest, (context.history_revision, context.clear_generation, context.long_clear_generation),
+                    built.memory_fingerprint,
                 )
 
                 producer_deadline = deadline
@@ -296,6 +298,11 @@ class LLMRuntime:
                             result, hit, joined = await self.coalescer.run(key, produce, stateless=stateless)
                         else:
                             result = await produce()
+                    if context.generation_is_current is not None and not context.generation_is_current():
+                        raise LLMError("Conversation context changed.", error_kind=ErrorCategory.INVALID_REQUEST,
+                                       committed=False)
+                    if context.injection_observer is not None:
+                        context.injection_observer(built, not hit and not joined)
                     failed = False
                     return result, profile.provider
                 except _CircuitOpenError as exc:

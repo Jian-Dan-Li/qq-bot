@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from . import _group_message, _message_content, _poke_notice
 from ._group_policy import GroupPolicy
+from ._memory_intelligence import is_explicit_memory_request
 from .config import BridgeConfig
 from .models import ChatType, CommandTask, SessionState
 from .settings import AccountSettingsStore
@@ -432,7 +433,10 @@ class MessageHandler:
                 else:
                     command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
             else:
-                parsed = parse_command(rich_text, natural_chat=self._config.natural_chat_enabled)
+                parsed = (
+                    ("chat", rich_text) if is_explicit_memory_request(rich_text)
+                    else parse_command(rich_text, natural_chat=self._config.natural_chat_enabled)
+                )
                 if parsed is None:
                     return False
                 command, argument = parsed
@@ -461,6 +465,7 @@ class MessageHandler:
                 quoted_context=quoted_context,
                 image_urls=combined_images if self._config.vision_enabled else (),
                 enqueued_monotonic=now,
+                is_quote_only=not plain_text and bool(quoted_context),
             )
             return await self._enqueue(task)
 

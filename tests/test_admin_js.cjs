@@ -7,6 +7,10 @@ const templates = path.join(__dirname, "../src/qq_voice_bridge/templates");
 const html = fs.readFileSync(path.join(templates, "admin.html"), "utf8");
 const scripts = Array.from(html.matchAll(/<script src="\/assets\/([\w-]+\.js)" defer><\/script>/g), m => m[1]);
 assert.deepEqual([...scripts].sort(), fs.readdirSync(templates).filter(name => name.endsWith(".js")).sort());
+assert.ok(!/<script(?!\s+src=)|\son[a-z]+\s*=/i.test(html), "admin HTML must use same-origin scripts and bound events");
+for (const filename of scripts) {
+  assert.ok(!/\binnerHTML\b/.test(fs.readFileSync(path.join(templates, filename), "utf8")), filename);
+}
 function loadScripts(context) {
   for (const filename of scripts) {
     vm.runInContext(fs.readFileSync(path.join(templates, filename), "utf8"), context, { filename });
@@ -1073,6 +1077,9 @@ async function testPhase3MultiBubbleAndLongMemoryCategories() {
     chat_key: "group:30001",
     content: "群友#1234爱喝美式",
     category: "member",
+    kind: "fact",
+    pinned: false,
+    retention: "normal",
   });
   addReq.resolve({ ok: true, status: 200, json: async () => ({ fact: { id: 8 } }) });
   await new Promise(resolve => setImmediate(resolve));
@@ -1083,8 +1090,91 @@ async function testPhase3MultiBubbleAndLongMemoryCategories() {
   reloadLm.resolve({ ok: true, status: 200, json: async () => ({ facts: [] }) });
   await addLm;
 
+  const fixture = {
+    id: 8, revision: "9007199254740993", status: "active", chat_key: "group:30001",
+    content: "<b>合成咖啡记忆</b>", source: "manual", kind: "preference", category: "member",
+    subject_id: "20002", pinned: false, retention: "normal", importance: 0.9, expires_at: null,
+    updated_at: "2026-12-14T12:00:00Z",
+  };
+  const respondMemory = (request, facts, next_cursor = null) => request.resolve({
+    ok: true, status: 200, json: async () => ({
+      account_id: "10001", facts, next_cursor, counts: { conflict: 1, duplicate: 2, expired: 3 },
+      telemetry: { recall_queries: 3, recall_hits: 2, recall_skipped: 1, injected_facts: 2, estimated_injected_tokens: 40 },
+    }),
+  });
+  getNode("longMemoryChatFilter").value = "group:30001";
+  getNode("longMemoryStatusFilter").value = "active";
+  getNode("longMemoryKindFilter").value = "preference";
+  getNode("longMemorySubjectFilter").value = "20002";
+  getNode("longMemoryTimeFilter").value = "24";
+  getNode("longMemorySearch").value = "咖啡 & 茶";
+  const filterJob = getNode("longMemoryFilters").listeners.submit({ preventDefault() {} });
+  const filtered = requests.shift();
+  const params = new URL(filtered.url, "http://localhost").searchParams;
+  assert.equal(params.get("search"), "咖啡 & 茶");
+  assert.equal(params.get("chat_key"), "group:30001");
+  assert.equal(params.get("status"), "active");
+  assert.equal(params.get("kind"), "preference");
+  assert.equal(params.get("subject_id"), "20002");
+  assert.equal(params.get("since_hours"), "24");
+  assert.equal(filtered.options.headers.get("X-Memory-Account"), "10001");
+  respondMemory(filtered, [fixture], 8);
+  await filterJob;
+  assert.equal(getNode("longMemoryList").firstChild.children[1].textContent, fixture.content);
+  assert.equal(getNode("longMemoryList").firstChild.children[1].children.length, 0);
+  assert.equal(getNode("longMemoryStats").children[4].children[1].textContent, "40");
+  assert.equal(getNode("longMemoryStatusCounts").children[1].textContent, "重复 2");
+  const moreJob = getNode("loadMoreLongMemoryBtn").listeners.click();
+  const more = requests.shift();
+  assert.equal(new URL(more.url, "http://localhost").searchParams.get("cursor"), "8");
+  respondMemory(more, [{ ...fixture, id: 7 }]);
+  await moreJob;
+  assert.equal(getNode("longMemoryList").children.length, 2);
+  assert.equal(getNode("loadMoreLongMemoryBtn").hidden, true);
+
+  const action = label => getNode("longMemoryList").firstChild.children[3].children.find(btn => btn.textContent === label);
+  action("编辑").listeners.click();
+  const editor = getNode("longMemoryList").firstChild.children[3];
+  editor.children[0].firstChild.value = "编辑后的咖啡记忆";
+  const editJob = editor.listeners.submit({ preventDefault() {} });
+  const update = requests.shift();
+  assert.equal(update.url, "/api/long-memory/update");
+  assert.equal(JSON.parse(update.options.body).revision, fixture.revision);
+  assert.equal(JSON.parse(update.options.body).content, "编辑后的咖啡记忆");
+  update.resolve({ ok: false, status: 409, json: async () => ({ error: "revision conflict" }) });
+  await new Promise(resolve => setImmediate(resolve));
+  const afterConflict = requests.shift();
+  assert.ok(afterConflict.url.startsWith("/api/long-memory?"));
+  assert.match(getNode("longMemoryMsg").textContent, /版本已变化/);
+  respondMemory(afterConflict, [{ ...fixture, revision: 5 }]);
+  await editJob;
+
+  async function mutate(label, endpoint, next, expected = {}) {
+    const job = action(label).listeners.click();
+    const request = requests.shift();
+    assert.equal(request.url, "/api/long-memory/" + endpoint);
+    assert.deepEqual(JSON.parse(request.options.body), { id: fixture.id, ...expected });
+    request.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+    await new Promise(resolve => setImmediate(resolve));
+    respondMemory(requests.shift(), [next]);
+    await job;
+  }
+  await mutate("置顶", "pin", { ...fixture, revision: 6, pinned: true }, { revision: 5, pinned: true });
+  await mutate("归档", "archive", { ...fixture, revision: 7, status: "archived" }, { revision: 6 });
+  await mutate("恢复", "restore", { ...fixture, revision: 8, status: "conflict" }, { revision: 7 });
+  await mutate("采用此条", "resolve-conflict", { ...fixture, revision: 9, status: "duplicate", merge_available: true }, { revision: 8 });
+  await mutate("合并重复", "merge-duplicate", { ...fixture, revision: 10, status: "duplicate", merge_available: false }, { revision: 9 });
+  const deleteJob = action("删除").listeners.click();
+  const pendingDelete = requests.shift();
+  assert.equal(pendingDelete.url, "/api/long-memory/delete");
+  assert.equal(JSON.parse(pendingDelete.options.body).revision, 10);
+
   // Logout resets and disables multiBubbleInput & category select cleanly
   run('showUnauthenticated("bye")');
+  assert.equal(pendingDelete.options.signal.aborted, true);
+  pendingDelete.resolve({ ok: true, status: 200, json: async () => ({ deleted: true }) });
+  await deleteJob;
+  assert.equal(requests.length, 0);
   assert.equal(getNode("multiBubbleInput").checked, false);
   assert.equal(getNode("multiBubbleInput").disabled, true);
   assert.equal(getNode("longMemoryCategorySelect").value, "fact");

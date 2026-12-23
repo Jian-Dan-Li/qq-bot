@@ -3,11 +3,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 from typing import TYPE_CHECKING
 
 from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenRefundableError
 from ._llm_budget import BUDGET_LIMIT_MESSAGE, BudgetDeniedError
+from ._memory_intelligence import (
+    analyze_utterance, classify_fact_relation, contains_sensitive_text, is_memory_command_form,
+    memory_value, normalize_memory_text, parse_memory_command,
+)
+from .agy_client import _persona_hash
 from .llm_client import LLMError
+from .long_memory import FactRevisionConflictError, LongTermMemoryStore
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
 from .settings import validate_agy_model
@@ -18,6 +25,123 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+async def handle_memory_command(worker, task, mode, mode_version, start_ts) -> bool:
+    if task.command not in {"chat", "ask"} or task.is_chime_in or task.is_quote_only or not task.sender_id:
+        return False
+    intent = parse_memory_command(task.argument)
+    sensitive = contains_sensitive_text(task.argument) and is_memory_command_form(task.argument)
+    if intent is None and not sensitive:
+        return False
+    if task.chat_type == "private":
+        permitted = task.sender_id == task.target_id and task.sender_id in worker._config.allowed_private_qq
+        persona = worker._settings.get_persona()
+    else:
+        policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+        permitted = task.target_id in worker._config.allowed_group_ids and not policy.muted
+        persona = policy.persona or worker._settings.get_persona()
+    store = worker.long_memory
+    if not permitted or store is None or not worker._is_long_memory_active(task):
+        message = "当前会话未开放这项记忆操作。"
+    elif sensitive:
+        message = "这条内容可能包含隐私信息，就不替你保存啦。"
+    else:
+        try:
+            message = _apply_memory_intent(store, task, intent, _persona_hash(persona))
+        except FactRevisionConflictError:
+            message = "记忆刚有变化，请重新指定要操作的编号。"
+        except (OSError, ValueError, sqlite3.Error):
+            message = "暂时无法完成这项记忆操作。"
+    if await worker._deliver_text(task, message, mode, mode_version, start_ts, stage="memory_command"):
+        worker._record_reply(task)
+    return True
+
+
+def _apply_memory_intent(store, task, intent, persona):
+    account, chat, speaker = task.account_id, task.chat_key, task.sender_id
+    category = "member" if task.chat_type == "group" else "fact"
+    generation = store.get_clear_generation(account, chat)
+    assertion = analyze_utterance(intent.content, speaker_id=speaker, chat_type=chat)
+    if intent.action == "remember":
+        lifetime = {"expires_at": None} if intent.permanent else {}
+        fact = store.add_fact(
+            account, chat, intent.content, source="manual", speaker_id=speaker, subject_id=speaker,
+            persona_key=persona, category=category, kind=assertion.kind if assertion else "fact",
+            slot=assertion.slot if assertion else "", polarity=assertion.polarity if assertion else 1,
+            retention="permanent" if intent.permanent else "normal",
+            event_id=task.message_id or task.request_id, expected_generation=generation,
+            source_type="command",
+            **lifetime,
+        )
+        if fact and fact.status == "conflict":
+            return "这条和已有记忆有冲突，暂时不会在聊天里引用。"
+        return "记住啦。" if fact else "这条内容没有保存，请试试说明具体要记住什么。"
+
+    target = intent.target_query
+    explicit = re.fullmatch(r"#?(\d{1,18})", target)
+    fact_id = int(explicit[1]) if explicit else None
+    replacement = intent.content
+    if intent.action == "correct" and (by_id := re.fullmatch(r"#(\d{1,18})\s*(?:改成|为|[:：])\s*(.+)", replacement)):
+        fact_id = int(by_id[1])
+        replacement = by_id[2]
+        assertion = analyze_utterance(replacement, speaker_id=speaker, chat_type=chat)
+    slot = intent.slot or (assertion.slot if intent.action == "correct" and assertion else "")
+    filters = dict(chat_key=chat, subject_id=speaker, fact_id=fact_id)
+    if fact_id is None and intent.action == "forget":
+        named_slot = parse_memory_command(f"把我的{target}改成占位")
+        if named_slot is not None:
+            slot = named_slot.slot
+        else:
+            filters["search"] = target
+    if fact_id is None and intent.action == "correct" and not slot:
+        return "请用明确的称呼、偏好或记忆编号指定要更正的条目。"
+
+    candidates = []
+    related = []
+    cursor = None
+    while True:
+        page = store.query_facts(account, cursor=cursor, **filters)
+        for fact in page["items"]:
+            if fact.persona_key not in ("", persona) or fact.status not in {"active", "conflict"}:
+                continue
+            if fact_id is None and slot and fact.slot != slot:
+                if {fact.slot, slot} != {"food_like", "food_dislike"}:
+                    continue
+            if assertion and fact_id is None and slot in {"food_like", "food_dislike", "hobby"}:
+                if classify_fact_relation(fact, assertion) != "distinct":
+                    related.append(fact)
+            candidates.append(fact)
+        cursor = page["next_cursor"]
+        if cursor is None or (len(candidates) >= 4 and not assertion):
+            break
+    if related:
+        candidates = related
+    if not candidates:
+        return "没有找到你在这个会话里可以操作的对应记忆。"
+    if len(candidates) != 1:
+        labels = [f"#{fact.id} {LongTermMemoryStore._sanitize_memory_line(fact.content, max_len=24)}" for fact in candidates[:4]]
+        return "找到多条可能的记忆，请用编号指定其中一条：" + "；".join(labels)
+    fact = candidates[0]
+    if intent.action == "forget":
+        if fact_id is None and not slot and normalize_memory_text(target) not in {
+            normalize_memory_text(fact.content), memory_value(fact.content, fact.slot),
+        }:
+            return f"找到一条可能的记忆，请用「忘记 #{fact.id}」确认。"
+        removed = store.delete_fact(account, fact.id, expected_revision=fact.revision)
+        return "已经忘掉这条记忆啦。" if removed else "这条记忆已找不到了。"
+    if intent.slot:
+        replacement = f"把我的{target}改成{replacement}"
+    normalized = normalize_memory_text(replacement)
+    result = store.add_fact(
+        account, chat, normalized, source="manual", speaker_id=speaker, subject_id=speaker,
+        persona_key=fact.persona_key, category=fact.category, kind=assertion.kind if assertion else fact.kind,
+        slot=slot or fact.slot, polarity=assertion.polarity if assertion else 1,
+        retention=fact.retention, pinned=fact.pinned, expires_at=fact.expires_at,
+        event_id=task.message_id or task.request_id, expected_generation=generation,
+        is_correction=True, replaces_fact=(fact.id, fact.revision), source_type="command",
+    )
+    return "已经更正这条记忆啦。" if result else "没有保存这次更正，请检查所填内容。"
 
 
 async def handle_draw(

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -189,6 +190,12 @@ class ConversationMemoryStore:
                 self._account_clear_generations.get(account, 0),
                 self._chat_clear_generations.get(chat, 0),
             )
+
+    @contextmanager
+    def guard_generation(self, account_id, chat_key, expected):
+        """Serialize a related SQLite write with short-memory invalidation."""
+        with self._lock:
+            yield expected == self.get_clear_generation(account_id, chat_key)
 
     @staticmethod
     def _revision(key: str, items: list[dict[str, Any]]) -> str:

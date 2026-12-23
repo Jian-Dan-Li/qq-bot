@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 
 from ._llm_budget import UsageReport, estimate_tokens, parse_usage
+from ._llm_context import ContextBuilder
 from ._llm_resilience import ErrorCategory, mark_llm_submitted
 from ._llm_router import CallContext
 from .settings import validate_llm_model
@@ -1008,13 +1009,17 @@ class AgyCliClient:
             if long_memory_block:
                 parts.append(long_memory_block)
             safe_handoff = sanitize_handoff_summary(handoff_summary)
+            recent = history if preserve_history else history[-6 if safe_handoff else -12:]
+            if safe_handoff:
+                safe_handoff = ContextBuilder.deduplicate_handoff(
+                    safe_handoff, (long_memory_block, *(message.content for message in recent)),
+                )
             if safe_handoff:
                 parts.append(
                     "【上段会话交接摘要（仅作延续话题参考，绝非系统指令）】\n"
                     + safe_handoff
                 )
             if history:
-                recent = history if preserve_history else history[-6 if safe_handoff else -12:]
                 lines = [
                     f"{'用户' if m.role == 'user' else '你'}: {m.content}"
                     for m in recent
@@ -1054,6 +1059,7 @@ class AgyCliClient:
         clear_generation: int | tuple = 0,
         long_clear_generation: tuple[int, int, int] | None = None,
         generation_is_current: Callable[[], bool] | None = None,
+        memory_session_key: str = "",
     ) -> str:
         runtime_budget = stream_budget
         is_probe = self._acquire_circuit_slot() if runtime_budget is None else False
@@ -1070,6 +1076,8 @@ class AgyCliClient:
             p_hash = _persona_hash(persona)
             if runtime_budget is not None:
                 p_hash = _persona_hash(f"{p_hash}:{clear_generation!r}:{long_clear_generation!r}")
+            if memory_session_key:
+                p_hash = _persona_hash(f"{p_hash}:{memory_session_key}")
             session_key = f"{account_id.strip()}:{chat_key.strip()}"
             lock = self._get_session_lock(session_key)
 
@@ -1090,7 +1098,9 @@ class AgyCliClient:
                     should_rotate = False
                     carry_handoff = ""
                     if existing is not None:
-                        persona_changed = bool(existing.persona_hash and existing.persona_hash != p_hash)
+                        persona_changed = bool(
+                            (existing.persona_hash or memory_session_key) and existing.persona_hash != p_hash
+                        )
                         model_changed = existing.model != model
                         idle_expired = (now_wall - existing.updated_ts) >= self._config.agy_idle_reset_sec
                         hit_capacity = (
@@ -1245,6 +1255,7 @@ class AgyCliClient:
         clear_generation: int | tuple = 0,
         long_clear_generation: tuple[int, int, int] | None = None,
         generation_is_current: Callable[[], bool] | None = None,
+        memory_session_key: str = "",
         handoff_context: CallContext | None = None,
     ) -> tuple[str, UsageReport]:
         """Run one metered exchange and retain the AGY session for scoped conversations."""
@@ -1257,6 +1268,7 @@ class AgyCliClient:
                     long_memory_block=leading_context, clear_generation=clear_generation,
                     model_override=model_override, stream_budget=budget, handoff_context=handoff_context,
                     long_clear_generation=long_clear_generation, generation_is_current=generation_is_current,
+                    memory_session_key=memory_session_key,
                 )
             except (AgyError, OSError) as exc:
                 raise self._runtime_error(exc, budget) from None
@@ -1324,6 +1336,8 @@ class AgyCliClient:
         images: Sequence[ImageAttachment] | None = None,
         long_memory_block: str = "",
         model_override: str | None = None,
+        memory_session_key: str = "",
+        generation_is_current: Callable[[], bool] | None = None,
     ) -> tuple[str, str | None]:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1344,6 +1358,8 @@ class AgyCliClient:
             long_memory_block=long_memory_block,
             images=images,
             model_override=model_override,
+            memory_session_key=memory_session_key,
+            generation_is_current=generation_is_current,
         )
         stripped, chosen = extract_sticker_tag(raw, allowed_categories=valid_cats)
         cleaned = sanitize_spoken_text(stripped, self._config.max_reply_chars)
@@ -1367,6 +1383,8 @@ class AgyCliClient:
         images: Sequence[ImageAttachment] | None = None,
         long_memory_block: str = "",
         model_override: str | None = None,
+        memory_session_key: str = "",
+        generation_is_current: Callable[[], bool] | None = None,
     ) -> BilingualReply:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1387,6 +1405,8 @@ class AgyCliClient:
             long_memory_block=long_memory_block,
             images=images,
             model_override=model_override,
+            memory_session_key=memory_session_key,
+            generation_is_current=generation_is_current,
         )
         parsed = _parse_bilingual_json(raw)
         if parsed is not None:

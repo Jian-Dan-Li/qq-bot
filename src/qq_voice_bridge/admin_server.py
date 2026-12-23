@@ -221,7 +221,8 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
         app.router.add_get("/api/long-memory", self._handle_list_long_memory)
         app.router.add_post("/api/long-memory/add", self._handle_add_long_memory)
-        app.router.add_post("/api/long-memory/delete", self._handle_delete_long_memory)
+        for action in ("update", "pin", "archive", "restore", "resolve-conflict", "merge-duplicate", "delete"):
+            app.router.add_post(f"/api/long-memory/{action}", self._handle_mutate_long_memory)
         app.router.add_post("/api/long-memory/clear", self._handle_clear_long_memory)
         app.router.add_post("/api/agy/reset-session", self._handle_reset_agy_session)
         app.router.add_post("/api/agy/model", self._handle_set_agy_model)
@@ -455,9 +456,9 @@ class AdminServer(SettingsHandlers, StickerHandlers):
                 else None
             )
             long_memory_summary = (
-                await asyncio.to_thread(self._worker.long_memory.summary, active_account)
+                await asyncio.to_thread(self._worker.long_memory.dashboard_overview, active_account)
                 if (self._worker.long_memory is not None and active_account)
-                else {"total_facts": 0, "chats": [], "agy_sessions": []}
+                else {"total_facts": 0, "chats": [], "agy_sessions": [], "counts": {}, "telemetry": {}}
             )
             memories = (
                 await asyncio.to_thread(self._worker.memory.summary, active_account)
@@ -472,6 +473,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             ):
                 break
             session = after
+        else:
+            active_account = None
+            memories = []
+            long_memory_summary = {"total_facts": 0, "chats": [], "agy_sessions": [], "counts": {}, "telemetry": {}}
         current_mode = self._settings.get_mode(session.account_id) if session.account_id else None
         payload: dict[str, Any] = {
             "health_stats": self._health_stats.snapshot(),
@@ -515,6 +520,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             "agy_allow_web_search": self._config.agy_allow_web_search,
             "long_memory_enabled": self._config.long_memory_enabled,
             "long_memory_summary": long_memory_summary,
+            "long_memory": long_memory_summary,
             "worker": {
                 "busy": self._worker.is_busy,
                 "pending": self._worker.pending_count,

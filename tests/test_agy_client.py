@@ -489,7 +489,7 @@ async def test_worker_hybrid_routing_and_fallback_and_long_memory(tmp_path: Path
     # Core group 30001 opts into Agy + long memory; noisy group 30002 stays on cloud default
     settings.set_group_policy("30001", {"llm_route": "agy", "long_memory_enabled": True})
     long_mem = LongTermMemoryStore(cfg.long_memory_file)
-    long_mem.add_fact("10001", "private:20001", "用户最喜欢猫系搭子", importance=0.9, source="manual")
+    long_mem.add_fact("10001", "private:20001", "用户最喜欢猫系搭子和抹茶蛋糕", importance=0.9, source="manual")
 
     transport = _StubTransport()
     cloud_llm = _StubCloudLLM()
@@ -510,7 +510,7 @@ async def test_worker_hybrid_routing_and_fallback_and_long_memory(tmp_path: Path
             CommandTask(
                 request_id="r1", account_id="10001", connection_id="conn-1",
                 chat_type="private", target_id="20001", sender_id="20001", message_id="m1",
-                command="chat", argument="记住我最喜欢吃抹茶蛋糕",
+                command="chat", argument="我最喜欢吃抹茶蛋糕",
             )
         )
         assert len(agy.calls) == 1
@@ -518,7 +518,7 @@ async def test_worker_hybrid_routing_and_fallback_and_long_memory(tmp_path: Path
         assert transport.sent[-1][2] == "AGY高智商回复"
         # Rule extraction saved new fact
         facts = long_mem.list_facts("10001", chat_key="private:20001")
-        assert any("抹茶蛋糕" in f.content for f in facts)
+        assert any(f.content == "我最喜欢吃抹茶蛋糕" for f in facts)
 
         # 2. Core group 30001 -> routes to Agy
         await worker.process_one(
@@ -548,7 +548,7 @@ async def test_worker_hybrid_routing_and_fallback_and_long_memory(tmp_path: Path
             CommandTask(
                 request_id="r4", account_id="10001", connection_id="conn-1",
                 chat_type="private", target_id="20001", sender_id="20001", message_id="m4",
-                command="chat", argument="帮我想想晚上吃什么",
+                command="chat", argument="你记得我喜欢什么吗",
             )
         )
         assert len(cloud_llm.calls) == 2
@@ -626,7 +626,9 @@ async def test_admin_long_memory_endpoints(tmp_path: Path) -> None:
             # Delete fact (rejects bool as int)
             r_bool = await client.post("/api/long-memory/delete", headers=headers, json={"id": True})
             assert r_bool.status == 400
-            r3 = await client.post("/api/long-memory/delete", headers=headers, json={"id": fact_id})
+            r3 = await client.post(
+                "/api/long-memory/delete", headers=headers, json={"id": fact_id, "revision": facts[0]["revision"]},
+            )
             assert r3.status == 200
             assert (await r3.json())["deleted"] is True
 

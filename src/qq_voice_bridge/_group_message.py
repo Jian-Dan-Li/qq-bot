@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from ._group_policy import GroupPolicy
+from ._memory_intelligence import is_explicit_memory_request
 from ._message_content import (
     _CQ_TAG_RE,
     _extract_sender_id,
@@ -222,7 +223,8 @@ async def _handle_group_message(
     ambient_buf = handler._group_ambient.setdefault(target_id, deque(maxlen=8))
     speaker_tag = _format_group_speaker_tag(sender_id)
     is_draw = owner_slash is not None and owner_slash[0] == "draw"
-    if plain_text and not is_draw:
+    memory_request = policy.long_memory_enabled and bool(rich_text) and is_explicit_memory_request(rich_text)
+    if plain_text and not is_draw and not memory_request:
         ambient_buf.append(f"[{speaker_tag}]: {plain_text}")
     handler._record_group_speaker(target_id, sender_id, now)
 
@@ -237,7 +239,7 @@ async def _handle_group_message(
     summary_speaker = _sanitize_summary_speaker(event, sender_id)
 
     is_mentioned = account_id in mentions
-    is_direct = is_mentioned or is_reply_to_bot
+    is_direct = is_mentioned or is_reply_to_bot or memory_request
     is_at_all_only = ("all" in mentions) and not is_direct
     is_keyword_hit = (
         not policy.muted
@@ -272,7 +274,7 @@ async def _handle_group_message(
             if is_sum_intent:
                 summary_arg = extracted_scope
 
-    if not is_draw and summary_arg is None and plain_text and not _is_summary_noise(plain_text):
+    if not is_draw and not memory_request and summary_arg is None and plain_text and not _is_summary_noise(plain_text):
         summary_buf.append((msg_epoch, message_id, summary_speaker, plain_text[:160]))
 
     if policy.muted:
@@ -400,6 +402,8 @@ async def _handle_group_message(
                     command, argument = ("chat", "请看我引用的上面这条消息，直接自然回应一下。")
             else:
                 return False
+        elif memory_request:
+            command, argument = ("chat", rich_text)
         else:
             parsed = parse_command(rich_text, natural_chat=handler._config.natural_chat_enabled)
             if parsed is None:
@@ -468,6 +472,7 @@ async def _handle_group_message(
         image_urls=task_images,
         ambient_context=ambient_snapshot,
         enqueued_monotonic=now,
+        is_quote_only=not plain_text and bool(quoted_context),
     )
     if not await handler._enqueue(task):
         return False

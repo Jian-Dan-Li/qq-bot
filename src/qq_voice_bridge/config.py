@@ -321,6 +321,7 @@ class BridgeConfig:
     llm_smart_routing_enabled: bool = False
     llm_context_summary_enabled: bool = True
     llm_budget_retention_days: int = DEFAULT_RETENTION_DAYS
+    long_memory_max_tokens: int = 256
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -632,6 +633,7 @@ class BridgeConfig:
             ),
             long_memory_max_facts=_parse_int(os.getenv("LONG_MEMORY_MAX_FACTS"), 200, minimum=20),
             long_memory_recall_limit=_parse_int(os.getenv("LONG_MEMORY_RECALL_LIMIT"), 6, minimum=1, maximum=20),
+            long_memory_max_tokens=_parse_int(os.getenv("LONG_MEMORY_MAX_TOKENS"), 256, minimum=0, maximum=2048),
             long_memory_group_bridge_enabled=_parse_bool(
                 os.getenv("LONG_MEMORY_GROUP_BRIDGE_ENABLED"), True
             ),

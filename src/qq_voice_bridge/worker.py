@@ -5,6 +5,7 @@ import logging
 import random
 import time
 from collections import OrderedDict, deque
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
@@ -13,7 +14,7 @@ from ._bilibili import BilibiliResolver
 from ._group_message import OWNER_ONLY_COMMANDS
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from ._rich_message import FORWARD_UNAVAILABLE
-from .agy_client import AgyCliClient
+from .agy_client import AgyCliClient, _persona_hash
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
     BUSY_NOTICE_COOLDOWN_SEC, MAX_BUSY_NOTICES, TEXT_BUSY_MESSAGE, DeliveryTimeout,
@@ -34,11 +35,14 @@ from .llm_client import (
 from .long_memory import (
     LongTermMemoryStore,
     build_fact_extraction_prompts,
-    extract_scoped_rule_facts,
     parse_extracted_scoped_facts,
 )
+from ._memory_intelligence import (
+    MemoryAssertion, analyze_utterance, classify_fact_relation, is_explicit_unstructured_assertion, is_memory_command_form,
+    normalize_memory_text, reliable_user_text,
+)
 from .memory import ConversationMemoryStore
-from .models import ChatType, CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
+from .models import ChatMessage, ChatType, CommandTask, ImageAttachment, ReplyMode, SessionState, TaskLogEntry
 from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
@@ -47,6 +51,9 @@ from .tts_client import (
 )
 
 logger = logging.getLogger(__name__)
+_memory_delivery_guard: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
+    "memory_delivery_guard", default=None,
+)
 
 TEXT_LLM_ERROR_MESSAGE = "抱歉，刚才走神没连上大脑，稍后再试试吧。"
 MEMORY_CLEARED_MESSAGE = "好哒，刚才的聊天记忆已经清空啦，我们重新开始聊吧。"
@@ -130,6 +137,7 @@ class BridgeWorker(WorkerDelivery):
         self._agy: AgyCliClient | None = agy_client
         self._extract_counters: dict[tuple[str, str], int] = {}
         self._extract_tasks: set[asyncio.Task[None]] = set()
+        self._extract_scopes: set[tuple[str, str]] = set()
         self._random = random_fn or random.random
         self._crowd_checker = crowd_checker
         self._ban_checker: Callable[[str], bool] | None = None
@@ -525,6 +533,9 @@ class BridgeWorker(WorkerDelivery):
             and self._ban_checker(task.target_id)
         ):
             return False, "group_banned"
+        guard = _memory_delivery_guard.get()
+        if guard is not None and guard[0] == task.request_id and not guard[1]():
+            return False, "memory_context_changed"
         current_version = self._settings.get_version(task.account_id)
         if current_version != expected_mode_version:
             return False, "mode_switched_during_processing"
@@ -539,6 +550,7 @@ class BridgeWorker(WorkerDelivery):
         if self._config.agy_enabled and self._agy is not None:
             budget = max(budget, self._config.agy_timeout_sec + self._config.llm_timeout_sec)
         token = generation_deadline.set(start_ts + budget)
+        guard_token = _memory_delivery_guard.set(None)
         try:
             await self._process_one(task, start_ts, budget)
         except TimeoutError as exc:
@@ -548,6 +560,7 @@ class BridgeWorker(WorkerDelivery):
                 status="timeout", start_ts=start_ts, detail=str(exc) or "stage deadline expired",
             )
         finally:
+            _memory_delivery_guard.reset(guard_token)
             generation_deadline.reset(token)
 
     async def _process_one(self, task: CommandTask, start_ts: float, budget: float) -> None:
@@ -622,6 +635,9 @@ class BridgeWorker(WorkerDelivery):
             await _worker_commands.handle_owner_command(self, task, mode, mode_version, start_ts)
             return
 
+        if await _worker_commands.handle_memory_command(self, task, mode, mode_version, start_ts):
+            return
+
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.
         memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
         long_memory_generation = (
@@ -680,6 +696,8 @@ class BridgeWorker(WorkerDelivery):
             )
             return
 
+        if reply.memory_is_current is not None:
+            _memory_delivery_guard.set((task.request_id, reply.memory_is_current))
         # Re-check validity before delivery / TTS
         valid, reason = self._is_task_still_valid(task, mode_version)
         if not valid:
@@ -798,19 +816,21 @@ class BridgeWorker(WorkerDelivery):
                 self._memory.append_turn, "persona_hash"
             ):
                 append_kwargs["persona_hash"] = reply.persona_hash
-            self._memory.append_turn(
-                task.account_id,
-                task.chat_key,
-                reply.memory_user_text,
-                assistant_memory_text,
-                **append_kwargs,
-            )
+            if not reply.memory_derived_reply:
+                self._memory.append_turn(
+                    task.account_id,
+                    task.chat_key,
+                    reply.memory_user_text,
+                    assistant_memory_text,
+                    **append_kwargs,
+                )
             await self._maybe_update_long_memory(
                 task,
                 reply.memory_user_text,
                 memory_generation,
                 long_memory_generation=long_memory_generation,
                 used_agy=reply.used_agy,
+                persona_key=reply.persona_hash,
             )
 
     def _is_long_memory_active(self, task: CommandTask) -> bool:
@@ -823,160 +843,168 @@ class BridgeWorker(WorkerDelivery):
             return policy.long_memory_enabled
         return False
 
-    async def _maybe_update_long_memory(
-        self,
-        task: CommandTask,
-        user_text: str,
-        memory_generation: tuple[int, int, int],
-        *,
-        long_memory_generation: tuple[int, int, int] | None = None,
-        used_agy: bool = False,
-    ) -> None:
-        if self._long_memory is None or not self._is_long_memory_active(task):
+    def _commit_memory_evidence(
+        self, account_id, chat_key, evidence, short_generation, long_generation, *,
+        persona_key, event_id, importance=.8, category=None, source_type="rule",
+    ):
+        store = self._long_memory
+        if store is None or self._stop_event.is_set():
             return
-        if memory_generation != self._memory.get_clear_generation(task.account_id, task.chat_key):
-            return
-        expected_long_gen = (
-            long_memory_generation
-            if long_memory_generation is not None
-            else self._long_memory.get_clear_generation(task.account_id, task.chat_key)
-        )
-        # 1. Zero-token rule extraction (scoped: private->owner/fact, group->public/member|slang)
-        rule_facts = extract_scoped_rule_facts(
-            user_text, chat_type=task.chat_type, speaker_id=task.sender_id
-        )
-        if rule_facts:
-            def _write_rule_facts() -> None:
-                assert self._long_memory is not None
-                for fact_text, importance, category in rule_facts:
-                    self._long_memory.add_fact(
-                        task.account_id,
-                        task.chat_key,
-                        fact_text,
-                        speaker_id=task.sender_id,
-                        importance=importance,
-                        source="auto",
-                        category=category,
-                        expected_generation=expected_long_gen,
-                    )
+        with self._memory.guard_generation(account_id, chat_key, short_generation) as current:
+            if not current or self._stop_event.is_set():
+                return
+            if store.get_clear_generation(account_id, chat_key) != long_generation:
+                return
+            selected_category = category or "fact"
+            session = self._transport.session_state
+            if not session.connected or not session.authorized or session.account_id != account_id:
+                return
+            persona = self._settings.get_persona()
+            if chat_key.startswith("group:"):
+                policy = self._settings.resolve_group_policy(chat_key[6:], self._config)
+                if policy.muted or not policy.long_memory_enabled:
+                    return
+                persona = policy.persona or persona
+                if evidence.subject_id == chat_key:
+                    selected_category = {"slang": "slang", "event": "moment"}.get(evidence.slot, "fact")
+                else:
+                    selected_category = "member"
+            if persona_key and _persona_hash(persona) != persona_key:
+                return
+            store.add_fact(
+                account_id, chat_key, evidence.content, source="auto", importance=importance,
+                speaker_id=evidence.speaker_id, subject_id=evidence.subject_id, persona_key=persona_key,
+                kind=evidence.kind, slot=evidence.slot, polarity=evidence.polarity,
+                confidence=evidence.confidence, is_correction=evidence.is_correction,
+                event_id=event_id, category=selected_category, expected_generation=long_generation,
+                source_type=source_type,
+            )
 
+    async def _maybe_update_long_memory(
+        self, task: CommandTask, user_text: str, memory_generation: tuple[int, int, int], *,
+        long_memory_generation: tuple[int, int, int] | None = None,
+        used_agy: bool = False, persona_key: str = "",
+    ) -> None:
+        store = self._long_memory
+        if store is None or not self._is_long_memory_active(task) or task.is_chime_in or task.is_quote_only:
+            return
+        # The event argument is the sender's own text; quoted and ambient content are separate fields.
+        text = task.argument
+        if not reliable_user_text(text) or is_memory_command_form(text):
+            return
+        scope = (task.account_id, task.chat_key)
+        if memory_generation != self._memory.get_clear_generation(*scope):
+            return
+        expected_long = long_memory_generation if long_memory_generation is not None else store.get_clear_generation(*scope)
+        event_id = task.message_id or task.request_id
+        evidence = analyze_utterance(text, speaker_id=task.sender_id, chat_type=task.chat_key)
+        if evidence is None and not is_explicit_unstructured_assertion(text):
+            return
+        if evidence is not None:
             try:
-                await asyncio.to_thread(_write_rule_facts)
+                await asyncio.to_thread(
+                    self._commit_memory_evidence, *scope, evidence, memory_generation, expected_long,
+                    persona_key=persona_key, event_id=event_id,
+                )
             except Exception as exc:
                 logger.warning("Rule long-memory write skipped (%s).", type(exc).__name__)
-        # 2. Periodic async LLM extraction every 4 turns (non-blocking, bounded)
-        scope = (task.account_id, task.chat_key)
         count = self._extract_counters.get(scope, 0) + 1
         self._extract_counters[scope] = count
         if len(self._extract_counters) > 512:
             self._extract_counters.pop(next(iter(self._extract_counters)), None)
-        allow_cloud_extract = self._config.agy_fallback_to_cloud or (
-            self._llm_runtime is None and not used_agy
-        )
+        allow_cloud = self._config.agy_fallback_to_cloud or (self._llm_runtime is None and not used_agy)
         if (
-            allow_cloud_extract
-            and count % 4 == 0
-            and not self._stop_event.is_set()
+            allow_cloud and count % 4 == 0 and not self._stop_event.is_set()
+            and scope not in self._extract_scopes and len(self._extract_tasks) < 4
             and (self._llm_runtime is not None or hasattr(self._llm, "extract_long_term_facts"))
-            and len(self._extract_tasks) < 4
         ):
-            history_snapshot = self._memory.get_history(task.account_id, task.chat_key)[-8:]
-            bg_task = asyncio.create_task(
+            self._extract_scopes.add(scope)
+            job = asyncio.create_task(
                 self._extract_facts_background(
-                    task.account_id,
-                    task.chat_key,
-                    task.sender_id,
-                    history_snapshot,
-                    memory_generation,
-                    expected_long_gen,
-                    chat_type=task.chat_type,
-                    **({"agy_origin": used_agy} if self._llm_runtime is not None else {}),
+                    *scope, task.sender_id, [ChatMessage("user", text)], memory_generation,
+                    expected_long, chat_type=task.chat_type, agy_origin=used_agy,
+                    event_id=event_id, persona_key=persona_key,
                 ),
                 name=f"long-memory-extract:{task.chat_key}",
             )
-            self._extract_tasks.add(bg_task)
-            bg_task.add_done_callback(self._extract_tasks.discard)
+            self._extract_tasks.add(job)
+
+            def finish(completed):
+                self._extract_tasks.discard(completed)
+                self._extract_scopes.discard(scope)
+                if not completed.cancelled():
+                    completed.exception()
+
+            job.add_done_callback(finish)
 
     async def _extract_facts_background(
-        self,
-        account_id: str,
-        chat_key: str,
-        speaker_id: str,
-        turns: list,
+        self, account_id: str, chat_key: str, speaker_id: str, turns: list,
         expected_generation: tuple[int, int, int],
-        expected_long_generation: tuple[int, int, int] | None = None,
-        *,
-        chat_type: str | None = None,
-        agy_origin: bool = False,
+        expected_long_generation: tuple[int, int, int] | None = None, *,
+        chat_type: str | None = None, agy_origin: bool = False,
+        event_id: str = "", persona_key: str = "",
     ) -> None:
-        if self._long_memory is None or self._stop_event.is_set():
+        store = self._long_memory
+        if store is None or self._stop_event.is_set():
             return
         eff_chat_type = chat_type or ("group" if chat_key.startswith("group:") else "private")
+        # Never attribute other speakers' history or assistant replies to this event.
+        user = next((turn for turn in reversed(turns) if turn.role == "user"), None)
+        if user is None or not reliable_user_text(user.content) or is_memory_command_form(user.content):
+            return
         if expected_long_generation is None:
-            expected_long_generation = self._long_memory.get_clear_generation(account_id, chat_key)
-        try:
-            existing_facts = await asyncio.to_thread(
-                self._long_memory.list_facts, account_id, chat_key=chat_key, limit=15
+            expected_long_generation = store.get_clear_generation(account_id, chat_key)
+
+        def current() -> bool:
+            return (
+                not self._stop_event.is_set()
+                and expected_generation == self._memory.get_clear_generation(account_id, chat_key)
+                and expected_long_generation == store.get_clear_generation(account_id, chat_key)
             )
-        except Exception as exc:
-            logger.debug("Background long-memory list skipped (%s).", type(exc).__name__)
+
+        if not current():
             return
-        existing = [f.content for f in existing_facts]
-        sys_prompt, user_prompt = build_fact_extraction_prompts(
-            turns, existing, chat_type=eff_chat_type
-        )
-        if not sys_prompt or not user_prompt:
-            return
+        sys_prompt, user_prompt = build_fact_extraction_prompts([user], [], chat_type=eff_chat_type)
+        sys_prompt += "\n只提取这条用户原话明确声明的事实。不得推断、补充或将引用当作自述。"
         try:
             async with asyncio.timeout(min(self._config.llm_timeout_sec, 15.0)):
                 if self._llm_runtime is not None:
                     if not self._config.agy_fallback_to_cloud:
                         return
-                    target = chat_key.partition(":")[2]
                     ctx = CallContext(
-                        account_id=account_id, chat_type=eff_chat_type, chat_target=target,
+                        account_id=account_id, chat_type=eff_chat_type, chat_target=chat_key.partition(":")[2],
                         sender_id=speaker_id, purpose="extract", agy_origin=agy_origin, cloud_only=True,
                     )
-                    def current() -> bool:
-                        return (self._long_memory is not None
-                                and expected_generation == self._memory.get_clear_generation(account_id, chat_key)
-                                and expected_long_generation == self._long_memory.get_clear_generation(account_id, chat_key))
                     raw = await self._llm_runtime.extract_long_term_facts(
                         sys_prompt, user_prompt, call_ctx=ctx,
                         context=ContextInput(
-                            user_prompt, account_id=account_id, chat_key=chat_key,
+                            user_prompt, account_id=account_id, chat_key=chat_key, persona_hash=persona_key,
                             clear_generation=expected_generation, long_clear_generation=expected_long_generation,
                             generation_is_current=current,
                         ),
                     )
                 else:
-                    raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)  # type: ignore[attr-defined]
+                    raw = await self._llm.extract_long_term_facts(sys_prompt, user_prompt)
+            if not current():
+                return
+            original = analyze_utterance(user.content, speaker_id=speaker_id, chat_type=chat_key)
+            for text, importance, category in parse_extracted_scoped_facts(raw):
+                proposed = analyze_utterance(text, speaker_id=speaker_id, chat_type=chat_key)
+                if original and proposed and classify_fact_relation(original, proposed).endswith("duplicate"):
+                    evidence = original
+                elif (
+                    original is None and is_explicit_unstructured_assertion(user.content)
+                    and normalize_memory_text(text) == normalize_memory_text(user.content)
+                ):
+                    evidence = MemoryAssertion(text, "fact", "", 1, speaker_id, speaker_id, .65)
+                else:
+                    continue
+                await asyncio.to_thread(
+                    self._commit_memory_evidence, account_id, chat_key, evidence, expected_generation,
+                    expected_long_generation, persona_key=persona_key,
+                    event_id=event_id or f"legacy:{user.timestamp}", importance=importance, category=category,
+                    source_type="extract",
+                )
+                break
         except Exception as exc:
             logger.debug("Background long-memory extraction skipped (%s).", type(exc).__name__)
-            return
-        if self._stop_event.is_set():
-            return
-        if expected_generation != self._memory.get_clear_generation(account_id, chat_key):
-            return
-        extracted = parse_extracted_scoped_facts(raw)
-        if not extracted:
-            return
-
-        def _commit_extracted() -> None:
-            assert self._long_memory is not None
-            for fact_text, importance, category in extracted:
-                self._long_memory.add_fact(
-                    account_id,
-                    chat_key,
-                    fact_text,
-                    speaker_id=speaker_id,
-                    importance=importance,
-                    source="auto",
-                    category=category,
-                    expected_generation=expected_long_generation,
-                )
-
-        try:
-            await asyncio.to_thread(_commit_extracted)
-        except Exception as exc:
-            logger.debug("Background long-memory commit skipped (%s).", type(exc).__name__)

@@ -532,28 +532,54 @@
         <div class="msg" id="memoryMsg" role="status"></div>
         <div class="long-memory-panel" id="longMemoryPanel">
           <div class="row digest-heading">
-            <h3>长期事实记忆</h3>
+            <h3>长期记忆</h3>
             <div class="row">
               <span class="meta" id="longMemoryCountMeta">0 条</span>
               <button class="secondary small" id="refreshLongMemoryBtn" type="button" disabled>刷新列表</button>
             </div>
           </div>
-          <p class="meta">跨天跨会话自动检索的客观事实（私聊默认开启，核心小群可在分群策略中开启）。</p>
-          <div class="long-memory-form">
-            <select id="longMemoryChatSelect" aria-label="长期记忆会话" disabled></select>
-            <select id="longMemoryCategorySelect" aria-label="长期记忆分类" disabled>
-              <option value="fact">常规事实</option>
-              <option value="member">群友印象</option>
-              <option value="slang">群梗黑话</option>
-              <option value="moment">群聊趣事</option>
-            </select>
-            <input type="text" id="longMemoryInput" maxlength="160" placeholder="手动添加一条要记住的事实（最多 160 字）" disabled />
-            <button class="secondary small" id="addLongMemoryBtn" type="button" disabled>添加记忆</button>
-          </div>
+          <dl class="long-memory-stats" id="longMemoryStats" aria-label="记忆检索与注入统计"></dl>
+          <div class="row long-memory-counts" id="longMemoryStatusCounts" aria-label="记忆状态计数"></div>
+          <form id="longMemoryFilters" class="long-memory-filters">
+            <label>状态
+              <select id="longMemoryStatusFilter" disabled>
+                <option value="all">全部</option><option value="active">活跃</option>
+                <option value="conflict">冲突</option><option value="duplicate">重复</option>
+                <option value="expired">过期</option><option value="archived">归档</option>
+                <option value="pending">待确认</option><option value="superseded">已替代</option>
+              </select>
+            </label>
+            <label>会话 <select id="longMemoryChatFilter" disabled><option value="">全部会话</option></select></label>
+            <label>主体 <input id="longMemorySubjectFilter" maxlength="128" placeholder="QQ 或 group:群号" disabled /></label>
+            <label>分类 <select id="longMemoryCategoryFilter" disabled><option value="">全部分类</option></select></label>
+            <label>类型 <select id="longMemoryKindFilter" disabled><option value="">全部类型</option></select></label>
+            <label>更新时间
+              <select id="longMemoryTimeFilter" disabled>
+                <option value="">全部时间</option><option value="24">近 24 小时</option>
+                <option value="168">近 7 天</option><option value="720">近 30 天</option>
+              </select>
+            </label>
+            <label class="long-memory-search">关键词 <input type="search" id="longMemorySearch" maxlength="160" placeholder="搜索记忆正文" disabled /></label>
+            <button type="submit" id="applyLongMemoryFilters" disabled>筛选</button>
+          </form>
+          <details class="long-memory-add">
+            <summary>添加记忆</summary>
+            <div class="long-memory-form">
+              <label>会话 <select id="longMemoryChatSelect" disabled></select></label>
+              <label>分类 <select id="longMemoryCategorySelect" disabled></select></label>
+              <label>类型 <select id="longMemoryKindSelect" disabled></select></label>
+              <label class="long-memory-check"><input type="checkbox" id="longMemoryPinnedInput" disabled /> 置顶并长期保留</label>
+              <label class="long-memory-add-content">正文
+                <input type="text" id="longMemoryInput" maxlength="160" placeholder="最多 160 字" disabled />
+              </label>
+              <button class="secondary" id="addLongMemoryBtn" type="button" disabled>保存记忆</button>
+            </div>
+          </details>
           <div class="msg" id="longMemoryMsg" role="status"></div>
           <div class="long-memory-list" id="longMemoryList">
             <div class="meta">暂无长期事实记忆</div>
           </div>
+          <button class="secondary long-memory-more" id="loadMoreLongMemoryBtn" type="button" hidden disabled>加载更多</button>
         </div>
       </section>
     </main>

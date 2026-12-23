@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import math
@@ -11,13 +10,21 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass
+import uuid
+from collections import OrderedDict
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Collection, Iterator, Sequence
+from weakref import WeakValueDictionary
 
 from ._llm_prompts import sanitize_error_detail
+from ._memory_intelligence import (
+    DEFAULT_TTL, MEMORY_KINDS, MEMORY_STATUSES, classify_fact_relation,
+    contains_sensitive_text, compute_effective_score, memory_query_slots, should_recall_memory,
+)
 from .models import ChatMessage, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -111,28 +118,20 @@ def tokenize_cjk_terms(raw_text: str) -> list[str]:
 
 
 def _normalize_fact_text(raw: str) -> str:
-    text = " ".join((raw or "").split()).strip(" \t\r\n-•*·")
+    text = " ".join((raw or "").split()).strip(" \t\r\n•*·")
+    text = text.removeprefix("- ")
     if len(text) > _MAX_FACT_CHARS:
         text = text[: _MAX_FACT_CHARS - 1].rstrip("，、；：,;: ") + "…"
     return text
 
 
-def _fact_hash(text: str) -> str:
-    canonical = re.sub(r"[\s\W_]+", "", text.lower())
-    return hashlib.sha256((canonical or text.lower()).encode("utf-8")).hexdigest()[:24]
-
-
 def is_valid_fact_text(text: str) -> bool:
+    if not text or contains_sensitive_text(text) or _SENSITIVE_FACT_RE.search(text) or _PROMPT_INJECTION_RE.search(text):
+        return False
     cleaned = _normalize_fact_text(text)
     if len(cleaned) < 4:
         return False
-    if _TRIVIAL_FACT_RE.fullmatch(cleaned):
-        return False
-    if _SENSITIVE_FACT_RE.search(cleaned):
-        return False
-    if _PROMPT_INJECTION_RE.search(cleaned):
-        return False
-    return True
+    return not _TRIVIAL_FACT_RE.fullmatch(cleaned)
 
 
 def extract_scoped_rule_facts(
@@ -285,7 +284,7 @@ def parse_extracted_scoped_facts(
         else:
             continue
         cleaned = _normalize_fact_text(text)
-        if is_valid_fact_text(cleaned):
+        if is_valid_fact_text(text):
             results.append((cleaned, imp, cat))
     return results
 
@@ -381,21 +380,70 @@ class LongTermFact:
     scope: str = "owner"
     category: str = "fact"
 
+    kind: str = 'fact'
+    status: str = 'active'
+    slot: str = ''
+    polarity: int = 1
+    subject_id: str = ''
+    persona_key: str = ''
+    confidence: float = .8
+    pinned: bool = False
+    retention: str = 'normal'
+    expires_at: float | None = None
+    archived_at: float | None = None
+    last_confirmed_at: float = 0.0
+    supersedes_id: int | None = None
+    conflict_id: str | None = None
+    duplicate_of_id: int | None = None
+    evidence_event_id: str = ''
+    revision: int = 1
+    confirmation_count: int = 1
+
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "account_id": self.account_id,
-            "chat_key": self.chat_key,
-            "speaker_id": self.speaker_id,
-            "content": self.content,
-            "importance": round(self.importance, 2),
-            "source": self.source,
-            "scope": self.scope,
-            "category": self.category,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "hit_count": self.hit_count,
-        }
+        return {**asdict(self), "importance": round(self.importance, 2)}
+
+
+class FactRevisionConflictError(ValueError):
+    """The requested mutation lacks a matching fact revision."""
+
+
+_UNSET = object()
+_SCHEMA_VERSION = 2
+_ACTIVE_SQL = "status = 'active' AND (expires_at IS NULL OR expires_at > ?)"
+_DASHBOARD_STATUS = """CASE
+    WHEN status IN ('active', 'pending', 'conflict') AND expires_at <= unixepoch('now', 'subsec') THEN 'expired'
+    WHEN duplicate_of_id IS NOT NULL AND status IN ('pending', 'superseded') THEN 'duplicate'
+    ELSE status END"""
+_FACT_COLUMNS = {
+    'kind': "TEXT NOT NULL DEFAULT 'fact'",
+    'status': "TEXT NOT NULL DEFAULT 'active'",
+    'slot': "TEXT NOT NULL DEFAULT ''",
+    'polarity': 'INTEGER NOT NULL DEFAULT 1',
+    'subject_id': "TEXT NOT NULL DEFAULT ''",
+    'persona_key': "TEXT NOT NULL DEFAULT ''",
+    'confidence': 'REAL NOT NULL DEFAULT 0.8',
+    'pinned': 'INTEGER NOT NULL DEFAULT 0',
+    'retention': "TEXT NOT NULL DEFAULT 'normal'",
+    'expires_at': 'REAL DEFAULT NULL',
+    'archived_at': 'REAL DEFAULT NULL',
+    'last_confirmed_at': 'REAL NOT NULL DEFAULT 0',
+    'supersedes_id': 'INTEGER DEFAULT NULL',
+    'conflict_id': 'TEXT DEFAULT NULL',
+    'duplicate_of_id': 'INTEGER DEFAULT NULL',
+    'evidence_event_id': "TEXT NOT NULL DEFAULT ''",
+    'revision': 'INTEGER NOT NULL DEFAULT 1',
+    'confirmation_count': 'INTEGER NOT NULL DEFAULT 1',
+}
+
+
+class _DatabaseState:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.pending_generations: dict[str, int] = {}
+
+
+_DATABASE_STATES: WeakValueDictionary[Path, _DatabaseState] = WeakValueDictionary()
+_DATABASE_STATES_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -422,12 +470,17 @@ class LongTermMemoryStore:
     ) -> None:
         self._path = db_path
         self._max_facts = max(20, int(max_facts_per_chat))
-        self._lock = threading.RLock()
+        with _DATABASE_STATES_LOCK:
+            self._state = _DATABASE_STATES.setdefault(db_path.resolve(), _DatabaseState())
+        self._lock = self._state.lock
         self._fts_enabled = False
         self._initialized = False
-        self._global_clear_gen = 0
-        self._account_clear_gen: dict[str, int] = {}
-        self._chat_clear_gen: dict[tuple[str, str], int] = {}
+        self._pending_generations = self._state.pending_generations
+        self._telemetry = dict.fromkeys((
+            "recall_queries", "recall_skipped", "recall_hits", "injected_facts",
+            "estimated_injected_tokens",
+        ), 0)
+        self._account_telemetry: OrderedDict[str, dict[str, int]] = OrderedDict()
 
     def _ensure_initialized(self) -> None:
         if self._initialized:
@@ -457,164 +510,264 @@ class LongTermMemoryStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("PRAGMA foreign_keys=ON")
             yield conn
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
+    @staticmethod
+    def _verify_database(conn: sqlite3.Connection) -> None:
+        if [row[0] for row in conn.execute("PRAGMA quick_check")] != ["ok"]:
+            raise sqlite3.DatabaseError("Memory database integrity check failed")
+
+    def backup_database(self, dest_path: Path) -> Path:
+        """Create a verified, standalone snapshot without overwriting a file."""
+        dest = Path(dest_path)
         with self._lock:
-            with self._open_conn() as conn:
-                with conn:
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS facts (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            account_id TEXT NOT NULL,
-                            chat_key TEXT NOT NULL,
-                            speaker_id TEXT NOT NULL DEFAULT '',
-                            content TEXT NOT NULL,
-                            norm_hash TEXT NOT NULL,
-                            tokens TEXT NOT NULL DEFAULT '',
-                            importance REAL NOT NULL DEFAULT 0.6,
-                            source TEXT NOT NULL DEFAULT 'auto',
-                            created_at TEXT NOT NULL,
-                            updated_at TEXT NOT NULL,
-                            last_hit_at TEXT NOT NULL,
-                            hit_count INTEGER NOT NULL DEFAULT 0,
-                            scope TEXT NOT NULL DEFAULT 'owner',
-                            category TEXT NOT NULL DEFAULT 'fact',
-                            UNIQUE(account_id, chat_key, norm_hash)
-                        )
-                        """
+            if not self._path.is_file():
+                raise FileNotFoundError("Memory database does not exist")
+            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            try:
+                with (
+                    closing(sqlite3.connect(self._path.resolve().as_uri() + "?mode=ro", uri=True)) as source,
+                    closing(sqlite3.connect(dest)) as target,
+                ):
+                    source.backup(target)
+                    self._verify_database(target)
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
+        return dest
+
+    def _init_db(self) -> None:
+        with self._lock, self._open_conn() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > _SCHEMA_VERSION:
+                raise sqlite3.DatabaseError("Unsupported memory schema version")
+            if version < _SCHEMA_VERSION:
+                if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    suffix = self._path.suffix or ".db"
+                    dest = self._path.with_name(
+                        f"{self._path.stem}.backup-v{version}-{time.time_ns()}{suffix}"
                     )
-                    fact_cols = {
-                        str(row["name"])
-                        for row in conn.execute("PRAGMA table_info(facts)").fetchall()
-                    }
-                    if "scope" not in fact_cols:
-                        conn.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'owner'")
-                        conn.execute("UPDATE facts SET scope = 'public' WHERE chat_key LIKE 'group:%'")
-                    if "category" not in fact_cols:
-                        conn.execute("ALTER TABLE facts ADD COLUMN category TEXT NOT NULL DEFAULT 'fact'")
-                    conn.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(account_id, chat_key, importance DESC, updated_at DESC)"
-                    )
-                    conn.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_facts_bridge ON facts(account_id, scope, category, updated_at DESC)"
-                    )
-                    conn.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS agy_sessions (
-                            account_id TEXT NOT NULL,
-                            chat_key TEXT NOT NULL,
-                            conversation_id TEXT NOT NULL,
-                            model TEXT NOT NULL,
-                            turn_count INTEGER NOT NULL DEFAULT 0,
-                            updated_ts REAL NOT NULL,
-                            persona_hash TEXT NOT NULL DEFAULT '',
-                            context_chars INTEGER NOT NULL DEFAULT 0,
-                            handoff_summary TEXT NOT NULL DEFAULT '',
-                            PRIMARY KEY (account_id, chat_key)
-                        )
-                        """
-                    )
-                    agy_cols = {
-                        str(row["name"])
-                        for row in conn.execute("PRAGMA table_info(agy_sessions)").fetchall()
-                    }
-                    if "context_chars" not in agy_cols:
-                        conn.execute(
-                            "ALTER TABLE agy_sessions ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"
-                        )
-                    if "handoff_summary" not in agy_cols:
-                        conn.execute(
-                            "ALTER TABLE agy_sessions ADD COLUMN handoff_summary TEXT NOT NULL DEFAULT ''"
-                        )
-                    try:
-                        conn.execute(
-                            """
-                            CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
-                                fact_id UNINDEXED,
-                                account_id UNINDEXED,
-                                chat_key UNINDEXED,
-                                tokens
-                            )
-                            """
-                        )
-                        missing_fts = conn.execute(
-                            """
-                            SELECT id, account_id, chat_key, tokens
-                            FROM facts
-                            WHERE tokens != ''
-                              AND id NOT IN (SELECT fact_id FROM facts_fts)
-                            """
-                        ).fetchall()
-                        if missing_fts:
-                            conn.executemany(
-                                "INSERT INTO facts_fts(fact_id, account_id, chat_key, tokens) VALUES (?, ?, ?, ?)",
-                                [
-                                    (int(r["id"]), str(r["account_id"]), str(r["chat_key"]), str(r["tokens"]))
-                                    for r in missing_fts
-                                ],
-                            )
-                        self._fts_enabled = True
-                    except sqlite3.OperationalError:
-                        self._fts_enabled = False
-                        logger.warning("SQLite FTS5 unavailable; falling back to Python token overlap recall.")
-                if os.name == "posix":
-                    try:
-                        os.chmod(self._path, 0o600)
-                    except OSError:
-                        pass
-                self._initialized = True
+                    self.backup_database(dest)
+                self._migrate_schema(conn)
+                conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+            for key, increment in self._pending_generations.items():
+                self._advance_generation(conn, key, increment)
+            fts_enabled = bool(conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'facts_fts'"
+            ).fetchone())
+        self._pending_generations.clear()
+        if os.name == "posix":
+            os.chmod(self._path, 0o600)
+        self._fts_enabled = fts_enabled
+        self._initialized = True
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id TEXT NOT NULL,
+                chat_key TEXT NOT NULL,
+                speaker_id TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                norm_hash TEXT NOT NULL,
+                tokens TEXT NOT NULL DEFAULT '',
+                importance REAL NOT NULL DEFAULT 0.6,
+                source TEXT NOT NULL DEFAULT 'auto',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_hit_at TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 0,
+                scope TEXT NOT NULL DEFAULT 'owner',
+                category TEXT NOT NULL DEFAULT 'fact',
+                UNIQUE(account_id, chat_key, norm_hash)
+            )
+            """
+        )
+        fact_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(facts)").fetchall()
+        }
+        if "scope" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'owner'")
+            conn.execute("UPDATE facts SET scope = 'public' WHERE chat_key LIKE 'group:%'")
+        if "category" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN category TEXT NOT NULL DEFAULT 'fact'")
+        if "speaker_id" not in fact_cols:
+            conn.execute("ALTER TABLE facts ADD COLUMN speaker_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_facts_scope ON facts(account_id, chat_key, importance DESC, updated_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_facts_bridge ON facts(account_id, scope, category, updated_at DESC)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS agy_sessions (
+                account_id TEXT NOT NULL,
+                chat_key TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                turn_count INTEGER NOT NULL DEFAULT 0,
+                updated_ts REAL NOT NULL,
+                persona_hash TEXT NOT NULL DEFAULT '',
+                context_chars INTEGER NOT NULL DEFAULT 0,
+                handoff_summary TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (account_id, chat_key)
+            )
+            """
+        )
+        agy_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(agy_sessions)").fetchall()
+        }
+        if "context_chars" not in agy_cols:
+            conn.execute(
+                "ALTER TABLE agy_sessions ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"
+            )
+        if "handoff_summary" not in agy_cols:
+            conn.execute(
+                "ALTER TABLE agy_sessions ADD COLUMN handoff_summary TEXT NOT NULL DEFAULT ''"
+            )
+        for name, definition in _FACT_COLUMNS.items():
+            if name not in fact_cols:
+                conn.execute(f"ALTER TABLE facts ADD COLUMN {name} {definition}")
+        # Old group labels include QQ suffixes, which cannot establish identity.
+        conn.execute("""
+            UPDATE facts SET subject_id = CASE
+                WHEN chat_key LIKE 'private:%' THEN substr(chat_key, 9)
+                WHEN chat_key LIKE 'group:%' AND category IN ('slang', 'moment') THEN chat_key
+                ELSE ''
+            END WHERE subject_id = ''
+        """)
+        conn.execute("""
+            UPDATE facts SET last_confirmed_at = COALESCE(unixepoch(updated_at), 0)
+            WHERE last_confirmed_at = 0
+        """)
+        statements = (
+            "CREATE TABLE IF NOT EXISTS memory_generations(scope_key TEXT PRIMARY KEY, gen INTEGER NOT NULL)",
+            """CREATE TABLE IF NOT EXISTS memory_evidence (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fact_id INTEGER NOT NULL REFERENCES facts(id) ON DELETE CASCADE,
+                event_id TEXT NOT NULL, speaker_id TEXT NOT NULL,
+                source_type TEXT NOT NULL, observed_at REAL NOT NULL,
+                UNIQUE(fact_id, event_id))""",
+            "CREATE INDEX IF NOT EXISTS idx_evidence_event ON memory_evidence(event_id, fact_id)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_active ON facts(account_id, chat_key, status, expires_at, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_subject ON facts(account_id, chat_key, subject_id, slot, status)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_category ON facts(account_id, status, category, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_conflict ON facts(conflict_id)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_expiry ON facts(expires_at) WHERE status IN ('active', 'pending', 'conflict')",
+            """CREATE INDEX IF NOT EXISTS idx_memory_baseline ON facts(
+                account_id, chat_key, status, pinned DESC, (source = 'manual') DESC, importance DESC, updated_at DESC)""",
+            """CREATE INDEX IF NOT EXISTS idx_memory_content ON facts(
+                account_id, chat_key, subject_id, persona_key, status, tokens)""",
+            "CREATE INDEX IF NOT EXISTS idx_memory_page ON facts(account_id, id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_memory_chat_page ON facts(account_id, chat_key, id DESC)",
+        )
+        for statement in statements:
+            conn.execute(statement)
+        rows = conn.execute("SELECT id, content FROM facts")
+        while batch := rows.fetchmany(500):
+            conn.executemany("UPDATE facts SET tokens = ? WHERE id = ?", [
+                (" ".join(tokenize_cjk_terms(row["content"])) if is_valid_fact_text(row["content"]) else "", row["id"])
+                for row in batch
+            ])
+        conn.execute("DROP TABLE IF EXISTS facts_fts")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE facts_fts USING fts5(account_scope, chat_scope, tokens)")
+        except sqlite3.OperationalError as exc:
+            if "no such module: fts5" not in str(exc):
+                raise
+            logger.warning("SQLite FTS5 unavailable; using scoped token matching.")
+        else:
+            self._rebuild_fts(conn)
+
+    @staticmethod
+    def _rebuild_fts(conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM facts_fts")
+        conn.execute("""
+            INSERT INTO facts_fts(rowid, account_scope, chat_scope, tokens)
+            SELECT id, 's' || lower(hex(account_id)), 's' || lower(hex(chat_key)), tokens
+            FROM facts WHERE tokens <> '' AND status = 'active'
+        """)
 
     def close(self) -> None:
         return None
 
-    def _sync_fts_row_locked(
-        self,
-        conn: sqlite3.Connection,
-        fact_id: int,
-        account_id: str,
-        chat_key: str,
-        token_str: str,
-    ) -> None:
+    @staticmethod
+    def _scope_token(value: str) -> str:
+        return "s" + value.encode("utf-8").hex()
+
+    @classmethod
+    def _fts_query(cls, terms: Sequence[str], account_id: str, chat_key: str | None = None) -> str:
+        scope = f'account_scope:{cls._scope_token(account_id)}'
+        if chat_key is not None:
+            scope += f' AND chat_scope:{cls._scope_token(chat_key)}'
+        lexical = " OR ".join(f'"{term}"' for term in terms)
+        return f'{scope} AND tokens:({lexical})'
+
+    def _sync_fts_row_locked(self, conn: sqlite3.Connection, fact_id: int) -> None:
         if not self._fts_enabled:
             return
-        conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
-        if token_str:
-            conn.execute(
-                "INSERT INTO facts_fts(fact_id, account_id, chat_key, tokens) VALUES (?, ?, ?, ?)",
-                (fact_id, account_id, chat_key, token_str),
-            )
+        conn.execute("DELETE FROM facts_fts WHERE rowid = ?", (fact_id,))
+        conn.execute("""
+            INSERT INTO facts_fts(rowid, account_scope, chat_scope, tokens)
+            SELECT id, 's' || lower(hex(account_id)), 's' || lower(hex(chat_key)), tokens
+            FROM facts WHERE id = ? AND status = 'active' AND tokens <> ''
+        """, (fact_id,))
 
-    def _delete_fts_rows_locked(self, conn: sqlite3.Connection, fact_ids: Sequence[int]) -> None:
-        if not self._fts_enabled or not fact_ids:
-            return
-        placeholders = ",".join("?" for _ in fact_ids)
-        conn.execute(f"DELETE FROM facts_fts WHERE fact_id IN ({placeholders})", tuple(fact_ids))
+    def _set_fact_fields(self, conn: sqlite3.Connection, row: sqlite3.Row, **fields) -> None:
+        columns = ", ".join(f"{name} = ?" for name in fields)
+        conn.execute(
+            f"UPDATE facts SET {columns}, revision = revision + 1 WHERE id = ?",
+            (*fields.values(), row["id"]),
+        )
+        if {"content", "status"} & fields.keys():
+            self._sync_fts_row_locked(conn, row["id"])
 
-    def _prune_chat_locked(self, conn: sqlite3.Connection, account_id: str, chat_key: str) -> None:
-        rows = conn.execute(
-            """
-            SELECT id FROM facts
-            WHERE account_id = ? AND chat_key = ?
-            ORDER BY
-                CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC,
-                importance DESC,
-                last_hit_at DESC,
-                id DESC
-            LIMIT -1 OFFSET ?
-            """,
-            (account_id, chat_key, self._max_facts),
+    def _prune_chat_locked(self, conn, account_id, chat_key, now, batch_size=200):
+        rows = conn.execute("""
+            SELECT * FROM facts WHERE account_id = ? AND chat_key = ? AND """ + _ACTIVE_SQL,
+            (account_id, chat_key, now),
         ).fetchall()
-        if not rows:
-            return
-        drop_ids = [int(r["id"]) for r in rows]
-        placeholders = ",".join("?" for _ in drop_ids)
-        conn.execute(f"DELETE FROM facts WHERE id IN ({placeholders})", tuple(drop_ids))
-        self._delete_fts_rows_locked(conn, drop_ids)
+        overflow = min(batch_size, len(rows) - self._max_facts)
+        if overflow <= 0:
+            return 0
+        eligible = [
+            row for row in rows if not row["pinned"] and row["retention"] != "permanent"
+        ]
+        eligible.sort(key=lambda row: (
+            row["source"] == "manual", compute_effective_score(row, now=now), row["id"],
+        ))
+        for row in eligible[:overflow]:
+            self._set_fact_fields(conn, row, status="archived", archived_at=now)
+        return min(overflow, len(eligible))
+
+    @contextmanager
+    def _write_transaction(self):
+        with self._lock:
+            self._ensure_initialized()
+            with self._open_conn() as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+
+    @staticmethod
+    def _expiry(value, kind, now):
+        if value is _UNSET:
+            ttl = DEFAULT_TTL.get(kind)
+            return now + ttl if ttl else None
+        if value is None:
+            return None
+        if type(value) not in (float, int) or not math.isfinite(value):
+            raise ValueError("Invalid memory expiry")
+        return float(value)
 
     @staticmethod
     def _row_to_fact(row: sqlite3.Row) -> LongTermFact:
@@ -637,6 +790,7 @@ class LongTermMemoryStore:
             hit_count=int(row["hit_count"]),
             scope=scope,
             category=category,
+            **{key: bool(row[key]) if key == "pinned" else row[key] for key in _FACT_COLUMNS},
         )
 
     def add_fact(
@@ -651,204 +805,287 @@ class LongTermMemoryStore:
         scope: str | None = None,
         category: str = "fact",
         expected_generation: tuple[int, int, int] | None = None,
+        kind: str = "fact",
+        slot: str = "",
+        polarity: int = 1,
+        subject_id: str = "",
+        persona_key: str = "",
+        confidence: float = .8,
+        pinned: bool = False,
+        retention: str = "normal",
+        expires_at: float | None = _UNSET,
+        is_correction: bool = False,
+        event_id: str = "",
+        allow_conflict: bool = True,
+        allow_cross_persona: bool = False,
+        status: str = "active",
+        replaces_fact: tuple[int, int] | None = None,
+        source_type: str | None = None,
     ) -> LongTermFact | None:
-        acct = account_id.strip()
-        chat = chat_key.strip()
-        if not acct or not chat:
+        acct, chat = account_id.strip(), chat_key.strip()
+        if not acct or not chat or not is_valid_fact_text(content):
             return None
+        if kind not in MEMORY_KINDS or status not in {"active", "pending"}:
+            return None
+        if type(polarity) is not int or polarity not in {-1, 1}:
+            return None
+        if type(importance) not in (int, float) or not math.isfinite(importance):
+            importance = .65
+        if type(confidence) not in (int, float) or not math.isfinite(confidence):
+            confidence = .8
+        if retention not in {"normal", "permanent"}:
+            raise ValueError("Invalid memory retention")
         cleaned = _normalize_fact_text(content)
-        if not is_valid_fact_text(cleaned):
-            return None
-        if not isinstance(importance, (int, float)) or isinstance(importance, bool) or not math.isfinite(importance):
-            importance = 0.65
-        imp = max(0.1, min(1.0, float(importance)))
-        src = "manual" if source == "manual" else "auto"
-        # Hard scope isolation invariant: group chats are strictly 'public'; private chats strictly 'owner'.
-        eff_scope = default_scope_for_chat(chat)
-        if scope is not None and scope in VALID_FACT_SCOPES:
-            if not chat.startswith("group:") and not chat.startswith("private:"):
-                eff_scope = scope
-        eff_cat = category.strip().lower() if isinstance(category, str) else "fact"
-        if eff_cat not in VALID_FACT_CATEGORIES:
-            eff_cat = "fact"
+        now = time.time()
         now_iso = utc_now_iso()
-        norm_hash = _fact_hash(cleaned)
-        token_str = " ".join(tokenize_cjk_terms(cleaned))
-
-        with self._lock:
-            if (
-                expected_generation is not None
-                and expected_generation != self.get_clear_generation(acct, chat)
-            ):
+        expiry = self._expiry(expires_at, kind, now)
+        speaker = speaker_id.strip()
+        subject = subject_id.strip() or speaker or (chat[8:] if chat.startswith("private:") else "")
+        persona = "" if allow_cross_persona else persona_key.strip()
+        event = event_id.strip()
+        eff_scope = default_scope_for_chat(chat)
+        if not chat.startswith(("group:", "private:")) and scope in VALID_FACT_SCOPES:
+            eff_scope = scope
+        cat = category.strip().lower() if isinstance(category, str) else "fact"
+        src = "manual" if source == "manual" else "auto"
+        evidence_source = source_type if source_type in ("rule", "command", "extract", "manual", "auto") else src
+        fields = dict(
+            account_id=acct, chat_key=chat, speaker_id=speaker, subject_id=subject,
+            persona_key=persona, content=cleaned, tokens=" ".join(tokenize_cjk_terms(cleaned)),
+            importance=max(.1, min(1., importance)), confidence=max(0., min(1., confidence)),
+            source=src, scope=eff_scope, category=cat if cat in VALID_FACT_CATEGORIES else "fact",
+            kind=kind, slot=slot.strip(), polarity=polarity, status=status, pinned=int(pinned is True),
+            retention=retention, expires_at=expiry, last_confirmed_at=now, updated_at=now_iso,
+        )
+        with self._write_transaction() as conn:
+            if expected_generation is not None and expected_generation != self._generation(conn, acct, chat):
                 return None
-            self._ensure_initialized()
-            with self._open_conn() as conn, conn:
-                existing = conn.execute(
-                    "SELECT id, content, tokens, importance, source, category FROM facts WHERE account_id = ? AND chat_key = ? AND norm_hash = ?",
-                    (acct, chat, norm_hash),
-                ).fetchone()
-                if existing is not None:
-                    fact_id = int(existing["id"])
-                    merged_imp = max(float(existing["importance"]), imp)
-                    if existing["source"] == "manual" and src == "auto":
-                        # Protect manually authored facts from being altered by automatic extraction.
-                        conn.execute(
-                            """
-                            UPDATE facts
-                            SET importance = ?, last_hit_at = ?
-                            WHERE id = ?
-                            """,
-                            (merged_imp, now_iso, fact_id),
-                        )
-                        sync_tokens = str(existing["tokens"])
-                    else:
-                        merged_src = "manual" if (existing["source"] == "manual" or src == "manual") else "auto"
-                        merged_cat = eff_cat if (eff_cat != "fact" or existing["category"] == "fact") else str(existing["category"])
-                        conn.execute(
-                            """
-                            UPDATE facts
-                            SET content = ?, tokens = ?, importance = ?, source = ?, scope = ?, category = ?, updated_at = ?, last_hit_at = ?
-                            WHERE id = ?
-                            """,
-                            (cleaned, token_str, merged_imp, merged_src, eff_scope, merged_cat, now_iso, now_iso, fact_id),
-                        )
-                        sync_tokens = token_str
-                else:
-                    cursor = conn.execute(
-                        """
-                        INSERT INTO facts(
-                            account_id, chat_key, speaker_id, content, norm_hash, tokens,
-                            importance, source, scope, category, created_at, updated_at, last_hit_at, hit_count
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                        """,
-                        (
-                            acct,
-                            chat,
-                            speaker_id.strip()[:32],
-                            cleaned,
-                            norm_hash,
-                            token_str,
-                            imp,
-                            src,
-                            eff_scope,
-                            eff_cat,
-                            now_iso,
-                            now_iso,
-                            now_iso,
-                        ),
+            if event:
+                replay = conn.execute("""
+                    SELECT f.* FROM memory_evidence e JOIN facts f ON f.id = e.fact_id
+                    WHERE e.event_id = ? AND f.account_id = ? AND f.chat_key = ?
+                      AND f.subject_id = ? AND f.persona_key = ?
+                    ORDER BY e.id LIMIT 1
+                """, (event, acct, chat, subject, persona)).fetchone()
+                if replay is not None:
+                    return self._row_to_fact(replay)
+
+            matches = self._find_relations(conn, fields, now, is_correction)
+            if replaces_fact is not None:
+                replacing = self._get_fact(conn, acct, *replaces_fact)
+                if (
+                    replacing is None or src != "manual" or not is_correction
+                    or any(replacing[key] != fields[key] for key in ("chat_key", "subject_id", "persona_key"))
+                    or replacing["status"] not in {"active", "conflict"}
+                ):
+                    raise FactRevisionConflictError("Memory is no longer available for correction")
+                matches = [(relation, row) for relation, row in matches if row["id"] != replacing["id"]]
+                if matches:
+                    raise FactRevisionConflictError("Correction overlaps another memory")
+                matches = [("update", replacing)]
+            duplicate = next((row for relation, row in matches if relation.endswith("duplicate")), None)
+            if duplicate is not None:
+                fact_id = duplicate["id"]
+                changes = dict(
+                    importance=max(duplicate["importance"], fields["importance"]),
+                    confidence=max(duplicate["confidence"], fields["confidence"]),
+                    confirmation_count=min(5, duplicate["confirmation_count"] + 1),
+                    last_confirmed_at=now,
+                )
+                if duplicate["source"] != "manual" or src == "manual":
+                    changes["updated_at"] = now_iso
+                    if src == "manual":
+                        changes["source"] = src
+                    if fields["category"] != "fact":
+                        changes["category"] = fields["category"]
+                    if pinned:
+                        changes["pinned"] = 1
+                    if retention == "permanent":
+                        changes["retention"] = retention
+                    if expiry is not None and duplicate["expires_at"] is not None:
+                        changes["expires_at"] = max(expiry, duplicate["expires_at"])
+                self._set_fact_fields(conn, duplicate, **changes)
+            else:
+                updates = [row for relation, row in matches if relation == "update"]
+                conflicts = [row for relation, row in matches if relation == "conflict"]
+                protected = [row for row in updates if src == "auto" and row["source"] == "manual"]
+                conflicts.extend(protected)
+                updates = [row for row in updates if row not in protected]
+                if conflicts and not allow_conflict:
+                    return None
+                if conflicts:
+                    fields["status"] = "conflict"
+                    fields["conflict_id"] = next(
+                        (row["conflict_id"] for row in conflicts if row["conflict_id"]), uuid.uuid4().hex
                     )
-                    assert cursor.lastrowid is not None
-                    fact_id = int(cursor.lastrowid)
-                    sync_tokens = token_str
-                self._sync_fts_row_locked(conn, fact_id, acct, chat, sync_tokens)
-                self._prune_chat_locked(conn, acct, chat)
-                row = conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone()
-                return self._row_to_fact(row) if row is not None else None
+                if updates:
+                    fields["supersedes_id"] = updates[0]["id"]
+                fields.update(
+                    created_at=now_iso, last_hit_at=now_iso,
+                    norm_hash=uuid.uuid4().hex, evidence_event_id=event,
+                )
+                placeholders = ", ".join("?" for _ in fields)
+                fact_id = conn.execute(
+                    f"INSERT INTO facts ({', '.join(fields)}) VALUES ({placeholders})",
+                    tuple(fields.values()),
+                ).lastrowid
+                for row in updates:
+                    self._set_fact_fields(conn, row, status="superseded", conflict_id=None)
+                self._mark_conflicts(conn, conflicts, fields.get("conflict_id"))
+                self._sync_fts_row_locked(conn, fact_id)
+                if replaces_fact is not None:
+                    self._advance_chat(conn, replacing)
+            if event:
+                conn.execute("""
+                    INSERT INTO memory_evidence(fact_id, event_id, speaker_id, source_type, observed_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (fact_id, event, speaker, evidence_source, now))
+            overflow = conn.execute("""
+                SELECT 1 FROM facts WHERE account_id = ? AND chat_key = ? AND """ + _ACTIVE_SQL + """
+                LIMIT 1 OFFSET ?
+            """, (acct, chat, now, self._max_facts)).fetchone()
+            if overflow:
+                self._prune_chat_locked(conn, acct, chat, now)
+            return self._row_to_fact(conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone())
+
+    @staticmethod
+    def _find_relations(conn, fields, now, is_correction):
+        slot = fields["slot"]
+        args = [fields[key] for key in ("account_id", "chat_key", "subject_id", "persona_key", "kind")]
+        query = """
+            SELECT * FROM facts WHERE account_id = ? AND chat_key = ? AND subject_id = ?
+            AND persona_key = ? AND kind = ? AND (expires_at IS NULL OR expires_at > ?)
+        """
+        args.append(now)
+        if fields["status"] == "pending":
+            query += " AND status = 'pending'"
+        else:
+            query += " AND status IN ('active', 'conflict')"
+        if slot in {"food_like", "food_dislike"}:
+            query += " AND slot IN ('food_like', 'food_dislike')"
+        elif slot:
+            query += " AND slot = ?"
+            args.append(slot)
+        else:
+            query += " AND slot = '' AND tokens = ?"
+            args.append(fields["tokens"])
+        incoming = {**fields, "is_correction": is_correction}
+        return [
+            (relation, row) for row in conn.execute(query + " ORDER BY id DESC", args)
+            if not row["content"].endswith("…") and not fields["content"].endswith("…")
+            if (relation := classify_fact_relation(row, incoming)) != "distinct"
+        ]
+
+    def _mark_conflicts(self, conn, conflicts, conflict_id):
+        rows = {row["id"]: row for row in conflicts}
+        previous = {row["conflict_id"] for row in conflicts if row["conflict_id"]}
+        for key in previous:
+            for row in conn.execute("SELECT * FROM facts WHERE conflict_id = ? AND status = 'conflict'", (key,)):
+                rows[row["id"]] = row
+        for row in rows.values():
+            if row["status"] != "conflict" or row["conflict_id"] != conflict_id:
+                self._set_fact_fields(conn, row, status="conflict", conflict_id=conflict_id)
 
     def recall_facts(
-        self,
-        account_id: str,
-        chat_key: str,
-        query_text: str,
-        *,
-        limit: int = 6,
+        self, account_id: str, chat_key: str, query_text: str, *, limit: int = 6,
+        subject_id: str | None = None, persona_key: str | None = None,
+        recent_context: str = "", apply_topic_gate: bool = False, token_budget: int | None = None,
     ) -> list[LongTermFact]:
-        acct = account_id.strip()
-        chat = chat_key.strip()
+        acct, chat = account_id.strip(), chat_key.strip()
         cap = max(1, min(20, int(limit)))
-        if not acct or not chat:
-            return []
-
-        query_tokens = tokenize_cjk_terms(query_text)[:24]
         with self._lock:
-            if not self._has_db():
+            self._add_telemetry(acct, "recall_queries", 1)
+            if apply_topic_gate and not should_recall_memory(query_text, recent_context=recent_context):
+                self._add_telemetry(acct, "recall_skipped", 1)
                 return []
-            return self._recall_facts_locked(acct, chat, query_tokens, cap)
-
-    def _recall_facts_locked(
-        self, acct: str, chat: str, query_tokens: list[str], cap: int
-    ) -> list[LongTermFact]:
-        expected_scope = default_scope_for_chat(chat)
-        with self._open_conn() as conn:
-            scored: dict[int, tuple[float, sqlite3.Row]] = {}
-
-            # 1. Lexical retrieval via FTS5 (or Python overlap fallback), strictly scoped
-            if query_tokens:
-                if self._fts_enabled:
-                    fts_query = " OR ".join(f'"{tok}"' for tok in query_tokens if '"' not in tok)
-                    if fts_query:
-                        try:
-                            rows = conn.execute(
-                                """
-                                SELECT f.*, bm25(facts_fts) AS rank
-                                FROM facts_fts
-                                JOIN facts f ON f.id = facts_fts.fact_id
-                                WHERE facts_fts MATCH ? AND f.account_id = ? AND f.chat_key = ? AND f.scope = ?
-                                ORDER BY rank ASC
-                                LIMIT ?
-                                """,
-                                (fts_query, acct, chat, expected_scope, cap * 3),
-                            ).fetchall()
-                            for row in rows:
-                                # bm25() returns smaller/more-negative numbers for stronger matches.
-                                bm25_boost = max(0.0, 2.0 - float(row["rank"]))
-                                score = bm25_boost + float(row["importance"]) * 1.5
-                                if row["source"] == "manual":
-                                    score += 0.6
-                                scored[int(row["id"])] = (score, row)
-                        except sqlite3.OperationalError:
-                            pass
-                else:
-                    qset = set(query_tokens)
-                    rows = conn.execute(
-                        "SELECT * FROM facts WHERE account_id = ? AND chat_key = ? AND scope = ?",
-                        (acct, chat, expected_scope),
-                    ).fetchall()
+            if not acct or not chat or not self._has_db():
+                return []
+            now = time.time()
+            terms = tokenize_cjk_terms(query_text)[:48]
+            if apply_topic_gate and recent_context:
+                terms = list(dict.fromkeys(terms + tokenize_cjk_terms(recent_context)[:16]))
+            where = (
+                "f.account_id = ? AND f.chat_key = ? AND f.scope = ? AND f." + _ACTIVE_SQL
+                + " AND f.persona_key IN ('', ?) AND f.tokens <> ''"
+            )
+            args = [acct, chat, default_scope_for_chat(chat), now, persona_key or ""]
+            if subject_id is not None:
+                where += " AND f.subject_id IN (?, ?)"
+                args.extend((subject_id, chat if chat.startswith("group:") else subject_id))
+            scored = {}
+            term_set = set(terms)
+            slots = memory_query_slots(query_text)
+            with self._open_conn() as conn:
+                if terms:
+                    if self._fts_enabled:
+                        rows = conn.execute(f"""
+                            SELECT f.*, bm25(facts_fts, 0, 0, 1) AS rank
+                            FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
+                            WHERE facts_fts MATCH ? AND {where} ORDER BY rank LIMIT ?
+                        """, (self._fts_query(terms, acct, chat), *args, max(64, cap * 12)))
+                    else:
+                        rows = conn.execute(f"SELECT f.*, 0.0 AS rank FROM facts f WHERE {where}", args)
                     for row in rows:
-                        toks = set(str(row["tokens"]).split())
-                        overlap = len(qset & toks)
-                        if overlap > 0:
-                            score = overlap * 1.2 + float(row["importance"]) * 1.5
-                            if row["source"] == "manual":
-                                score += 0.6
-                            scored[int(row["id"])] = (score, row)
+                        overlap = len(term_set.intersection(row["tokens"].split()))
+                        if overlap:
+                            bonus = 1.5 if row["slot"] in slots else 0.
+                            score = 3 + overlap * 1.4 + min(4., -float(row["rank"])) * .4 + bonus
+                            scored[row["id"]] = (score + compute_effective_score(row, now=now), row)
+                if slots:
+                    placeholders = ", ".join("?" for _ in slots)
+                    rows = conn.execute(f"""
+                        SELECT f.* FROM facts f WHERE {where} AND f.slot IN ({placeholders})
+                        ORDER BY f.pinned DESC, f.importance DESC, f.updated_at DESC LIMIT ?
+                    """, (*args, *slots, cap * 3))
+                    for row in rows:
+                        scored.setdefault(row["id"], (3 + compute_effective_score(row, now=now), row))
+                if not apply_topic_gate or re.search(r"记得|记不记得|待办|你记住了", query_text):
+                    rows = conn.execute(f"""
+                        SELECT f.* FROM facts f WHERE {where}
+                        ORDER BY f.pinned DESC, (f.source = 'manual') DESC, f.importance DESC, f.updated_at DESC
+                        LIMIT ?
+                    """, (*args, cap * 3))
+                    for row in rows:
+                        score = compute_effective_score(row, now=now) + (.5 if row["source"] == "manual" else 0)
+                        scored.setdefault(row["id"], (score, row))
+            ordered = sorted(scored.values(), key=lambda item: (item[0], item[1]["id"]), reverse=True)
+            results = []
+            remaining = token_budget
+            for _, row in ordered:
+                text = row["content"]
+                cjk_count = sum(len(match[0]) for match in _CJK_RE.finditer(text))
+                cost = cjk_count + (len(text) - cjk_count + 3) // 4 + 2
+                if remaining is not None:
+                    if cost > remaining:
+                        continue
+                    remaining -= cost
+                results.append(self._row_to_fact(row))
+                if len(results) == cap:
+                    break
+            self._add_telemetry(acct, "recall_hits", len(results))
+            return results
 
-            # 2. Always include top pinned/manual or high-importance baseline facts within scope
-            baseline_rows = conn.execute(
-                """
-                SELECT * FROM facts
-                WHERE account_id = ? AND chat_key = ? AND scope = ?
-                ORDER BY
-                    CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC,
-                    importance DESC,
-                    updated_at DESC
-                LIMIT ?
-                """,
-                (acct, chat, expected_scope, cap),
-            ).fetchall()
-            for row in baseline_rows:
-                fid = int(row["id"])
-                if fid not in scored:
-                    base_score = float(row["importance"]) + (0.5 if row["source"] == "manual" else 0.0)
-                    scored[fid] = (base_score, row)
+    def _add_telemetry(self, account_id, name, value):
+        self._telemetry[name] += value
+        if account_id:
+            counters = self._account_telemetry.setdefault(account_id, dict.fromkeys(self._telemetry, 0))
+            counters[name] += value
+            self._account_telemetry.move_to_end(account_id)
+            if len(self._account_telemetry) > 64:
+                self._account_telemetry.popitem(last=False)
 
-            ordered = sorted(
-                scored.values(),
-                key=lambda item: (item[0], str(item[1]["updated_at"]), int(item[1]["id"])),
-                reverse=True,
-            )[:cap]
-            facts = [self._row_to_fact(row) for _, row in ordered]
+    def telemetry_snapshot(self, *, account_id: str | None = None) -> dict[str, int]:
+        with self._lock:
+            if account_id is None:
+                return dict(self._telemetry)
+            return dict(self._account_telemetry.get(account_id, dict.fromkeys(self._telemetry, 0)))
 
-            if facts:
-                now_iso = utc_now_iso()
-                hit_ids = [f.id for f in facts]
-                placeholders = ",".join("?" for _ in hit_ids)
-                with conn:
-                    conn.execute(
-                        f"UPDATE facts SET last_hit_at = ?, hit_count = hit_count + 1 WHERE id IN ({placeholders})",
-                        (now_iso, *hit_ids),
-                    )
-            return facts
+    def record_injection_stats(
+        self, injected_facts: int, estimated_injected_tokens: int, *, account_id: str = "",
+    ) -> None:
+        with self._lock:
+            self._add_telemetry(account_id, "injected_facts", max(0, int(injected_facts)))
+            self._add_telemetry(account_id, "estimated_injected_tokens", max(0, int(estimated_injected_tokens)))
 
     def recall_group_highlights_for_owner(
         self,
@@ -859,6 +1096,8 @@ class LongTermMemoryStore:
         max_age_hours: int = 72,
         allowed_group_ids: Collection[str] | None = None,
         min_importance: float = 0.70,
+        persona_by_group: dict[str, str] | None = None,
+        require_topic_match: bool = False,
     ) -> list[LongTermFact]:
         """One-way bridge: surface high-signal public group moments/slang to private owner chat only."""
         acct = account_id.strip()
@@ -882,7 +1121,13 @@ class LongTermMemoryStore:
             chat_key = str(row["chat_key"])
             if allowed_chat_keys is not None and chat_key not in allowed_chat_keys:
                 return False
-            if float(row["importance"]) < imp_floor:
+            if (
+                row["status"] != "active" or not row["tokens"]
+                or row["persona_key"] not in ("", (persona_by_group or {}).get(chat_key))
+                or (row["subject_id"] and row["subject_id"] != chat_key)
+                or (row["expires_at"] is not None and row["expires_at"] <= now_utc.timestamp())
+                or float(row["importance"]) < imp_floor
+            ):
                 return False
             try:
                 dt = datetime.fromisoformat(str(row["updated_at"]).replace("Z", "+00:00"))
@@ -900,14 +1145,14 @@ class LongTermMemoryStore:
                 scored: dict[int, tuple[float, sqlite3.Row]] = {}
                 if query_tokens:
                     if self._fts_enabled:
-                        fts_query = " OR ".join(f'"{tok}"' for tok in query_tokens if '"' not in tok)
+                        fts_query = self._fts_query(query_tokens, acct)
                         if fts_query:
                             try:
                                 rows = conn.execute(
                                     """
                                     SELECT f.*, bm25(facts_fts) AS rank
                                     FROM facts_fts
-                                    JOIN facts f ON f.id = facts_fts.fact_id
+                                    JOIN facts f ON f.id = facts_fts.rowid
                                     WHERE facts_fts MATCH ?
                                       AND f.account_id = ?
                                       AND f.scope = 'public'
@@ -957,7 +1202,7 @@ class LongTermMemoryStore:
                                     row,
                                 )
 
-                recent_rows = conn.execute(
+                recent_rows = () if require_topic_match else conn.execute(
                     """
                     SELECT * FROM facts
                     WHERE account_id = ?
@@ -987,7 +1232,7 @@ class LongTermMemoryStore:
     def _sanitize_memory_line(content: str, *, max_len: int = 160) -> str:
         safe = "".join(ch for ch in (content or "") if ch.isprintable() or ch.isspace()).strip()
         safe = " ".join(safe.split()).replace("【", "[").replace("】", "]")
-        if not safe or _PROMPT_INJECTION_RE.search(safe) or _SENSITIVE_FACT_RE.search(safe):
+        if not safe or contains_sensitive_text(safe) or _PROMPT_INJECTION_RE.search(safe) or _SENSITIVE_FACT_RE.search(safe):
             return ""
         if len(safe) > max_len:
             safe = safe[: max_len - 1].rstrip("，、；：,;: ") + "…"
@@ -1067,7 +1312,7 @@ class LongTermMemoryStore:
                     rows = conn.execute(
                         """
                         SELECT * FROM facts
-                        WHERE account_id = ? AND chat_key = ?
+                        WHERE status IN ('active', 'conflict', 'pending') AND account_id = ? AND chat_key = ?
                         ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
                         LIMIT ?
                         """,
@@ -1077,7 +1322,7 @@ class LongTermMemoryStore:
                     rows = conn.execute(
                         """
                         SELECT * FROM facts
-                        WHERE account_id = ?
+                        WHERE status IN ('active', 'conflict', 'pending') AND account_id = ?
                         ORDER BY CASE WHEN source = 'manual' THEN 1 ELSE 0 END DESC, updated_at DESC, id DESC
                         LIMIT ?
                         """,
@@ -1085,91 +1330,413 @@ class LongTermMemoryStore:
                     ).fetchall()
                 return [self._row_to_fact(r) for r in rows]
 
-    def get_clear_generation(self, account_id: str, chat_key: str) -> tuple[int, int, int]:
-        acct = account_id.strip()
-        chat = chat_key.strip()
-        with self._lock:
-            return (
-                self._global_clear_gen,
-                self._account_clear_gen.get(acct, 0),
-                self._chat_clear_gen.get((acct, chat), 0),
-            )
+    @staticmethod
+    def _generation_keys(account_id, chat_key):
+        return tuple(json.dumps(scope, separators=(",", ":")) for scope in (
+            [], [account_id], [account_id, chat_key],
+        ))
 
-    def delete_fact(self, account_id: str, fact_id: int) -> bool:
+    @classmethod
+    def _generation(cls, conn, account_id, chat_key):
+        keys = cls._generation_keys(account_id, chat_key)
+        values = dict(conn.execute("SELECT scope_key, gen FROM memory_generations WHERE scope_key IN (?, ?, ?)", keys))
+        return tuple(values.get(key, 0) for key in keys)
+
+    @staticmethod
+    def _advance_generation(conn, key, increment=1):
+        conn.execute("""
+            INSERT INTO memory_generations(scope_key, gen) VALUES (?, ?)
+            ON CONFLICT(scope_key) DO UPDATE SET gen = gen + excluded.gen
+        """, (key, increment))
+
+    def _advance_chat(self, conn, row):
+        self._advance_generation(conn, self._generation_keys(row["account_id"], row["chat_key"])[2])
+
+    def get_clear_generation(self, account_id: str, chat_key: str) -> tuple[int, int, int]:
+        acct, chat = account_id.strip(), chat_key.strip()
+        with self._lock:
+            if not self._has_db():
+                return tuple(self._pending_generations.get(key, 0) for key in self._generation_keys(acct, chat))
+            with self._open_conn() as conn:
+                return self._generation(conn, acct, chat)
+
+    def restore_from_backup(self, backup_path: Path) -> None:
+        """Restore a verified snapshot and invalidate pre-restore writes and edits."""
+        source_path = Path(backup_path).resolve()
+        if source_path == self._path.resolve():
+            raise ValueError("Backup and destination must be different")
+        with TemporaryDirectory(prefix="qq-memory-restore-") as tmp:
+            snapshot = Path(tmp) / "snapshot.db"
+            with (
+                closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as source,
+                closing(sqlite3.connect(snapshot)) as target,
+            ):
+                source.backup(target)
+                self._verify_database(target)
+                if not target.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'facts'").fetchone():
+                    raise sqlite3.DatabaseError("Backup is missing the memory table")
+            staged = LongTermMemoryStore(snapshot)
+            staged._ensure_initialized()
+            with self._write_transaction() as conn:
+                conn.execute("ATTACH DATABASE ? AS snapshot", (str(snapshot),))
+                global_key = self._generation_keys("", "")[0]
+                maximum_revision = conn.execute("SELECT COALESCE(MAX(revision), 0) FROM facts").fetchone()[0]
+                for table in ("facts", "agy_sessions", "memory_evidence"):
+                    columns = ", ".join(row["name"] for row in conn.execute(f"PRAGMA table_info({table})"))
+                    conn.execute(f"DELETE FROM main.{table}")
+                    conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM snapshot.{table}")
+                for table in ("facts", "memory_evidence"):
+                    current = conn.execute(
+                        "SELECT seq FROM main.sqlite_sequence WHERE name = ?", (table,),
+                    ).fetchone()
+                    saved = conn.execute(
+                        "SELECT seq FROM snapshot.sqlite_sequence WHERE name = ?", (table,),
+                    ).fetchone()
+                    if saved and not current:
+                        conn.execute("INSERT INTO main.sqlite_sequence(name, seq) VALUES (?, ?)", (table, saved[0]))
+                    elif saved and saved[0] > current[0]:
+                        conn.execute("UPDATE main.sqlite_sequence SET seq = ? WHERE name = ?", (saved[0], table))
+                conn.execute(
+                    "UPDATE facts SET revision = MAX(revision + 1, ?)",
+                    (max(maximum_revision + 1, time.time_ns()),),
+                )
+                conn.execute("""
+                    INSERT INTO memory_generations(scope_key, gen)
+                    SELECT scope_key, gen FROM snapshot.memory_generations WHERE 1
+                    ON CONFLICT(scope_key) DO UPDATE SET gen = MAX(gen, excluded.gen)
+                """)
+                self._advance_generation(conn, global_key)
+                if self._fts_enabled:
+                    self._rebuild_fts(conn)
+
+    def run_maintenance(self, *, now=None, batch_size=200) -> dict[str, int]:
+        current = time.time() if now is None else self._expiry(now, "fact", 0)
+        batch = max(1, min(1000, int(batch_size)))
+        result = {"expired": 0, "archived": 0}
+        with self._lock:
+            if not self._has_db():
+                return result
+            with self._write_transaction() as conn:
+                rows = conn.execute("""
+                    SELECT * FROM facts WHERE status IN ('active', 'pending', 'conflict')
+                    AND expires_at <= ? ORDER BY expires_at LIMIT ?
+                """, (current, batch)).fetchall()
+                for row in rows:
+                    self._set_fact_fields(conn, row, status="expired")
+                result["expired"] = len(rows)
+                chats = conn.execute("""
+                    SELECT account_id, chat_key FROM facts WHERE """ + _ACTIVE_SQL + """
+                    GROUP BY account_id, chat_key
+                    HAVING COUNT(*) > ? AND SUM(pinned = 0 AND retention <> 'permanent') > 0
+                """, (current, self._max_facts))
+                for acct, chat in chats.fetchall():
+                    result["archived"] += self._prune_chat_locked(
+                        conn, acct, chat, current, batch - result["archived"],
+                    )
+                    if result["archived"] == batch:
+                        break
+        return result
+
+    def query_facts(
+        self, account_id: str, *, chat_key=None, subject_id=None, category=None, kind=None,
+        status=None, search="", since_ts=None, until_ts=None, cursor=None, limit=50,
+        fact_id=None, slot=None, persona_key=None, dashboard=False,
+    ) -> dict[str, Any]:
+        acct = account_id.strip()
+        result = {"items": [], "next_cursor": None, "counts": dict.fromkeys(MEMORY_STATUSES, 0)}
+        status_sql = _DASHBOARD_STATUS if dashboard else "f.status"
+        if dashboard:
+            result["counts"]["duplicate"] = 0
+        if not acct or contains_sensitive_text(search):
+            return result
+        where = ["f.account_id = ?"]
+        args: list[Any] = [acct]
+        for key, value in (
+            ("chat_key", chat_key), ("subject_id", subject_id), ("category", category), ("kind", kind),
+            ("id", fact_id), ("slot", slot), ("persona_key", persona_key),
+        ):
+            if value is not None:
+                where.append(f"f.{key} = ?")
+                args.append(value)
+        for op, value in ((">=", since_ts), ("<=", until_ts)):
+            if value is not None:
+                instant = self._expiry(value, "fact", 0)
+                where.append(f"julianday(f.updated_at) {op} julianday(?, 'unixepoch')")
+                args.append(instant)
+        if search.strip():
+            where.append("instr(lower(f.content), lower(?)) > 0")
+            args.append(search.strip())
+        cap = max(1, min(500, int(limit)))
+        with self._lock:
+            if not self._has_db():
+                return result
+            with self._open_conn() as conn, conn:
+                conn.execute("BEGIN")
+                result["counts"].update(dict(conn.execute(
+                    f"SELECT {status_sql} AS effective_status, count(*) FROM facts f "
+                    f"WHERE {' AND '.join(where)} GROUP BY effective_status", args,
+                )))
+                if status is not None:
+                    where.append(f"({status_sql}) = ?")
+                    args.append(status)
+                if cursor is not None:
+                    where.append("f.id < ?")
+                    args.append(int(cursor))
+                evidence_sql = (
+                    ", (SELECT source_type FROM memory_evidence AS e "
+                    "WHERE e.fact_id = f.id AND e.event_id = f.evidence_event_id) AS origin"
+                    if dashboard else ""
+                )
+                rows = conn.execute(
+                    f"SELECT f.*, {status_sql} AS effective_status {evidence_sql} FROM facts f "
+                    f"WHERE {' AND '.join(where)} ORDER BY f.id DESC LIMIT ?",
+                    (*args, cap + 1),
+                ).fetchall()
+                result["items"] = [
+                    replace(self._row_to_fact(row), status=row["effective_status"])
+                    for row in rows[:cap]
+                ]
+                if dashboard:
+                    result["origins"] = {row["id"]: row["origin"] for row in rows[:cap] if row["origin"]}
+                    result["merge_ids"] = {
+                        row["id"] for row in rows[:cap]
+                        if row["status"] == "pending" and row["effective_status"] == "duplicate"
+                    }
+                if len(rows) > cap:
+                    result["next_cursor"] = rows[cap - 1]["id"]
+        return result
+
+    @staticmethod
+    def _get_fact(conn, account_id, fact_id, expected_revision):
+        row = conn.execute("SELECT * FROM facts WHERE account_id = ? AND id = ?", (account_id, fact_id)).fetchone()
+        if row is not None and (type(expected_revision) is not int or row["revision"] != expected_revision):
+            raise FactRevisionConflictError("Memory revision does not match")
+        return row
+
+    @contextmanager
+    def _fact_edit(self, account_id, fact_id, expected_revision):
+        if type(expected_revision) is not int:
+            raise FactRevisionConflictError("A memory revision is required")
+        with self._lock:
+            if not self._has_db():
+                yield None, None
+                return
+            with self._write_transaction() as conn:
+                row = self._get_fact(conn, account_id.strip(), fact_id, expected_revision)
+                yield conn, row
+                if row is not None and conn.execute(
+                    "SELECT revision FROM facts WHERE id = ?", (fact_id,),
+                ).fetchone()[0] != row["revision"]:
+                    self._advance_chat(conn, row)
+
+    def update_fact(
+        self, account_id: str, fact_id: int, *, expected_revision=None, content=None,
+        category=None, kind=None, pinned=None, expires_at=_UNSET, retention=None,
+    ) -> LongTermFact | None:
+        with self._fact_edit(account_id, fact_id, expected_revision) as (conn, row):
+            if row is None:
+                return None
+            if category is not None and category != "fact" and row["chat_key"].startswith("private:"):
+                raise ValueError("Private memory category must be fact")
+            fields: dict[str, Any] = {"updated_at": utc_now_iso()}
+            if content is not None:
+                if not is_valid_fact_text(content):
+                    raise ValueError("Invalid memory content")
+                cleaned = _normalize_fact_text(content)
+                fields.update(content=cleaned, tokens=" ".join(tokenize_cjk_terms(cleaned)))
+            for key, value, choices in (
+                ("kind", kind, MEMORY_KINDS), ("category", category, VALID_FACT_CATEGORIES),
+                ("retention", retention, {"normal", "permanent"}), ("pinned", pinned, (True, False)),
+            ):
+                if value is not None:
+                    if value not in choices or (key == "pinned" and type(value) is not bool):
+                        raise ValueError(f"Invalid memory {key}")
+                    fields[key] = value
+            if expires_at is not _UNSET or (kind is not None and kind != row["kind"]):
+                fields["expires_at"] = self._expiry(expires_at, kind or row["kind"], time.time())
+            if content is not None or (kind is not None and kind != row["kind"]):
+                if row["status"] == "active" or (row["status"] == "pending" and row["duplicate_of_id"]):
+                    merged = {**dict(row), **fields, "status": "active"}
+                    candidates = self._edit_relations(conn, merged)
+                    duplicates = [other for relation, other in candidates if relation.endswith("duplicate")]
+                    conflicts = [other for relation, other in candidates if relation == "conflict"]
+                    if conflicts:
+                        conflict_id = next(
+                            (other["conflict_id"] for other in conflicts if other["conflict_id"]), uuid.uuid4().hex,
+                        )
+                        self._mark_conflicts(conn, conflicts, conflict_id)
+                        fields.update(status="conflict", conflict_id=conflict_id, duplicate_of_id=None)
+                    elif duplicates:
+                        fields.update(status="pending", duplicate_of_id=duplicates[0]["id"])
+                    elif row["duplicate_of_id"]:
+                        fields.update(status="active", duplicate_of_id=None)
+            self._set_fact_fields(conn, row, **fields)
+            return self._row_to_fact(conn.execute("SELECT * FROM facts WHERE id = ?", (fact_id,)).fetchone())
+
+    def archive_fact(self, account_id: str, fact_id: int, *, expected_revision=None) -> bool:
+        with self._fact_edit(account_id, fact_id, expected_revision) as (conn, row):
+            if row is None:
+                return False
+            if row["status"] in {"conflict", "superseded"}:
+                raise ValueError("Resolve the memory relationship before archiving")
+            self._set_fact_fields(conn, row, status="archived", archived_at=time.time())
+            return True
+
+    def restore_fact(
+        self, account_id: str, fact_id: int, *, expected_revision=None, expires_at=_UNSET, extend_hours=None,
+    ) -> bool:
+        with self._fact_edit(account_id, fact_id, expected_revision) as (conn, row):
+            if row is None:
+                return False
+            now = time.time()
+            expired = row["expires_at"] is not None and row["expires_at"] <= now
+            if (
+                (row["status"] not in {"archived", "expired"} and not (
+                    row["status"] in {"active", "pending", "conflict"} and expired
+                ))
+                or not is_valid_fact_text(row["content"])
+            ):
+                raise ValueError("Only valid archived or expired memories can be restored")
+            if extend_hours is not None:
+                if expires_at is not _UNSET or type(extend_hours) not in (int, float) or not 0 < extend_hours <= 87600:
+                    raise ValueError("Invalid memory extension")
+                expires_at = max(now, row["expires_at"] or now) + 3600 * extend_hours
+            if expires_at is _UNSET and not expired:
+                expiry = row["expires_at"]
+            else:
+                expiry = self._expiry(expires_at, row["kind"], now)
+            if expiry is not None and expiry <= now:
+                raise ValueError("Renew the memory expiry before restoring")
+            if self._edit_relations(conn, {**dict(row), "status": "active"}):
+                raise ValueError("Resolve the competing memory before restoring")
+            self._set_fact_fields(
+                conn, row, status="active", archived_at=None, duplicate_of_id=None, conflict_id=None, expires_at=expiry,
+            )
+            return True
+
+    def _edit_relations(self, conn, row):
+        return [
+            (relation, other) for relation, other in self._find_relations(conn, row, time.time(), False)
+            if other["id"] != row["id"]
+        ]
+
+    def resolve_conflict(self, account_id: str, fact_id: int, *, expected_revision=None) -> bool:
+        """Choose a winning fact and supersede the other members of its conflict."""
+        with self._fact_edit(account_id, fact_id, expected_revision) as (conn, winner):
+            if winner is None:
+                return False
+            if winner["status"] != "conflict" or not winner["conflict_id"]:
+                raise ValueError("Memory is not in an open conflict")
+            if winner["expires_at"] is not None and winner["expires_at"] <= time.time():
+                raise ValueError("The winning memory has expired")
+            rows = conn.execute("""
+                SELECT * FROM facts WHERE account_id = ? AND chat_key = ?
+                AND conflict_id = ? AND status = 'conflict' AND id <> ?
+            """, (winner["account_id"], winner["chat_key"], winner["conflict_id"], fact_id)).fetchall()
+            for row in rows:
+                self._set_fact_fields(conn, row, status="superseded", conflict_id=None)
+            fields = {"status": "active", "conflict_id": None}
+            if rows:
+                fields["supersedes_id"] = rows[0]["id"]
+            self._set_fact_fields(conn, winner, **fields)
+            return True
+
+    def merge_duplicate(
+        self, account_id: str, fact_id: int, duplicate_id: int | None = None, *, expected_revision=None,
+        expected_duplicate_revision=None,
+    ) -> bool:
+        """Keep fact_id and move the duplicate's evidence onto it."""
+        with self._fact_edit(account_id, fact_id, expected_revision) as (conn, selected):
+            if selected is None:
+                return False
+            if duplicate_id is None:
+                other = selected
+                keeper = conn.execute(
+                    "SELECT * FROM facts WHERE account_id = ? AND id = ?",
+                    (selected["account_id"], selected["duplicate_of_id"]),
+                ).fetchone()
+                if selected["status"] != "pending" or keeper is None:
+                    raise ValueError("No open duplicate to merge")
+            else:
+                keeper = selected
+                other = self._get_fact(conn, keeper["account_id"], duplicate_id, expected_duplicate_revision)
+                if other is None:
+                    return False
+            if (
+                keeper["id"] == other["id"]
+                or any(keeper[key] != other[key] for key in ("chat_key", "subject_id", "persona_key", "kind"))
+                or not classify_fact_relation(keeper, other).endswith("duplicate")
+                or keeper["status"] != "active" or other["status"] not in {"active", "archived", "pending"}
+                or (keeper["expires_at"] is not None and keeper["expires_at"] <= time.time())
+                or (other["expires_at"] is not None and other["expires_at"] <= time.time())
+                or (duplicate_id is not None and other["source"] == "manual" and keeper["source"] != "manual")
+            ):
+                raise ValueError("Facts cannot be merged")
+            conn.execute("""
+                INSERT OR IGNORE INTO memory_evidence(fact_id, event_id, speaker_id, source_type, observed_at)
+                SELECT ?, event_id, speaker_id, source_type, observed_at FROM memory_evidence WHERE fact_id = ?
+            """, (keeper["id"], other["id"]))
+            conn.execute("DELETE FROM memory_evidence WHERE fact_id = ?", (other["id"],))
+            self._set_fact_fields(conn, other, status="superseded", duplicate_of_id=keeper["id"])
+            manual_content = {}
+            if keeper["source"] != "manual" and other["source"] == "manual":
+                manual_content = {key: other[key] for key in (
+                    "content", "tokens", "slot", "polarity", "evidence_event_id",
+                )}
+            self._set_fact_fields(
+                conn, keeper, importance=max(keeper["importance"], other["importance"]),
+                confidence=max(keeper["confidence"], other["confidence"]),
+                pinned=max(keeper["pinned"], other["pinned"]),
+                source="manual" if "manual" in (keeper["source"], other["source"]) else "auto",
+                retention="permanent" if "permanent" in (keeper["retention"], other["retention"]) else "normal",
+                last_confirmed_at=max(keeper["last_confirmed_at"], other["last_confirmed_at"]),
+                confirmation_count=min(5, keeper["confirmation_count"] + other["confirmation_count"]),
+                **manual_content,
+            )
+            return True
+
+    def delete_fact(self, account_id: str, fact_id: int, *, expected_revision=None) -> bool:
         acct = account_id.strip()
         if not acct or type(fact_id) is not int or fact_id <= 0:
             return False
         with self._lock:
             if not self._has_db():
                 return False
-            with self._open_conn() as conn, conn:
-                row = conn.execute(
-                    "SELECT chat_key FROM facts WHERE id = ? AND account_id = ?",
-                    (fact_id, acct),
-                ).fetchone()
+            with self._write_transaction() as conn:
+                if expected_revision is None:
+                    row = conn.execute("SELECT * FROM facts WHERE account_id = ? AND id = ?", (acct, fact_id)).fetchone()
+                else:
+                    row = self._get_fact(conn, acct, fact_id, expected_revision)
                 if row is None:
                     return False
-                chat_key = str(row["chat_key"])
-                cur = conn.execute(
-                    "DELETE FROM facts WHERE id = ? AND account_id = ?",
-                    (fact_id, acct),
-                )
-                if cur.rowcount > 0:
-                    self._delete_fts_rows_locked(conn, [fact_id])
-                    key = (acct, chat_key)
-                    self._chat_clear_gen[key] = self._chat_clear_gen.get(key, 0) + 1
-                    return True
-                return False
+                conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
+                self._sync_fts_row_locked(conn, fact_id)
+                self._advance_chat(conn, row)
+                return True
+
+    def _clear_facts(self, key, condition, args):
+        with self._lock:
+            if not self._has_db():
+                self._pending_generations[key] = self._pending_generations.get(key, 0) + 1
+                return 0
+            with self._write_transaction() as conn:
+                self._advance_generation(conn, key)
+                if self._fts_enabled:
+                    conn.execute(f"DELETE FROM facts_fts WHERE rowid IN (SELECT id FROM facts {condition})", args)
+                return conn.execute(f"DELETE FROM facts {condition}", args).rowcount
 
     def clear_chat_facts(self, account_id: str, chat_key: str) -> int:
-        acct = account_id.strip()
-        chat = chat_key.strip()
+        acct, chat = account_id.strip(), chat_key.strip()
         if not acct or not chat:
             return 0
-        with self._lock:
-            key = (acct, chat)
-            self._chat_clear_gen[key] = self._chat_clear_gen.get(key, 0) + 1
-            if not self._has_db():
-                return 0
-            with self._open_conn() as conn, conn:
-                rows = conn.execute(
-                    "SELECT id FROM facts WHERE account_id = ? AND chat_key = ?",
-                    (acct, chat),
-                ).fetchall()
-                ids = [int(r["id"]) for r in rows]
-                if not ids:
-                    return 0
-                conn.execute(
-                    "DELETE FROM facts WHERE account_id = ? AND chat_key = ?",
-                    (acct, chat),
-                )
-                self._delete_fts_rows_locked(conn, ids)
-                return len(ids)
+        key = self._generation_keys(acct, chat)[2]
+        return self._clear_facts(key, "WHERE account_id = ? AND chat_key = ?", (acct, chat))
 
     def clear_all_facts(self, account_id: str | None = None) -> int:
-        with self._lock:
-            if account_id is not None:
-                acct = account_id.strip()
-                self._account_clear_gen[acct] = self._account_clear_gen.get(acct, 0) + 1
-                if not self._has_db():
-                    return 0
-                with self._open_conn() as conn, conn:
-                    rows = conn.execute("SELECT id FROM facts WHERE account_id = ?", (acct,)).fetchall()
-                    ids = [int(r["id"]) for r in rows]
-                    if not ids:
-                        return 0
-                    conn.execute("DELETE FROM facts WHERE account_id = ?", (acct,))
-                    self._delete_fts_rows_locked(conn, ids)
-                    return len(ids)
-            self._global_clear_gen += 1
-            if not self._has_db():
-                return 0
-            with self._open_conn() as conn, conn:
-                count = int(conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0])
-                conn.execute("DELETE FROM facts")
-                if self._fts_enabled:
-                    conn.execute("DELETE FROM facts_fts")
-                return count
+        if account_id is None:
+            return self._clear_facts(self._generation_keys("", "")[0], "", ())
+        acct = account_id.strip()
+        return self._clear_facts(self._generation_keys(acct, "")[1], "WHERE account_id = ?", (acct,))
 
     def summary(self, account_id: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -1218,6 +1785,18 @@ class LongTermMemoryStore:
                     "chats": chats,
                     "agy_sessions": agy_sessions,
                 }
+
+    def dashboard_overview(self, account_id: str) -> dict[str, Any]:
+        with self._lock:
+            overview = self.summary(account_id)
+            counts = dict.fromkeys((*MEMORY_STATUSES, "duplicate"), 0)
+            if account_id and self._has_db():
+                with self._open_conn() as conn:
+                    counts.update(dict(conn.execute(
+                        f"SELECT {_DASHBOARD_STATUS} AS effective_status, COUNT(*) FROM facts "
+                        "WHERE account_id = ? GROUP BY effective_status", (account_id,),
+                    )))
+            return {**overview, "counts": counts, "telemetry": self.telemetry_snapshot(account_id=account_id)}
 
     # --- Antigravity persistent conversation tracking ---
 
@@ -1271,38 +1850,36 @@ class LongTermMemoryStore:
         ts = time.time() if updated_ts is None else float(updated_ts)
         safe_chars = max(0, int(context_chars))
         safe_handoff = sanitize_handoff_summary(handoff_summary, max_chars=_MAX_HANDOFF_CHARS)
-        with self._lock:
-            if expected_generation is not None and self.get_clear_generation(acct, chat) != expected_generation:
+        with self._write_transaction() as conn:
+            if expected_generation is not None and self._generation(conn, acct, chat) != expected_generation:
                 return
-            self._ensure_initialized()
-            with self._open_conn() as conn, conn:
-                conn.execute(
-                    """
-                    INSERT INTO agy_sessions(
-                        account_id, chat_key, conversation_id, model, turn_count, updated_ts,
-                        persona_hash, context_chars, handoff_summary
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(account_id, chat_key) DO UPDATE SET
-                        conversation_id = excluded.conversation_id,
-                        model = excluded.model,
-                        turn_count = excluded.turn_count,
-                        updated_ts = excluded.updated_ts,
-                        persona_hash = excluded.persona_hash,
-                        context_chars = excluded.context_chars,
-                        handoff_summary = excluded.handoff_summary
-                    """,
-                    (
-                        acct,
-                        chat,
-                        conv,
-                        model.strip(),
-                        max(0, int(turn_count)),
-                        ts,
-                        persona_hash[:32],
-                        safe_chars,
-                        safe_handoff,
-                    ),
-                )
+            conn.execute(
+                """
+                INSERT INTO agy_sessions(
+                    account_id, chat_key, conversation_id, model, turn_count, updated_ts,
+                    persona_hash, context_chars, handoff_summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, chat_key) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    model = excluded.model,
+                    turn_count = excluded.turn_count,
+                    updated_ts = excluded.updated_ts,
+                    persona_hash = excluded.persona_hash,
+                    context_chars = excluded.context_chars,
+                    handoff_summary = excluded.handoff_summary
+                """,
+                (
+                    acct,
+                    chat,
+                    conv,
+                    model.strip(),
+                    max(0, int(turn_count)),
+                    ts,
+                    persona_hash[:32],
+                    safe_chars,
+                    safe_handoff,
+                ),
+            )
 
     def clear_agy_session(self, account_id: str, chat_key: str) -> bool:
         acct = account_id.strip()

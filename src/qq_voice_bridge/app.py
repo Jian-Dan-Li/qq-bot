@@ -330,6 +330,15 @@ class BridgeApplication:
                 await self._llm_runtime.run_budget_maintenance()
             except Exception as exc:
                 logger.warning("LLM budget maintenance failed (%s).", type(exc).__name__)
+            maintenance = asyncio.create_task(asyncio.to_thread(self._long_memory.run_maintenance))
+            try:
+                await asyncio.shield(maintenance)
+            except asyncio.CancelledError:
+                # Let the current SQLite transaction settle before application shutdown.
+                await asyncio.gather(maintenance, return_exceptions=True)
+                raise
+            except Exception as exc:
+                logger.warning("Long-memory maintenance failed (%s).", type(exc).__name__)
             await asyncio.sleep(6 * 3600)
 
     async def start(self) -> None:

@@ -511,7 +511,8 @@ async def test_worker_one_way_group_bridge_only_for_allowed_owner_private_chat(t
 
     # 2. Owner private chat receives BOTH owner memory AND one-way group highlight
     await worker.process_one(
-        _make_task(chat_type="private", target_id="20001", sender_id="20001", argument="群里今天有啥乐子")
+        _make_task(chat_type="private", target_id="20001", sender_id="20001",
+                   argument="群里今天有啥乐子？也想聊聊周末去海边看日落。")
     )
     owner_persona = llm.seen_personas[-1] or ""
     assert "海边看日落" in owner_persona

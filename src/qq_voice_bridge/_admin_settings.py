@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import re
 import sqlite3
 from dataclasses import asdict
@@ -11,7 +12,8 @@ from aiohttp import web
 from ._group_policy import is_group_id
 from ._llm_budget import BudgetLedger
 from ._llm_router import ModelRouter
-from .long_memory import VALID_FACT_CATEGORIES
+from ._memory_intelligence import MEMORY_KINDS, MEMORY_STATUSES
+from .long_memory import FactRevisionConflictError, VALID_FACT_CATEGORIES
 from .settings import (
     VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, LLMPolicyConflictError, validate_llm_model,
 )
@@ -23,6 +25,102 @@ _MAX_PERSONA_BYTES = 32 * 1024
 
 def _is_valid_chat_key(value: object) -> bool:
     return isinstance(value, str) and bool(_VALID_CHAT_KEY_RE.fullmatch(value.strip()))
+
+
+def _positive_sql_int(value: object) -> int:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+        value = int(value)
+    if type(value) is not int or not 0 < value <= 2**63 - 1:
+        raise ValueError("Invalid integer")
+    return value
+
+
+def _valid_memory_content(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value.strip()) <= 160
+
+
+def _js_integer(value):
+    # Revisions renewed during backup restoration can exceed JS's integer precision.
+    return str(value) if value is not None and value > 2**53 - 1 else value
+
+
+def _memory_fact_payload(fact):
+    payload = fact.to_dict()
+    for key in ("id", "revision", "duplicate_of_id", "supersedes_id"):
+        payload[key] = _js_integer(payload[key])
+    return payload
+
+
+def _memory_filters(query) -> dict[str, Any]:
+    supported = {"chat_key", "subject_id", "category", "kind", "status", "search",
+                 "since_hours", "since_ts", "until_ts", "cursor", "limit"}
+    if set(query) - supported or any(len(query.getall(name)) != 1 for name in query):
+        raise ValueError("Unsupported query")
+    result: dict[str, Any] = {}
+    for name, maximum in (("chat_key", 28), ("subject_id", 128), ("search", 160)):
+        value = query.get(name, "").strip()
+        if len(value) > maximum or re.search(r"[\x00-\x1f\x7f]", value):
+            raise ValueError("Invalid text")
+        if value:
+            if name == "chat_key" and not _is_valid_chat_key(value):
+                raise ValueError("Invalid chat")
+            result[name] = value
+    for name, values in (
+        ("category", VALID_FACT_CATEGORIES), ("kind", MEMORY_KINDS),
+        ("status", (*MEMORY_STATUSES, "duplicate", "all")),
+    ):
+        if name in query:
+            value = query[name]
+            if value not in values:
+                raise ValueError("Invalid filter")
+            if value != "all":
+                result[name] = value
+    if "since_hours" in query:
+        if "since_ts" in query:
+            raise ValueError("Ambiguous time filter")
+        hours = float(query["since_hours"])
+        if not 0 < hours <= 876000:
+            raise ValueError("Invalid time filter")
+        result["since_ts"] = max(0, time.time() - hours * 3600)
+    for name in ("since_ts", "until_ts"):
+        if name in query:
+            value = float(query[name])
+            if not 0 <= value <= 253402300799:
+                raise ValueError("Invalid timestamp")
+            result[name] = value
+    if result.get("since_ts", 0) > result.get("until_ts", float("inf")):
+        raise ValueError("Inverted time interval")
+    if "cursor" in query:
+        result["cursor"] = _positive_sql_int(query["cursor"])
+    result["limit"] = min(100, _positive_sql_int(query.get("limit", "50")))
+    return result
+
+
+def _memory_changes(action, changes):
+    fields = {
+        "update": {"content", "category", "kind", "expires_at", "retention"},
+        "pin": {"pinned"}, "restore": {"expires_at", "extend_hours"},
+    }.get(action, set())
+    if changes.keys() - fields or (action in {"update", "pin"} and not changes):
+        raise ValueError("Invalid fields")
+    if "content" in changes and not _valid_memory_content(changes["content"]):
+        raise ValueError("Invalid content")
+    for name, choices in (
+        ("category", tuple(VALID_FACT_CATEGORIES)), ("kind", MEMORY_KINDS), ("retention", ("normal", "permanent")),
+    ):
+        if name in changes and changes[name] not in choices:
+            raise ValueError("Invalid selection")
+    if "pinned" in changes and type(changes["pinned"]) is not bool:
+        raise ValueError("Invalid pin")
+    if "expires_at" in changes and changes["expires_at"] is not None:
+        value = changes["expires_at"]
+        if type(value) not in (int, float) or not 0 <= value <= 253402300799:
+            raise ValueError("Invalid expiry")
+    if "extend_hours" in changes:
+        hours = changes["extend_hours"]
+        if "expires_at" in changes or type(hours) not in (int, float) or not 0 < hours <= 87600:
+            raise ValueError("Invalid extension")
+    return changes
 
 
 def _public_llm_model(model: str) -> bool:
@@ -361,87 +459,143 @@ class SettingsHandlers:
             return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)
         return web.json_response({"cleared": cleared})
 
+    def _long_memory_session_current(self, request, session) -> bool:
+        current = self._transport.session_state
+        return (
+            current.connected and current.authorized and current.account_id == session.account_id
+            and current.connection_id == session.connection_id
+            and request.headers.get("X-Memory-Account", session.account_id) == session.account_id
+        )
+
     async def _handle_list_long_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
-        account = self._active_account()
-        if not account:
-            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
-        if self._worker.long_memory is None:
-            return web.json_response({"account_id": account, "facts": []})
-        if set(request.query.keys()) - {"chat_key"}:
-            return web.json_response({"error": "包含不支持的查询参数。"}, status=400)
-        chat_key_raw = request.query.get("chat_key", "").strip()
-        if chat_key_raw and not _is_valid_chat_key(chat_key_raw):
-            return web.json_response({"error": "会话标识 chat_key 无效。"}, status=400)
-        chat_key = chat_key_raw or None
-        facts = await asyncio.to_thread(
-            self._worker.long_memory.list_facts,
-            account,
-            chat_key=chat_key,
-            limit=120,
-        )
+        session = self._transport.session_state
+        if not session.account_id or not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换或未授权，请刷新。"}, status=409)
+        try:
+            filters = _memory_filters(request.query)
+        except ValueError:
+            return web.json_response({"error": "长期记忆筛选参数无效。"}, status=400)
+        store = self._worker.long_memory
+        if store is None:
+            page = {"items": [], "next_cursor": None, "counts": dict.fromkeys((*MEMORY_STATUSES, "duplicate"), 0)}
+        else:
+            page = await asyncio.to_thread(store.query_facts, session.account_id, dashboard=True, **filters)
+        if not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换，请刷新。"}, status=409)
         return web.json_response({
-            "account_id": account,
-            "chat_key": chat_key or "",
-            "facts": [fact.to_dict() for fact in facts],
+            "account_id": session.account_id,
+            "chat_key": filters.get("chat_key", ""),
+            "facts": [
+                {
+                    **_memory_fact_payload(fact), "merge_available": fact.id in page.get("merge_ids", ()),
+                    "source_type": page.get("origins", {}).get(fact.id, fact.source),
+                }
+                for fact in page["items"]
+            ],
+            "next_cursor": _js_integer(page["next_cursor"]),
+            "counts": page["counts"],
+            "telemetry": store.telemetry_snapshot(account_id=session.account_id) if store is not None else {},
         })
 
     async def _handle_add_long_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
-        account = self._active_account()
-        if not account:
-            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
-        if self._worker.long_memory is None:
+        session = self._transport.session_state
+        if not session.account_id or not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换或未授权，请刷新。"}, status=409)
+        store = self._worker.long_memory
+        if store is None:
             return web.json_response({"error": "长期记忆未初始化。"}, status=503)
         body = await self._read_json_object(request, max_bytes=4096)
-        if body.keys() - {"chat_key", "content", "category"}:
-            return web.json_response({"error": "仅支持 chat_key、content 与 category 字段。"}, status=400)
         chat_key = body.get("chat_key")
         content = body.get("content")
-        raw_cat = body.get("category", "fact")
-        if not isinstance(raw_cat, str) or raw_cat.strip().lower() not in VALID_FACT_CATEGORIES:
-            return web.json_response({"error": "记忆分类必须是 fact、member、slang 或 moment。"}, status=400)
-        category = raw_cat.strip().lower()
-        if not _is_valid_chat_key(chat_key):
-            return web.json_response({"error": "请选择有效的会话标识（如 private:QQ号 或 group:群号）。"}, status=400)
-        if chat_key.strip().startswith("private:") and category != "fact":
-            return web.json_response({"error": "私聊长期记忆仅支持常规事实（fact）分类。"}, status=400)
-        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 160:
-            return web.json_response({"error": "记忆内容不能为空且不超过 160 字。"}, status=400)
-        fact = await asyncio.to_thread(
-            self._worker.long_memory.add_fact,
-            account,
-            chat_key.strip(),
-            content.strip(),
-            importance=0.9,
-            source="manual",
-            category=category,
-        )
+        if body.keys() - {"chat_key", "content", "category", "kind", "pinned", "retention"}:
+            return web.json_response({"error": "包含不支持的记忆字段。"}, status=400)
+        if not _is_valid_chat_key(chat_key) or not _valid_memory_content(content):
+            return web.json_response({"error": "请选择有效会话并填写 1–160 字的内容。"}, status=400)
+        category = body.get("category", "fact")
+        kind = body.get("kind", "fact")
+        pinned = body.get("pinned", False)
+        retention = body.get("retention", "normal")
+        if not isinstance(category, str) or category.strip().lower() not in VALID_FACT_CATEGORIES:
+            return web.json_response({"error": "记忆分类无效。"}, status=400)
+        category = category.strip().lower()
+        chat_key = chat_key.strip()
+        if chat_key.startswith("private:") and category != "fact":
+            return web.json_response({"error": "私聊长期记忆仅支持常规事实分类。"}, status=400)
+        if kind not in MEMORY_KINDS or type(pinned) is not bool or retention not in ("normal", "permanent"):
+            return web.json_response({"error": "记忆类型、置顶或保留方式无效。"}, status=400)
+
+        def add():
+            if not self._long_memory_session_current(request, session):
+                raise AccountMismatchError("Active account changed")
+            return store.add_fact(
+                session.account_id, chat_key, content.strip(), importance=0.9, source="manual",
+                category=category, kind=kind, pinned=pinned, retention=retention,
+                subject_id=chat_key if chat_key.startswith("group:") else chat_key[8:],
+                **({"expires_at": None} if retention == "permanent" else {}),
+            )
+
+        try:
+            fact = await asyncio.to_thread(add)
+        except AccountMismatchError:
+            return web.json_response({"error": "活跃账号已切换，请刷新。"}, status=409)
+        if not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换，请刷新。"}, status=409)
         if fact is None:
             return web.json_response({"error": "记忆内容过短、无效或包含敏感信息，未保存。"}, status=400)
-        return web.json_response({"fact": fact.to_dict()})
+        return web.json_response({"fact": _memory_fact_payload(fact)})
 
-    async def _handle_delete_long_memory(self, request: web.Request) -> web.Response:
+    async def _handle_mutate_long_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
             return auth_err
-        account = self._active_account()
-        if not account:
-            return web.json_response({"error": "当前没有已授权的在线账号。"}, status=409)
-        if self._worker.long_memory is None:
+        session = self._transport.session_state
+        if not session.account_id or not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换或未授权，请刷新。"}, status=409)
+        store = self._worker.long_memory
+        if store is None:
             return web.json_response({"error": "长期记忆未初始化。"}, status=503)
-        body = await self._read_json_object(request, max_bytes=1024)
-        fact_id = body.get("id")
-        if body.keys() != {"id"} or type(fact_id) is not int or fact_id <= 0:
-            return web.json_response({"error": "请提供有效的正整数记忆 ID。"}, status=400)
-        removed = await asyncio.to_thread(self._worker.long_memory.delete_fact, account, fact_id)
-        if not removed:
+        body = await self._read_json_object(request, max_bytes=4096)
+        action = request.path.rsplit("/", 1)[-1]
+        try:
+            fact_id = _positive_sql_int(body.get("id"))
+            revision = _positive_sql_int(body.get("revision"))
+            changes = _memory_changes(action, {key: value for key, value in body.items() if key not in ("id", "revision")})
+        except ValueError:
+            return web.json_response({"error": "记忆编号、版本或操作参数无效。"}, status=400)
+        method = {
+            "update": store.update_fact,
+            "pin": store.update_fact,
+            "archive": store.archive_fact,
+            "restore": store.restore_fact,
+            "resolve-conflict": store.resolve_conflict,
+            "merge-duplicate": store.merge_duplicate,
+            "delete": store.delete_fact,
+        }[action]
+
+        def mutate():
+            if not self._long_memory_session_current(request, session):
+                raise AccountMismatchError("Active account changed")
+            return method(session.account_id, fact_id, expected_revision=revision, **changes)
+
+        try:
+            result = await asyncio.to_thread(mutate)
+        except (FactRevisionConflictError, AccountMismatchError):
+            return web.json_response({"error": "记忆版本或活跃账号已变化，请刷新后重试。"}, status=409)
+        except ValueError:
+            return web.json_response({"error": "内容无效、包含敏感信息，或当前记忆状态不支持这项操作。"}, status=400)
+        if not self._long_memory_session_current(request, session):
+            return web.json_response({"error": "活跃账号已切换，请刷新。"}, status=409)
+        if not result:
             return web.json_response({"error": "该长期记忆不存在。"}, status=404)
-        return web.json_response({"deleted": True})
+        if result is True:
+            return web.json_response({"deleted": True} if action == "delete" else {"ok": True})
+        return web.json_response({"fact": _memory_fact_payload(result)})
 
     async def _handle_clear_long_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)

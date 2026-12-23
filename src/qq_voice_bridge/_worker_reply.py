@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sqlite3
+import time
 from dataclasses import dataclass, replace
 from logging import Logger
 from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
@@ -14,6 +15,9 @@ from ._llm_prompts import _contains_japanese_kana
 from .agy_client import AgyError, _persona_hash
 from .llm_client import LLMError
 from .long_memory import LongTermMemoryStore
+from ._llm_context import ContextBuilder
+from ._llm_cache import PromptCacheHelper
+from ._memory_intelligence import should_recall_memory
 from .models import CommandTask, ImageAttachment
 
 if TYPE_CHECKING:
@@ -32,6 +36,8 @@ class _PreparedReply:
     cancelled_reason: str = ""
     persona_hash: str = ""
     used_agy: bool = False
+    memory_is_current: Callable[[], bool] | None = None
+    memory_derived_reply: bool = False
 
 
 def _cancelled_reply(reason: str) -> _PreparedReply:
@@ -152,8 +158,10 @@ async def prepare_reply(
         persona = group_policy.persona or persona
     active_persona_hash = _persona_hash(persona)
     answered_by_agy = False
+    memory_is_current = None
+    memory_derived_reply = False
     runtime = worker._llm_runtime
-    structured = worker._llm_context_for_task(task, persona) if runtime is not None and (
+    structured = worker._llm_context_for_task(task, persona) if (
         is_llm_turn or (task.command == "say" and use_ja_voice)
     ) else None
     use_long_memory = (
@@ -318,55 +326,124 @@ async def prepare_reply(
                 )
 
         long_memory_block = ""
-        if use_long_memory and worker._long_memory is not None:
-            active_bridge_groups: list[str] = []
-            if (
-                task.chat_type == "private"
-                and worker._config.long_memory_group_bridge_enabled
-                and task.sender_id in worker._config.allowed_private_qq
-            ):
-                active_bridge_groups = [
-                    gid
-                    for gid in worker._config.allowed_group_ids
-                    if (
-                        (pol := worker._settings.resolve_group_policy(gid, worker._config))
-                        and not pol.muted
-                        and pol.long_memory_enabled
-                    )
-                ]
+        memory_items = ()
+        observed_sources = ()
+        observed_count = 0
+        assert structured is not None
+        base_generation_check = structured.generation_is_current
+        owner_bridge = (
+            task.chat_type == "private" and task.target_id == task.sender_id
+            and task.sender_id in worker._config.allowed_private_qq
+            and worker._config.long_memory_group_bridge_enabled
+        )
 
-            def _recall_sync() -> str:
-                assert worker._long_memory is not None
-                recalled = worker._long_memory.recall_facts(
-                    task.account_id,
-                    task.chat_key,
-                    task.argument,
+        def source_states():
+            store = worker._long_memory
+            if not owner_bridge or store is None:
+                return {}
+            result = {}
+            for gid in sorted(worker._config.allowed_group_ids):
+                policy = worker._settings.resolve_group_policy(gid, worker._config)
+                if policy.muted or not policy.long_memory_enabled:
+                    continue
+                if worker._ban_checker is not None and worker._ban_checker(gid):
+                    continue
+                key = f"group:{gid}"
+                result[key] = (
+                    worker._memory.get_clear_generation(task.account_id, key),
+                    store.get_clear_generation(task.account_id, key),
+                    _persona_hash(policy.persona or worker._settings.get_persona()),
+                )
+            return result
+
+        try:
+            bridge_states = source_states()
+        except (sqlite3.Error, OSError):
+            return _cancelled_reply("bridge_source_unavailable")
+        recent_context = "\n".join(item.content for item in history[-4:] if item.role == "user")
+        if use_long_memory and worker._long_memory is not None:
+            def recall_sync():
+                store = worker._long_memory
+                recalled = store.recall_facts(
+                    task.account_id, task.chat_key, task.argument,
                     limit=worker._config.long_memory_recall_limit,
+                    subject_id=task.sender_id, persona_key=active_persona_hash,
+                    recent_context=recent_context, apply_topic_gate=True,
                 )
-                group_highlights = ()
-                if active_bridge_groups:
-                    group_highlights = tuple(
-                        worker._long_memory.recall_group_highlights_for_owner(
-                            task.account_id,
-                            task.argument,
-                            limit=2,
-                            allowed_group_ids=active_bridge_groups,
-                        )
+                highlights = ()
+                if bridge_states and should_recall_memory(task.argument, recent_context=recent_context):
+                    highlights = store.recall_group_highlights_for_owner(
+                        task.account_id, task.argument, limit=2,
+                        allowed_group_ids=[key[6:] for key in bridge_states],
+                        persona_by_group={key: value[2] for key, value in bridge_states.items()},
+                        require_topic_match=not any(term in task.argument for term in ("群里", "群聊", "群友", "本群")),
                     )
-                return LongTermMemoryStore.format_memory_block(
-                    recalled,
-                    group_highlights=group_highlights,
-                )
+                items = []
+                for fact in (*recalled, *highlights):
+                    content = LongTermMemoryStore._sanitize_memory_line(fact.content)
+                    if not content:
+                        continue
+                    source = fact.chat_key if fact.chat_key in bridge_states else ""
+                    items.append(dict(
+                        content=content, id=fact.id, revision=fact.revision, bridge_source=source,
+                        generation=bridge_states.get(source), expires_at=fact.expires_at,
+                    ))
+                return tuple(items)
 
             try:
-                long_memory_block = await asyncio.to_thread(_recall_sync)
+                memory_items = await asyncio.to_thread(recall_sync)
             except (sqlite3.Error, OSError) as exc:
                 get_logger().warning("Long-memory recall degraded (%s).", type(exc).__name__)
-                long_memory_block = ""
 
-        effective_persona = (
-            f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
+        def current():
+            try:
+                has_context = runtime is not None or use_agy or bool(history) or bool(memory_items)
+                if has_context and base_generation_check is not None and not base_generation_check():
+                    return False
+                if use_long_memory and not worker._is_long_memory_active(task):
+                    return False
+                current_persona = worker._settings.get_persona()
+                if task.chat_type == "group":
+                    policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+                    current_persona = policy.persona or current_persona
+                if _persona_hash(current_persona) != active_persona_hash:
+                    return False
+                if owner_bridge and source_states() != bridge_states:
+                    return False
+            except (sqlite3.Error, OSError):
+                return False
+            now = time.time()
+            return all(item["expires_at"] is None or item["expires_at"] > now for item in memory_items)
+
+        def observe(built, sent=True):
+            nonlocal observed_sources, observed_count
+            observed_sources = built.bridge_sources
+            observed_count = built.memory_count
+            if sent and worker._long_memory is not None and built.memory_count:
+                worker._long_memory.record_injection_stats(
+                    built.memory_count, built.memory_tokens, account_id=task.account_id,
+                )
+
+        # AGY retains prior prompts even when the current topic has no bridge matches.
+        expiring_items = tuple(sorted(
+            (item["id"], item["expires_at"]) for item in memory_items if item["expires_at"] is not None
+        ))
+        memory_session_key = PromptCacheHelper.digest((
+            task.sender_id if task.chat_type == "group" and use_long_memory else "",
+            sorted(bridge_states.items()), use_long_memory, structured.clear_generation, structured.long_clear_generation,
+            expiring_items,
+        )) if owner_bridge or use_long_memory else ""
+        memory_is_current = current
+        structured = replace(
+            structured, memory_items=memory_items, memory_token_budget=worker._config.long_memory_max_tokens,
+            memory_session_key=memory_session_key, generation_is_current=current,
+            injection_observer=observe,
         )
+        if runtime is None and memory_items:
+            legacy_context = replace(structured, prompt=llm_prompt, history=tuple(history))
+            legacy_built = ContextBuilder().build(legacy_context, max_chars=32768, summary_enabled=False)
+            long_memory_block = legacy_built.leading_context
+        effective_persona = f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
 
         if _is_group_muted(worker, task):
             return _cancelled_reply("group_muted")
@@ -384,7 +461,6 @@ async def prepare_reply(
             context = replace(
                 structured, prompt=memory_user_text + vision_note, behavior_rules=rules,
                 persona_hash=active_persona_hash, history=tuple(history),
-                facts=tuple(line[2:] for line in long_memory_block.splitlines() if line.startswith("- ")),
                 group_background=tuple(background),
                 quotes=tuple(item for item in (task.quoted_context, extra_context) if item),
             )
@@ -397,7 +473,7 @@ async def prepare_reply(
                     sticker_categories=avail_stickers,
                 )
             except (LLMError, BudgetDeniedError) as exc:
-                return exc
+                return exc if current() else _cancelled_reply("memory_context_changed")
             if structured.generation_is_current is not None and not structured.generation_is_current():
                 return _cancelled_reply("memory_cleared")
             reply_text, voice_text, chosen_sticker = result.text, result.voice_text, result.sticker
@@ -409,6 +485,12 @@ async def prepare_reply(
             elif send_voice and not voice_emotion and avail_emotions:
                 voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
         elif use_agy and worker._agy is not None:
+            method = worker._agy.generate_bilingual_ja_reply if use_ja_voice else worker._agy.generate_reply_with_sticker
+            isolation = {}
+            if _accepts_keyword(method, "memory_session_key"):
+                isolation["memory_session_key"] = memory_session_key
+            if _accepts_keyword(method, "generation_is_current"):
+                isolation["generation_is_current"] = current
             try:
                 if use_ja_voice:
                     bilingual = await worker._agy.generate_bilingual_ja_reply(
@@ -419,7 +501,7 @@ async def prepare_reply(
                         persona=persona,
                         voice_emotions=avail_emotions if len(avail_emotions) > 1 else None,
                         images=vision_images or None,
-                        long_memory_block=long_memory_block,
+                        long_memory_block=long_memory_block, **isolation,
                     )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
@@ -438,7 +520,7 @@ async def prepare_reply(
                         persona=persona,
                         sticker_categories=avail_stickers or None,
                         images=vision_images or None,
-                        long_memory_block=long_memory_block,
+                        long_memory_block=long_memory_block, **isolation,
                     )
                     voice_text = reply_text
                     if send_voice and not voice_emotion and avail_emotions:
@@ -459,6 +541,9 @@ async def prepare_reply(
                 )
                 if worker._health_stats is not None:
                     worker._health_stats.record("fallback")
+
+        if not current():
+            return _cancelled_reply("memory_context_changed")
 
         if runtime is None and not answered_by_agy:
             cloud_vision_images = (
@@ -513,6 +598,13 @@ async def prepare_reply(
             except LLMError as exc:
                 return exc
 
+        if runtime is None and memory_items:
+            observe(legacy_built)
+        memory_derived_reply = bool(
+            observed_sources or (answered_by_agy and bridge_states)
+            or (task.chat_type == "group" and observed_count)
+        )
+
     return _PreparedReply(
         text=reply_text,
         voice_text=voice_text,
@@ -523,4 +615,6 @@ async def prepare_reply(
         chosen_sticker=chosen_sticker,
         persona_hash=active_persona_hash,
         used_agy=answered_by_agy or (runtime is not None and use_agy),
+        memory_is_current=memory_is_current,
+        memory_derived_reply=memory_derived_reply,
     )

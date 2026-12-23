@@ -72,6 +72,7 @@ class CommandTask:
     ambient_context: tuple[str, ...] = ()
     enqueued_monotonic: float = 0.0
     created_at: str = field(default_factory=utc_now_iso)
+    is_quote_only: bool = field(default=False, kw_only=True)
 
     @property
     def chat_key(self) -> str:

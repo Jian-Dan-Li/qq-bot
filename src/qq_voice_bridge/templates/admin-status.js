@@ -571,7 +571,10 @@ function renderStatus(data, syncForms) {
   if (expandedMemory && expandedMemory.summary !== memorySummary(expandedMemory)) {
     refreshMemory(expandedMemory);
   }
-  renderLongMemorySummary(data, syncForms);
+  renderLongMemorySummary(data.long_memory || data.long_memory_summary || {}, [
+    ...(data.allowed_private_qq || []).map(id => "private:" + id),
+    ...(data.allowed_group_ids || []).map(id => "group:" + id),
+  ], syncForms);
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
