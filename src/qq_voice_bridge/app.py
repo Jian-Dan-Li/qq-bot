@@ -6,23 +6,33 @@ import logging
 import secrets
 import tempfile
 import uuid
+import weakref
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ._diagnostics import run_config_self_check
+from ._group_understanding import GroupContextTracker
+from ._llm_context import ContextInput
+from ._llm_router import CallContext
+from ._proactive import ProactiveEngine, ProactiveRequest, compose_proactive_text
+from ._scheduler import DispatchResult, ScheduledTaskStore, TaskScheduler, TaskScope
+from ._tools import InternalToolRegistry
+from ._worker_delivery import DeliveryTimeout
 from ._health_stats import HealthStats
-from ._llm_budget import BudgetLedger
+from ._llm_budget import BudgetDeniedError, BudgetLedger
 from ._llm_runtime import LLMRuntime
 from ._media_temp import TempMediaManager
 from .admin_server import AdminServer
 from .agy_client import AgyCliClient
 from .config import BridgeConfig
 from .handlers import MessageHandler
-from .llm_client import CloudLLMClient
+from .llm_client import CloudLLMClient, LLMError
 from .long_memory import LongTermMemoryStore
 from .models import ChatType, SessionState, utc_now_iso
-from .onebot_client import OneBotTransport, OneBotWSClient
+from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError, OneBotWSClient
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
@@ -131,19 +141,34 @@ class DemoOneBotTransport:
         return {"status": "ok", "retcode": 0, "data": {"message_id": uuid.uuid4().hex[:8]}}
 
 
+class _DemoWorkspace:
+    def __init__(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="qq-bridge-demo-")
+        self.name = directory.name
+        self._resources = ExitStack()
+        self._resources.callback(directory.cleanup)
+        self._finalizer = weakref.finalize(self, self._resources.close)
+
+    def bind_scheduler_store(self, store: ScheduledTaskStore) -> None:
+        self._resources.callback(store.close)
+
+    def cleanup(self) -> None:
+        self._finalizer()
+
+
 class BridgeApplication:
     """Composes settings, OneBot client, handlers, worker, and local admin server."""
 
     def __init__(
         self, config: BridgeConfig, *, demo_mode: bool = False, demo_token: str | None = None
     ) -> None:
-        self._demo_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._demo_dir: _DemoWorkspace | None = None
         if demo_mode:
             demo_allow = config.allowed_private_qq or frozenset({"200002"})
             token = (demo_token or "").strip()
             if not token or token == config.admin_token.strip():
                 token = secrets.token_urlsafe(24)
-            self._demo_dir = tempfile.TemporaryDirectory(prefix="qq-bridge-demo-")
+            self._demo_dir = _DemoWorkspace()
             demo_root = Path(self._demo_dir.name)
             demo_overrides: dict[str, Any] = dict(
                 allowed_private_qq=demo_allow,
@@ -153,6 +178,7 @@ class BridgeApplication:
                 memory_file=demo_root / "memory.json",
                 long_memory_file=demo_root / "long_memory.db",
                 llm_budget_file=Path(":memory:"),
+                scheduler_db_file=demo_root / "scheduler.db",
                 agy_enabled=False,
                 agy_sandbox_dir=demo_root / "agy-sandbox",
                 stickers_dir=demo_root / "stickers",
@@ -164,6 +190,8 @@ class BridgeApplication:
 
         if config.llm_budget_file == Path("data/llm_budget.db"):
             config = replace(config, llm_budget_file=config.settings_file.parent / "llm_budget.db")
+        if config.scheduler_db_file == Path("data/scheduler.db"):
+            config = replace(config, scheduler_db_file=config.settings_file.parent / "scheduler.db")
         self._config = config
         self._settings = AccountSettingsStore(
             config.settings_file,
@@ -174,6 +202,17 @@ class BridgeApplication:
             default_sticker_enabled=config.sticker_enabled,
             default_sticker_prob=config.sticker_prob,
             default_multi_bubble_enabled=config.multi_bubble_enabled,
+        )
+        self._proactive = ProactiveEngine(
+            self._settings.get_proactive_policy(), policy_source=self._settings.get_proactive_policy,
+        )
+        self._scheduler_store = ScheduledTaskStore(config.scheduler_db_file)
+        if self._demo_dir is not None:
+            self._demo_dir.bind_scheduler_store(self._scheduler_store)
+        self._scheduler = TaskScheduler(self._scheduler_store, dispatcher=self._dispatch_scheduled_task)
+        self._tool_registry = InternalToolRegistry(
+            self._scheduler_store, proactive_status=self._proactive_status,
+            proactive_opt_out=self._proactive_opt_out, self_check=self._self_check,
         )
         self._stickers: StickerStore = StickerStore(config.stickers_dir)
         self._health_stats = HealthStats()
@@ -250,6 +289,9 @@ class BridgeApplication:
             long_memory=self._long_memory,
             agy_client=self._agy,
             llm_runtime=self._llm_runtime,
+            proactive=self._proactive,
+            scheduler=self._scheduler,
+            tool_registry=self._tool_registry,
         )
         self._digest = self._worker.daily_digest
         self._digest.demo_mode = demo_mode
@@ -268,19 +310,138 @@ class BridgeApplication:
             temp_media=self._temp_media,
             health_stats=self._health_stats,
             sticker_store=self._stickers,
+            proactive=self._proactive,
+            scheduler=self._scheduler,
             demo_simulate=self._simulate_demo_message if demo_mode else None,
             demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,
         )
         self._cleanup_task: asyncio.Task[None] | None = None
 
+    async def _proactive_status(self, scope: TaskScope) -> bool:
+        return self._proactive.evaluate(ProactiveRequest(
+            kind="custom_schedule", account_id=scope.account_id, user_id=scope.creator_id,
+            explicit_authorization=True,
+        )).allowed
+
+    async def _proactive_opt_out(self, scope: TaskScope) -> bool:
+        self._proactive.record_user_activity(scope.account_id, scope.creator_id, "退订主动消息")
+        return True
+
+    async def _self_check(self, scope: TaskScope) -> dict:
+        return await asyncio.to_thread(
+            run_config_self_check, self._config, self._settings, long_memory=self._long_memory,
+            scheduler=self._scheduler, proactive=self._settings.get_proactive_policy(),
+            llm_runtime=self._llm_runtime, tts_client=self._tts, temp_media=self._temp_media,
+        )
+
+    async def _dispatch_scheduled_task(self, claim: dict) -> DispatchResult:
+        worker = self._worker
+        transport = worker._transport
+        account, target = claim["account_id"], claim["target_id"]
+        chat_type, kind = claim["chat_type"], claim["kind"]
+        is_group = chat_type == "group"
+        creator = claim["creator_id"]
+        connection = transport.session_state.connection_id
+
+        def online() -> bool:
+            state = transport.session_state
+            return bool(connection and state.connected and state.authorized
+                        and state.account_id == account and state.connection_id == connection)
+
+        def muted() -> bool:
+            return is_group and (
+                self._settings.resolve_group_policy(target, self._config).muted
+                or self._handler.is_group_banned(target)
+            )
+
+        allowed = target in (self._config.allowed_group_ids if is_group else self._config.allowed_private_qq)
+        if is_group and kind != "reminder":
+            allowed = False
+        if not online():
+            return DispatchResult("skipped", "session_offline")
+        request = ProactiveRequest(
+            kind=kind, account_id=account, user_id=creator if is_group else target,
+            group_id=target if is_group else None, session_allowed=allowed,
+            explicit_authorization=True, group_muted=muted(),
+            dedup_key=f'{claim["task_id"]}:{claim["scheduled_for"]}',
+            need_llm=bool(claim["use_llm"]) and kind != "reminder",
+        )
+        decision = self._proactive.evaluate(request)
+        if not decision.allowed:
+            return DispatchResult("skipped", decision.reason)
+
+        text = compose_proactive_text(kind, detail=claim["content"])
+        if kind == "reminder":
+            text = f'{compose_proactive_text(kind)}\n{claim["content"]}'
+        llm_used = False
+        if request.need_llm and not decision.degrade_to_plain_text:
+            def admit(tokens: int) -> bool:
+                checked = self._proactive.reverify_before_send(
+                    replace(request, estimated_tokens=tokens), session_online=online(), group_muted=muted(),
+                )
+                return checked.allowed and not checked.degrade_to_plain_text
+
+            def charge(tokens: int) -> None:
+                nonlocal llm_used
+                llm_used = True
+                self._proactive.record_llm_usage(request, tokens)
+
+            ctx = CallContext(
+                account_id=account, chat_type=chat_type, chat_target=target, sender_id=target,
+                purpose="proactive", proactive_admit=admit, proactive_charge=charge,
+            )
+            try:
+                rendered = await self._llm_runtime.invoke(
+                    ctx, ContextInput(f'写一条简短、礼貌的日程消息。场景文案：{text}\n日程内容：{claim["content"]}'),
+                    timeout_sec=min(10, self._config.llm_timeout_sec),
+                )
+                if rendered.strip():
+                    text = rendered.strip()[:1000]
+            except (LLMError, BudgetDeniedError, TimeoutError):
+                self._proactive.record_outcome("degraded")
+
+        sending = False
+        try:
+            async with worker._delivery_window():
+                decision = self._proactive.reverify_before_send(
+                    request, session_online=online(), group_muted=muted(),
+                )
+                if not decision.allowed:
+                    return DispatchResult("skipped", decision.reason, llm_used)
+                sending = True
+                receipt = await transport.send_text(chat_type, target, text)
+                self._proactive.record_proactive_sent(request)
+                if is_group:
+                    self._handler._group_tracker.record_bot_reply(
+                        target, text, self._handler._clock(), bot_id=account,
+                    )
+                data = receipt.get("data") if isinstance(receipt, dict) else None
+                if isinstance(data, dict) and data.get("message_id") is not None:
+                    self._handler.record_bot_message_id(
+                        str(data["message_id"]), text, account_id=account, chat_type=chat_type, target_id=target,
+                    )
+        except OneBotUncertainSendError:
+            self._proactive.record_outcome("unknown")
+            return DispatchResult("unknown", "send_uncertain", llm_used)
+        except OneBotSendError:
+            self._proactive.record_outcome("failed")
+            return DispatchResult("failed", "send_failed", llm_used)
+        except DeliveryTimeout:
+            self._proactive.record_outcome("unknown" if sending else "failed")
+            return DispatchResult("unknown" if sending else "failed", "delivery_timeout", llm_used)
+        return DispatchResult("sent", llm_used=llm_used)
+
     async def _generate_handoff(self, system_prompt: str, user_prompt: str, *, call_ctx):
         return await self._llm_runtime.generate_handoff(system_prompt, user_prompt, call_ctx=call_ctx)
 
     def _install_handler(self) -> None:
+        tracker = GroupContextTracker()
         self._handler = MessageHandler(
             config=self._config,
             settings=self._settings,
             enqueue=self._worker.enqueue,
+            proactive=self._proactive,
+            group_tracker=tracker,
             on_skip=self._worker.record_skip,
             fetch_message=self._ws_client.get_msg if self._ws_client is not None else None,
             fetch_group_history=(
@@ -291,6 +452,7 @@ class BridgeApplication:
             ),
         )
         self._digest.handler = self._handler
+        self._worker._group_tracker = tracker
         self._worker._crowd_checker = self._handler.should_at_in_group
         self._worker._ban_checker = self._handler.is_group_banned
         self._worker._on_bot_message_sent = self._handler.record_bot_message_id
@@ -382,6 +544,7 @@ class BridgeApplication:
             await self._ws_client.start()
         await self._admin.start()
         if not self._digest.demo_mode:
+            self._scheduler.start()
             if self._settings.get_voice_policy(self._config)["warmup_enabled"]:
                 self._tts_warmup_task = asyncio.create_task(self._tts.warmup(force=False), name="tts-warmup")
             self._digest_task = asyncio.create_task(self._digest.run(), name="daily-digest")
@@ -409,6 +572,7 @@ class BridgeApplication:
                     first_error = exc
 
         try:
+            await _stop_step("scheduler", self._scheduler.stop)
             if self._tts_warmup_task is not None:
                 warmup_task, self._tts_warmup_task = self._tts_warmup_task, None
                 warmup_task.cancel()
@@ -441,6 +605,7 @@ class BridgeApplication:
             await _stop_step("llm", self._llm.close)
             await _stop_step("tts", self._tts.close)
         finally:
+            await _stop_step("scheduler-store", self._scheduler_store.close)
             await _stop_step("llm-ledger", self._llm_ledger.close)
             await _stop_step("image-gen", self._image_gen.close)
             if self._demo_dir is not None:

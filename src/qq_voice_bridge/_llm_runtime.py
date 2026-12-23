@@ -37,7 +37,7 @@ from .llm_client import CloudLLMClient, LLMError
 from .models import ChatMessage, ImageAttachment
 from .tts_client import remaining_generation_time
 
-_BACKGROUND = {"summary", "digest", "extract", "handoff"}
+_BACKGROUND = {"summary", "digest", "extract", "handoff", "proactive"}
 _PURPOSES = _BACKGROUND | {"chat", "chime", "ask", "translate"}
 _TIERS = {"low": 0, "standard": 1, "high": 2}
 _CLOUD_COMPLETE = CloudLLMClient.complete_with_meta
@@ -248,7 +248,7 @@ class LLMRuntime:
         decision = self.router.route(ctx, policy)
         candidates = decision.candidates
         blocked = dict(decision.blocked_candidates)
-        cache_enabled = policy.get("cache_enabled", True)
+        cache_enabled = ctx.purpose != "proactive" and policy.get("cache_enabled", True)
         stateless = ctx.stateless and not context.history
         notified: set[str] = set()
 
@@ -278,7 +278,8 @@ class LLMRuntime:
                                committed=False)
             media_digest = PromptCacheHelper.digest([(img.mime_type, img.data_b64) for img in ctx.images])
             preferred = candidates[0]
-            for profile in decision.ordered_profiles or candidates:
+            profiles = candidates[:1] if ctx.purpose == "proactive" else decision.ordered_profiles or candidates
+            for profile in profiles:
                 if _TIERS[profile.tier] > _TIERS[preferred.tier]:
                     continue
                 if time.monotonic() >= deadline:
@@ -370,7 +371,12 @@ class LLMRuntime:
             + sum(estimate_tokens(msg.content) for msg in built.history) + 1024 * len(ctx.images)
         )
         estimated_output = self.config.llm_max_output_tokens
-        for retry in range(3):
+        estimate = estimated_input + estimated_output
+        proactive = ctx.purpose == "proactive"
+        if proactive and (ctx.proactive_admit is None or not ctx.proactive_admit(estimate)):
+            raise LLMError("Proactive model budget unavailable.", error_kind=ErrorCategory.INVALID_REQUEST,
+                           committed=False)
+        for retry in range(1 if proactive else 3):
             if context.generation_is_current is not None and not context.generation_is_current():
                 raise LLMError("Conversation context changed.", error_kind=ErrorCategory.INVALID_REQUEST,
                                committed=False)
@@ -381,6 +387,7 @@ class LLMRuntime:
             reserved = finalized = submitted = False
             started = time.monotonic()
             owner = asyncio.current_task()
+            charged_tokens = estimate
 
             def mark_submitted() -> None:
                 nonlocal submitted
@@ -445,13 +452,14 @@ class LLMRuntime:
                                                      reason=outcome.error_kind)
                     if outcome.committed:
                         self.ledger.record_event("unknown_outcome", account_id=ctx.account_id)
-                    if (outcome.retryable and outcome.error_kind == ErrorCategory.NETWORK and retry < 2
+                    if (not proactive and outcome.retryable and outcome.error_kind == ErrorCategory.NETWORK and retry < 2
                             and await self.resilience.wait_to_retry(retry, deadline)):
                         continue
                     if isinstance(exc, Exception):
                         raise LLMError(f"LLM attempt failed ({outcome.error_kind.value}).",
                                        error_kind=outcome.error_kind, committed=outcome.committed) from None
                     raise
+                charged_tokens = usage.input_tokens + usage.output_tokens
                 self.ledger.settle(
                     attempt_id, usage=usage, status="success" if text.strip() else "failed",
                     error_kind="" if text.strip() else "other",
@@ -464,6 +472,8 @@ class LLMRuntime:
                     raise LLMError("LLM returned empty text.", committed=True)
                 return text
             finally:
+                if proactive and submitted and ctx.proactive_charge is not None:
+                    ctx.proactive_charge(charged_tokens)
                 self.resilience.abandon_probe(profile.provider, profile.model)
                 if reserved and not finalized:
                     self.ledger.release(attempt_id, committed=submitted)

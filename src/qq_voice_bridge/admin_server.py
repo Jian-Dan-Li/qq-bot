@@ -52,6 +52,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-llm.js": ("text/javascript", "admin-llm.js"),
     "/assets/admin-voice.js": ("text/javascript", "admin-voice.js"),
     "/assets/admin-dialogue.js": ("text/javascript", "admin-dialogue.js"),
+    "/assets/admin-proactive.js": ("text/javascript", "admin-proactive.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
@@ -161,6 +162,8 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
         llm_runtime: LLMRuntime | None = None,
+        proactive=None,
+        scheduler=None,
     ) -> None:
         self._admin_html = _read_admin_asset("admin.html")
         self._admin_assets = {
@@ -181,6 +184,8 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         self._transport = transport
         self._worker = worker
         self._llm_runtime = llm_runtime
+        self._proactive = proactive
+        self._scheduler = scheduler
         self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
         self._demo_messages = demo_messages
@@ -224,6 +229,14 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_get("/api/dialogue/policy", self._handle_dialogue_policy)
         app.router.add_post("/api/dialogue/policy", self._handle_dialogue_policy)
         app.router.add_get("/api/dialogue/decisions", self._handle_dialogue_decisions)
+        app.router.add_get("/api/proactive/status", self._handle_proactive_status)
+        app.router.add_post("/api/proactive/policy", self._handle_proactive_policy)
+        app.router.add_post("/api/proactive/pause", self._handle_proactive_policy)
+        app.router.add_get("/api/scheduler/tasks", self._handle_scheduler_tasks)
+        app.router.add_post("/api/scheduler/tasks", self._handle_scheduler_tasks)
+        for action in ("update", "toggle", "delete"):
+            app.router.add_post(f"/api/scheduler/tasks/{action}", self._handle_scheduler_tasks)
+        app.router.add_get("/api/config/self-check", self._handle_config_self_check)
         app.router.add_post("/api/tts/tuning", self._handle_tts_tuning)
         app.router.add_post("/api/tts/preview", self._handle_tts_preview)
         app.router.add_get("/api/voice-media/status", self._handle_voice_media_status)

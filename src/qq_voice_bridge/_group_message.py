@@ -10,6 +10,8 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from ._group_policy import GroupPolicy
+from ._group_understanding import evaluate_chime_in
+from ._proactive import ProactiveRequest, detect_proactive_opt_out
 from ._memory_intelligence import is_explicit_memory_request
 from ._message_content import (
     _CQ_TAG_RE,
@@ -205,6 +207,7 @@ async def _handle_group_message(
     now: float,
     policy: GroupPolicy,
     quoted_sender_id: str = "",
+    has_message_context: bool = False,
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
     is_owner = sender_id in handler._config.allowed_private_qq
@@ -256,7 +259,8 @@ async def _handle_group_message(
     summary_speaker = _sanitize_summary_speaker(event, sender_id)
 
     is_mentioned = account_id in mentions
-    is_direct = is_mentioned or is_reply_to_bot or memory_request
+    opt_out = handler._proactive is not None and detect_proactive_opt_out(plain_text)[0]
+    is_direct = is_mentioned or is_reply_to_bot or memory_request or opt_out
     is_at_all_only = ("all" in mentions) and not is_direct
     other_member_mentions = mentions - {account_id, "all"}
     if quoted_sender_id:
@@ -429,7 +433,7 @@ async def _handle_group_message(
                     command, argument = ("chat", "请看我引用的上面这条消息，直接自然回应一下。")
             else:
                 return False
-        elif memory_request:
+        elif memory_request or opt_out:
             command, argument = ("chat", rich_text)
         else:
             parsed = parse_command(rich_text, natural_chat=handler._config.natural_chat_enabled)
@@ -461,7 +465,10 @@ async def _handle_group_message(
         handler._group_msgs_since_reply[target_id] = (
             handler._group_msgs_since_reply.get(target_id, 0) + 1
         )
-        if not handler._should_chime_in(target_id, plain_text, now, policy):
+        if not handler._should_chime_in(
+            target_id, plain_text, now, policy, account_id=account_id, sender_id=sender_id,
+            bot_nickname=session.nickname or "",
+        ):
             return False
         is_chime_in = True
         command, argument = ("chat", plain_text)
@@ -503,6 +510,7 @@ async def _handle_group_message(
         ambient_context=ambient_snapshot,
         enqueued_monotonic=now,
         is_quote_only=not plain_text and bool(quoted_context),
+        has_message_context=has_message_context,
     )
     if not await handler._enqueue(task):
         return False
@@ -752,7 +760,8 @@ async def _collect_group_summary_lines(
 
 
 def _should_chime_in(
-    handler: MessageHandler, group_id: str, text: str, now: float, policy: GroupPolicy,
+    handler: MessageHandler, group_id: str, text: str, now: float, policy: GroupPolicy, *,
+    account_id: str = "", sender_id: str = "", bot_nickname: str = "",
 ) -> bool:
     if not handler._config.natural_chat_enabled or not policy.chime_enabled:
         return False
@@ -765,14 +774,17 @@ def _should_chime_in(
         return False
     if policy.chime_prob <= 0.0:
         return False
-    roll = handler._random()
-    if roll < policy.chime_prob:
-        logger.info(
-            "Group chime-in triggered: group=%s msgs=%d roll=%.2f<%.2f",
-            group_id,
-            handler._group_msgs_since_reply.get(group_id, 0),
-            roll,
-            policy.chime_prob,
-        )
-        return True
-    return False
+    decision = evaluate_chime_in(
+        handler._group_tracker, group_id, sender_id, text, now, policy,
+        bot_id=account_id, bot_nickname=bot_nickname,
+        trigger_keywords=handler._config.bot_trigger_keywords,
+        ignored_bot_qq=handler._config.ignored_bot_qq, random_fn=handler._random,
+        scale_probability=False,
+    )
+    if not decision.allowed:
+        return False
+    if handler._proactive is not None and account_id:
+        return handler._proactive.evaluate(ProactiveRequest(
+            kind="chime_in", account_id=account_id, user_id=sender_id or None, group_id=group_id,
+        )).allowed
+    return True

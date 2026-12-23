@@ -341,6 +341,7 @@ function showUnauthenticated(message) {
   if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
   if (typeof clearVoiceMediaUI === "function") clearVoiceMediaUI();
   if (typeof clearDialogueUI === "function") clearDialogueUI();
+  if (typeof proactiveDashboard !== "undefined") proactiveDashboard.clear();
   if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();
   showAuthMessage(message);

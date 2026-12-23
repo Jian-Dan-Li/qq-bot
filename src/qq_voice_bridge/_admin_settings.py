@@ -11,12 +11,14 @@ from typing import Any
 
 from aiohttp import web
 
+from ._diagnostics import run_config_self_check
 from ._group_policy import is_group_id
 from ._llm_budget import BudgetLedger
 from ._llm_router import ModelRouter
 from ._media_temp import validate_temp_policy
 from ._memory_intelligence import MEMORY_KINDS, MEMORY_STATUSES
 from ._persona_engine import dialogue_policy_defaults
+from ._scheduler import TaskScope, task_to_public_dict
 from ._voice_policy import validate_voice_policy
 from .long_memory import FactRevisionConflictError, VALID_FACT_CATEGORIES
 from .settings import (
@@ -56,6 +58,28 @@ _TEMP_UNAVAILABLE_SNAPSHOT: dict[str, Any] = {
     "last_cleanup_at": None,
 }
 _VOICE_MEDIA_ACTIONS = frozenset({"reset_circuit", "check_health", "warmup", "cleanup_temp"})
+_TASK_EDIT_FIELDS = {
+    "content", "title", "schedule_type", "schedule_spec", "timezone",
+    "missed_policy", "max_catchup_sec", "use_llm",
+}
+_TASK_CREATE_REQUIRED = {"chat_type", "target_id", "content", "schedule_type", "schedule_spec"}
+_TASK_ERROR_LABELS = {
+    "missed_window": "已超过补发窗口", "session_offline": "机器人离线", "paused": "主动消息已暂停",
+    "disabled": "主动场景未启用", "group_muted": "群聊已静音", "quiet_hours": "免打扰时段",
+    "send_uncertain": "未能确认送达", "send_failed": "消息发送失败", "delivery_timeout": "投递超时",
+    "scheduler_stopped": "调度器已停止", "render_failed": "生成任务文案失败",
+    "dispatch_outcome_unknown": "投递结果未知",
+}
+
+
+def _public_scheduled_task(task: dict) -> dict:
+    masked = task_to_public_dict(task, mask_sensitive=True)
+    fields = ("task_id", "kind", "chat_type", "target_id", "schedule_type", "schedule_spec",
+              "timezone", "missed_policy", "max_catchup_sec", "next_run_at", "status",
+              "last_status", "last_error", "use_llm")
+    return {**{field: masked[field] for field in fields},
+            "last_error": _TASK_ERROR_LABELS.get(task["last_error"], masked["last_error"]),
+            "use_llm": bool(masked["use_llm"]), "content_masked": masked["content"]}
 
 
 def _is_valid_chat_key(value: object) -> bool:
@@ -171,6 +195,118 @@ def _llm_service_unavailable() -> web.Response:
 
 
 class SettingsHandlers:
+    async def _handle_proactive_status(self, request: web.Request) -> web.Response:
+        if (error := self._check_auth(request)) is not None:
+            return error
+        snapshot = getattr(self._proactive, "stats_snapshot", None)
+        recent = getattr(self._proactive, "recent_decisions", None)
+        groups = []
+        for group_id in sorted(self._config.allowed_group_ids):
+            policy = self._settings.resolve_group_policy(group_id, self._config)
+            groups.append(dict(group_id=group_id, chime_enabled=policy.chime_enabled,
+                               chime_prob=policy.chime_prob, chime_cooldown_sec=policy.chime_cooldown_sec,
+                               muted=policy.muted))
+        # The engine emits only timestamps, fixed decision codes and random target aliases.
+        return web.json_response(dict(
+            policy=self._settings.get_proactive_policy(), stats=snapshot() if snapshot else {},
+            decisions=recent()[-50:] if recent else [], groups=groups,
+        ))
+
+    async def _handle_proactive_policy(self, request: web.Request) -> web.Response:
+        if (error := self._check_auth(request)) is not None:
+            return error
+        body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
+        reset = request.path.endswith("/policy") and body == {"reset": True} and body["reset"] is True
+        try:
+            if request.path.endswith("/pause"):
+                if body.keys() != {"paused"} or type(body["paused"]) is not bool:
+                    raise ValueError
+                policy = self._settings.set_proactive_paused(body["paused"])
+            elif reset:
+                policy = self._settings.reset_proactive_policy()
+            else:
+                if not body:
+                    raise ValueError
+                policy = self._settings.set_proactive_policy(body)
+        except ValueError:
+            return web.json_response({"error": "主动交互策略字段或值无效。"}, status=400)
+        if self._proactive is not None:
+            self._proactive.update_policy(policy, replace=True)
+        return web.json_response({"policy": policy})
+
+    async def _handle_scheduler_tasks(self, request: web.Request) -> web.Response:
+        if (error := self._check_auth(request)) is not None:
+            return error
+        session = self._transport.session_state
+        account = self._active_account()
+        store = getattr(self._scheduler, "store", None)
+        if account is None or store is None:
+            message = "机器人未在线。" if account is None else "定时调度器不可用。"
+            if request.method in ("GET", "HEAD"):
+                return web.json_response({"tasks": [], "available": False, "message": message})
+            return web.json_response({"error": message}, status=503)
+
+        scope = TaskScope(account_id=account, chat_type="private", target_id=account,
+                          creator_id=account, is_admin=True)
+        if request.method in ("GET", "HEAD"):
+            try:
+                offset = int(request.query.get("offset", "0"))
+                tasks = store.list_tasks(scope=scope, limit=51, offset=offset)
+            except ValueError:
+                return web.json_response({"error": "分页参数无效。"}, status=400)
+            return web.json_response({"tasks": [_public_scheduled_task(task) for task in tasks[:50]],
+                                      "available": True, "next_offset": offset + 50 if len(tasks) > 50 else None})
+
+        body = await self._read_json_object(request, max_bytes=16384)
+        if session != self._transport.session_state:
+            return web.json_response({"error": "机器人会话已变更，请刷新后重试。"}, status=409)
+        action = request.path.rsplit("/", 1)[-1]
+        try:
+            if action == "tasks":
+                if (_TASK_CREATE_REQUIRED - body.keys()
+                        or body.keys() - (_TASK_CREATE_REQUIRED | _TASK_EDIT_FIELDS | {"kind"})):
+                    raise ValueError
+                chat_type, target = body.pop("chat_type"), body.pop("target_id")
+                if chat_type not in ("private", "group") or not isinstance(target, str):
+                    raise ValueError
+                allowed = (self._config.allowed_group_ids if chat_type == "group"
+                           else self._config.allowed_private_qq)
+                if target not in allowed or (chat_type == "group" and body.get("kind", "reminder") != "reminder"):
+                    raise ValueError
+                scope = TaskScope(account_id=account, chat_type=chat_type, target_id=target,
+                                  creator_id=target if chat_type == "private" else account, is_admin=True)
+                task = store.create_task(scope=scope, **body)
+            else:
+                task_id = body.pop("task_id", None)
+                if not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{32}", task_id):
+                    raise ValueError
+                if action == "update":
+                    task = store.update_task(task_id, scope=scope, **body)
+                elif action == "toggle" and body.keys() == {"action"} and body["action"] in ("pause", "resume"):
+                    toggle = store.pause_task if body["action"] == "pause" else store.resume_task
+                    task = toggle(task_id, scope=scope)
+                elif action == "delete" and not body:
+                    task = store.cancel_task(task_id, scope=scope)
+                else:
+                    raise ValueError
+        except PermissionError:
+            return web.json_response({"error": "当前账号下找不到该定时任务。"}, status=404)
+        except (TypeError, ValueError, OverflowError):
+            return web.json_response({"error": "任务字段、周期或当前状态无效。"}, status=400)
+        self._scheduler.wake()
+        return web.json_response({"task": _public_scheduled_task(task)}, status=201 if action == "tasks" else 200)
+
+    async def _handle_config_self_check(self, request: web.Request) -> web.Response:
+        if (error := self._check_auth(request)) is not None:
+            return error
+        result = await asyncio.to_thread(
+            run_config_self_check, self._config, self._settings,
+            long_memory=getattr(self._worker, "long_memory", None), scheduler=self._scheduler,
+            proactive=self._settings.get_proactive_policy(), llm_runtime=self._llm_runtime,
+            tts_client=self._tts, temp_media=self._temp_media,
+        )
+        return web.json_response(result)
+
     def _public_llm_circuits(self) -> list[dict]:
         if self._llm_runtime is None:
             return []

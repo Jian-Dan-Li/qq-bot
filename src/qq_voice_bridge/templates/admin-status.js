@@ -580,6 +580,7 @@ function renderStatus(data, syncForms) {
     refreshMemoryBackups();
     if (typeof refreshDialoguePanel === "function") refreshDialoguePanel(true);
   }
+  if (authenticated) proactiveDashboard.refresh(account, syncForms);
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;

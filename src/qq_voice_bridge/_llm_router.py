@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Callable, Literal
 
 from .config import BridgeConfig
 from .models import ImageAttachment
@@ -37,6 +37,8 @@ class CallContext:
     scope_user_id: str | None = None
     agy_origin: bool = False
     cloud_only: bool = False
+    proactive_admit: Callable[[int], bool] | None = field(default=None, kw_only=True)
+    proactive_charge: Callable[[int], None] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ class ModelRouter:
         cloud = config.llm_provider.lower()
         agy_is_default = config.agy_enabled and (call_ctx.agy_origin or (
             config.agy_private_enabled and call_ctx.chat_type == "private"
-            and purpose in {"chat", "ask"}
+            and purpose in {"chat", "ask", "proactive"}
         ))
         original = "agy" if agy_is_default else cloud
         primary = original
@@ -147,7 +149,8 @@ class ModelRouter:
             # Local metadata can tighten authorization. External pricing is unverified, so
             # marking a cloud model free in hot settings cannot bypass the allowlist.
             cost = self._cost_class(provider, profile_id, policy)
-            if cost in {"paid", "unknown"} and not default and not ({model, profile_id} & allowed):
+            if (cost in {"paid", "unknown"} and (not default or purpose == "proactive")
+                    and not ({model, profile_id} & allowed)):
                 blocked[profile_id] = "authorization_required"
             context_limit = config.agy_max_context_chars if provider == "agy" else config.llm_max_context_chars
             profiles.append(ModelProfile(profile_id, provider, model, tier, cost, capabilities,

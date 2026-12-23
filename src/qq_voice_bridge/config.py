@@ -352,6 +352,7 @@ class BridgeConfig:
     long_memory_max_tokens: int = 256
     long_memory_backup_keep_count: int = field(default=2, kw_only=True)
     long_memory_backup_max_age_days: int = field(default=30, kw_only=True)
+    scheduler_db_file: Path = field(default=Path("data/scheduler.db"), kw_only=True)
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -589,6 +590,7 @@ class BridgeConfig:
             group_repeat_max_chars=_parse_int(
                 os.getenv("GROUP_REPEAT_MAX_CHARS"), 80, minimum=10
             ),
+            scheduler_db_file=Path(os.getenv("SCHEDULER_DB_FILE", "").strip() or "data/scheduler.db"),
             llm_budget_file=Path(os.getenv("LLM_BUDGET_FILE", "").strip() or "./data/llm_budget.db"),
             llm_budget_retention_days=_parse_int(
                 os.getenv("LLM_BUDGET_RETENTION_DAYS"), DEFAULT_RETENTION_DAYS, maximum=MAX_RETENTION_DAYS,

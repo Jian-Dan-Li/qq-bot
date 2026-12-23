@@ -61,6 +61,11 @@ function respondDashboard(requests) {
     const dlgDec = requests.shift();
     dlgDec.resolve({ ok: true, status: 200, json: async () => ({ decisions: [] }) });
   }
+  assert.equal(requests[0]?.url, "/api/proactive/status");
+  requests.shift().resolve({ ok: true, status: 200,
+    json: async () => ({ policy: { enabled: false, paused: false }, stats: {}, decisions: [], groups: [] }) });
+  assert.equal(requests[0]?.url, "/api/scheduler/tasks");
+  requests.shift().resolve({ ok: true, status: 200, json: async () => ({ tasks: [], available: true }) });
   return status;
 }
 
@@ -1578,6 +1583,54 @@ async function testPhase5DialoguePolicyAndRailAffordance() {
   // Logout clears state
   run("clearDialogueUI()");
   assert.equal(getNode("dialogueModeBadge").textContent, "");
+
+  // The phase 6 dashboard loads policy first, then account-scoped tasks.
+  const resolveRequest = (url, data) => {
+    const request = requests.shift();
+    assert.equal(request.url, url);
+    request.resolve({ ok: true, status: 200, json: async () => data });
+    return request;
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  run('proactiveDashboard.refresh("10001", true)');
+  resolveRequest("/api/proactive/status", { policy: { enabled: false, paused: false }, groups: [], decisions: [] });
+  const task = { task_id: "synthetic-task", kind: "reminder", chat_type: "private", target_id: "[已隐藏]",
+    schedule_type: "interval", schedule_spec: { seconds: 30, start_at: 1800000030 },
+    timezone: "Asia/Shanghai", missed_policy: "skip", max_catchup_sec: 3600,
+    next_run_at: 1800000030, status: "active", content_masked: "[已隐藏]" };
+  resolveRequest("/api/scheduler/tasks", { tasks: [task], available: true });
+  await flush();
+  assert.equal(getNode("proactivePauseBtn").disabled, false);
+  const pause = getNode("proactivePauseBtn").listeners.click();
+  const pauseRequest = resolveRequest("/api/proactive/pause", { policy: { enabled: false, paused: true } });
+  assert.deepEqual(JSON.parse(pauseRequest.options.body), { paused: true });
+  await pause;
+  assert.equal(getNode("proactivePauseBtn").textContent, "恢复主动消息");
+
+  const taskRow = getNode("schedulerTasksBody").firstChild;
+  assert.equal(taskRow.children[4].attrs["data-label"], "内容");
+  assert.equal(taskRow.children[4].firstChild, "[已隐藏]");
+  taskRow.children[5].firstChild.children[1].listeners.click();
+  assert.equal(getNode("schedulerContent").value, "");
+  assert.equal(getNode("schedulerContent").required, false);
+  const edit = getNode("schedulerTaskForm").listeners.submit({ preventDefault() {} });
+  const editRequest = resolveRequest("/api/scheduler/tasks/update", { task });
+  assert.deepEqual(JSON.parse(editRequest.options.body), {
+    task_id: task.task_id, missed_policy: "skip", use_llm: false,
+  });
+  await flush();
+  resolveRequest("/api/scheduler/tasks", { tasks: [task], available: true });
+  await edit;
+
+  const checking = getNode("configSelfCheckBtn").listeners.click();
+  const checkRequest = requests.shift();
+  assert.equal(checkRequest.url, "/api/config/self-check");
+  run("authenticated = false; authGeneration++; proactiveDashboard.clear()");
+  assert.ok(checkRequest.options.signal.aborted);
+  checkRequest.resolve({ ok: true, status: 200, json: async () => ({ overall: "error" }) });
+  await checking;
+  assert.equal(getNode("configSelfCheckResults").children.length, 0);
+  assert.equal(getNode("schedulerTasksBody").children.length, 0);
 }
 
 // An unresolved mock request must fail CI even if Node has no remaining event handles.

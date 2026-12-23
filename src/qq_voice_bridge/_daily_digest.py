@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from ._proactive import ProactiveRequest
 from ._group_message import DIGEST_BUFFER_SIZE, _collect_group_summary_lines
 from ._group_policy import GroupPolicy, is_group_id
 from ._llm_budget import BudgetDeniedError
@@ -58,6 +59,8 @@ class DailyDigest:
         }
         if status == "queued":
             return
+        if not task.manual and self.worker.proactive is not None and status in ("sent", "failed"):
+            self.worker.proactive.record_outcome(status)
         if self.worker._health_stats:
             self.worker._health_stats.record({
                 "sent": "digest_success", "skipped": "digest_skipped", "failed": "digest_failure",
@@ -114,7 +117,18 @@ class DailyDigest:
         policy = self.settings.resolve_group_policy(task.group_id, self.config)
         return (self._online(self.worker._transport.session_state) and task.group_id in self.config.allowed_group_ids
                 and policy == task.policy and (task.manual or policy.digest_enabled)
-                and self._recipient(task.group_id, policy) == task.target_id)
+                and self._recipient(task.group_id, policy) == task.target_id
+                and self._proactive_allowed(task))
+
+    def _proactive_allowed(self, task: DigestTask) -> bool:
+        proactive = self.worker.proactive
+        if proactive is None:
+            return True
+        decision = proactive.evaluate(ProactiveRequest(
+            kind="digest", account_id=task.account_id, group_id=task.group_id,
+            user_id=task.target_id if task.chat_type == "private" else None,
+        ))
+        return decision.reason not in {"paused", "denied", "opt_out"}
 
     def _online(self, session: SessionState) -> bool:
         return bool(
@@ -186,6 +200,9 @@ class DailyDigest:
             reason = "本群已静音" if policy.muted and policy.digest_target == "group" else "没有可用的白名单接收人"
             self._record(task, "skipped", reason)
             return 409, reason
+        if not self._proactive_allowed(task):
+            self._record(task, "skipped", "主动消息已暂停或目标已拒收")
+            return 409, "主动消息已暂停或目标已拒收。"
         reserved_day: str | None = None
         previous_day: str | None = None
         if not manual:

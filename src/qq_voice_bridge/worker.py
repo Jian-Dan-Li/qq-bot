@@ -12,6 +12,10 @@ from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
 from ._bilibili import BilibiliResolver
+from ._group_understanding import GroupContextTracker
+from ._proactive import ProactiveEngine, ProactiveRequest
+from ._scheduler import TaskScheduler
+from ._tools import InternalToolRegistry
 from ._group_message import OWNER_ONLY_COMMANDS
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from ._rich_message import FORWARD_UNAVAILABLE
@@ -96,6 +100,9 @@ class BridgeWorker(WorkerDelivery):
         image_gen_client: ImageGenClient | None = None,
         image_gen_quota: ImageGenQuotaGuard | None = None,
         llm_runtime: LLMRuntime | None = None,
+        proactive: ProactiveEngine | None = None,
+        scheduler: TaskScheduler | None = None,
+        tool_registry: InternalToolRegistry | None = None,
     ) -> None:
         self._health_stats = health_stats
         self._config = config
@@ -110,6 +117,11 @@ class BridgeWorker(WorkerDelivery):
         self._image_gen_quota = image_gen_quota or ImageGenQuotaGuard()
         self._llm = llm_client
         self._llm_runtime = llm_runtime
+        self._proactive = proactive
+        self._scheduler = scheduler
+        self._tool_registry = tool_registry
+        self._group_tracker: GroupContextTracker | None = None
+        self._recorded_chimes: deque[str] = deque(maxlen=128)
         self._tts = tts_client
         self._voice_history = VoiceDeliveryHistory()
         self._transport = transport
@@ -166,6 +178,18 @@ class BridgeWorker(WorkerDelivery):
         self._stop_event = asyncio.Event()
         self._in_flight: CommandTask | None = None
         self._logs: deque[TaskLogEntry] = deque(maxlen=max_logs)
+
+    @property
+    def proactive(self) -> ProactiveEngine | None:
+        return self._proactive
+
+    @property
+    def scheduler(self) -> TaskScheduler | None:
+        return self._scheduler
+
+    @property
+    def tool_registry(self) -> InternalToolRegistry | None:
+        return self._tool_registry
 
     @property
     def pending_count(self) -> int:
@@ -250,6 +274,10 @@ class BridgeWorker(WorkerDelivery):
         start_ts: float,
         detail: str = "",
     ) -> None:
+        if (task.is_chime_in and self.proactive is not None
+                and stage in {"send_text", "send_voice", "send_sticker", "llm_fallback"}
+                and status in {"failed", "send_uncertain"}):
+            self.proactive.record_outcome("unknown" if status == "send_uncertain" else "failed")
         if self._health_stats:
             if stage == "worker" and status in {"failed", "timeout"}:
                 self._health_stats.record("worker_failure", detail)
@@ -388,11 +416,15 @@ class BridgeWorker(WorkerDelivery):
         self._queue = kept
         return dropped
 
-    @staticmethod
-    def _is_coalescable_chat(task: CommandTask) -> bool:
+    def _is_coalescable_chat(self, task: CommandTask) -> bool:
         return (
-            task.command in {"chat", "ask"}
+            task.command == "chat"
             and not task.is_chime_in
+            and not task.has_message_context
+            and not task.argument.lstrip().startswith("/")
+            and not is_memory_command_form(task.argument)
+            and not _worker_commands.detect_proactive_opt_out(task.argument)[0]
+            and _worker_commands.reminder_intent(self._settings, task.argument) is None
             and not task.image_urls
             and not task.quoted_context
             and not task.wants_voice
@@ -408,6 +440,7 @@ class BridgeWorker(WorkerDelivery):
             and left.chat_key == right.chat_key
             and left.sender_id == right.sender_id
             and left.connection_id == right.connection_id
+            and 0 <= right.enqueued_monotonic - left.enqueued_monotonic <= 15
         )
 
     @staticmethod
@@ -423,18 +456,28 @@ class BridgeWorker(WorkerDelivery):
 
     async def enqueue(self, task: CommandTask) -> bool:
         now = time.monotonic()
+        if not task.enqueued_monotonic:
+            task = replace(task, enqueued_monotonic=now)
         mode = self._settings.get_mode(task.account_id)
         vip_ids = self._config.effective_group_vip_qq()
         priority = self._queue_priority(task, vip_ids)
+        base_cap = self._config.max_pending_queue + int(self._in_flight is None)
+        if len(self._queue) >= base_cap:
+            for idx in range(len(self._queue) - 1, -1, -1):
+                waiting = self._queue[idx]
+                if waiting.is_chime_in and now - waiting.enqueued_monotonic > 30:
+                    self._evict_waiting(idx, now, "expired_chime_in")
 
         # Coalesce rapid consecutive plain chat messages from the same sender in queue.
         if self._is_coalescable_chat(task):
             for idx in range(len(self._queue) - 1, -1, -1):
                 waiting = self._queue[idx]
+                if waiting.chat_key != task.chat_key:
+                    continue
                 if (
-                    self._is_coalescable_chat(waiting)
-                    and self._same_sender_scope(waiting, task)
+                    self._same_sender_scope(waiting, task)
                     and waiting.request_id != task.request_id
+                    and self._is_coalescable_chat(waiting)
                 ):
                     merged = replace(
                         waiting,
@@ -453,12 +496,16 @@ class BridgeWorker(WorkerDelivery):
                     )
                     self._queue_event.set()
                     return True
+                break
+            else:
+                waiting = None
 
             # If the same sender supplements info while an earlier plain turn is still generating
             # (before delivery has started), supersede the stale generation and carry its text forward.
             in_flight = self._in_flight
             if (
-                in_flight is not None
+                waiting is None
+                and in_flight is not None
                 and self._is_coalescable_chat(in_flight)
                 and self._same_sender_scope(in_flight, task)
                 and in_flight.request_id != task.request_id
@@ -474,28 +521,11 @@ class BridgeWorker(WorkerDelivery):
                 )
 
         # Preserve the existing VIP reserve for interactive requests.
-        queue_cap = self._config.max_pending_queue + (2 if priority == 0 and task.sender_id in vip_ids else 0)
-
-        # Reserve one queue slot for the next running task when the worker is idle.
-        idle_slot = int(self._in_flight is None)
-        if (
-            priority == 0
-            and len(self._queue) >= self._config.max_pending_queue + idle_slot
-            and self._queue
-            and self._queue_priority(self._queue[-1], vip_ids) == 2
-        ):
-            dropped = self._queue.pop()
-            self._task_enqueue_mem_gen.pop(dropped.request_id, None)
-            self.daily_digest.dropped(dropped)
-            self._record_log(
-                dropped,
-                mode=self._settings.get_mode(dropped.account_id),
-                stage="queue",
-                status="cancelled",
-                start_ts=now,
-                detail="evicted_for_high_priority",
-            )
-        elif len(self._queue) >= queue_cap + idle_slot:
+        queue_cap = base_cap + (2 if priority == 0 and task.sender_id in vip_ids else 0)
+        if (priority < 2 and len(self._queue) >= base_cap
+                and self._queue and self._queue_priority(self._queue[-1], vip_ids) == 2):
+            self._evict_waiting(len(self._queue) - 1, now, "evicted_for_high_priority")
+        if len(self._queue) >= queue_cap:
             self._record_log(
                 task,
                 mode=mode,
@@ -523,8 +553,18 @@ class BridgeWorker(WorkerDelivery):
         self._queue_event.set()
         return True
 
+    def _evict_waiting(self, index: int, now: float, reason: str) -> None:
+        task = self._queue[index]
+        del self._queue[index]
+        self._task_enqueue_mem_gen.pop(task.request_id, None)
+        self.daily_digest.dropped(task)
+        self._record_log(task, mode=self._settings.get_mode(task.account_id), stage="queue",
+                         status="cancelled", start_ts=now, detail=reason)
+
     @staticmethod
     def _queue_priority(task: CommandTask, vip_ids: frozenset[str]) -> int:
+        if task.command in OWNER_ONLY_COMMANDS:
+            return 0
         if task.command == "digest":
             return 2
         if task.chat_type == "private":
@@ -622,6 +662,10 @@ class BridgeWorker(WorkerDelivery):
             and self._ban_checker(task.target_id)
         ):
             return False, "group_banned"
+        if task.is_chime_in and self.proactive is not None:
+            decision = self.proactive.reverify_before_send(self._chime_request(task))
+            if not decision.allowed:
+                return False, decision.reason
         guard = _memory_delivery_guard.get()
         if guard is not None and guard[0] == task.request_id and not guard[1]():
             return False, "memory_context_changed"
@@ -631,6 +675,13 @@ class BridgeWorker(WorkerDelivery):
         if current_version != expected_mode_version:
             return False, "mode_switched_during_processing"
         return True, ""
+
+    @staticmethod
+    def _chime_request(task: CommandTask) -> ProactiveRequest:
+        return ProactiveRequest(
+            kind="chime_in", account_id=task.account_id, user_id=task.sender_id or None,
+            group_id=task.target_id,
+        )
 
     async def process_one(self, task: CommandTask) -> None:
         if isinstance(task, DigestTask):
@@ -726,7 +777,7 @@ class BridgeWorker(WorkerDelivery):
             await _worker_commands.handle_owner_command(self, task, mode, mode_version, start_ts)
             return
 
-        if await _worker_commands.handle_memory_command(self, task, mode, mode_version, start_ts):
+        if await _worker_reply.handle_local_chat_command(self, task, mode, mode_version, start_ts):
             return
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.

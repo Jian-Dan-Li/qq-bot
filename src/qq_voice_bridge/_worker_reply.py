@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
 
 from ._bilibili import is_allowed_cover_url
 from ._group_message import OWNER_ONLY_COMMANDS
+from ._worker_commands import handle_memory_command, handle_proactive_and_reminder_command
 from ._llm_budget import BudgetDeniedError
 from ._llm_prompts import _contains_japanese_kana
 from .agy_client import AgyError, _persona_hash
@@ -232,6 +233,12 @@ async def _download_with_cover_protection(
             scope_key=scope_key,
         ))
     return results[:max_images]
+
+
+async def handle_local_chat_command(worker, task, mode, mode_version, start_ts) -> bool:
+    if await handle_proactive_and_reminder_command(worker, task, mode, mode_version, start_ts):
+        return True
+    return await handle_memory_command(worker, task, mode, mode_version, start_ts)
 
 
 async def prepare_reply(

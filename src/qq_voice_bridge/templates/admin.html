@@ -19,6 +19,7 @@
   <script src="/assets/admin-llm.js" defer></script>
   <script src="/assets/admin-voice.js" defer></script>
   <script src="/assets/admin-dialogue.js" defer></script>
+  <script src="/assets/admin-proactive.js" defer></script>
   <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
@@ -47,6 +48,10 @@
         <a class="rail-link" href="#sec-persona" title="定制人设">
           <i data-icon="sparkles" class="icon-md"></i>
           <span>人设</span>
+        </a>
+        <a class="rail-link" href="#sec-proactive" title="主动交互与定时任务">
+          <i data-icon="activity" class="icon-md"></i>
+          <span>主动定时</span>
         </a>
         <a class="rail-link" href="#sec-group-policy" title="分群回复策略">
           <i data-icon="message-square" class="icon-md"></i>
@@ -130,6 +135,8 @@
           <ol id="healthErrors"><li>等待数据</li></ol>
         </details>
         <div class="diagnostic-badges" id="diagnosticResults" role="status"></div>
+        <button type="button" class="secondary" id="configSelfCheckBtn" disabled>发布前配置自检</button>
+        <div id="configSelfCheckResults" role="status"></div>
       </section>
 
       <section class="card llm-panel" id="sec-llm" aria-labelledby="llmTitle">
@@ -593,6 +600,104 @@
               </div>
             </div>
           </details>
+        </div>
+      </section>
+
+      <section class="card" id="sec-proactive" aria-labelledby="proactiveTitle">
+        <div class="card-head proactive-heading">
+          <h2 id="proactiveTitle">主动交互与定时任务</h2>
+          <span class="badge" id="proactiveStateBadge" aria-live="polite"></span>
+          <button type="button" id="proactivePauseBtn" disabled>一键暂停全部主动消息</button>
+        </div>
+        <dl class="health-counts proactive-counts" id="proactiveStats"></dl>
+        <details id="proactiveDecisionsDetails" class="dialogue-decisions-details">
+          <summary>近期决策</summary>
+          <div class="table-wrap">
+            <table aria-label="主动交互近期决策">
+              <thead><tr><th scope="col">时间</th><th scope="col">场景</th><th scope="col">结果</th><th scope="col">原因</th></tr></thead>
+              <tbody id="proactiveDecisionsBody"></tbody>
+            </table>
+          </div>
+        </details>
+        <form id="proactivePolicyForm" class="proactive-block">
+          <h2>主动交互策略</h2>
+          <fieldset id="proactivePolicyFields" class="dialogue-policy-grid" disabled>
+            <label class="dialogue-policy-check"><input id="proactive-enabled" type="checkbox" /> 启用主动场景</label>
+            <label class="dialogue-policy-check"><input id="proactive-quiet_hours_enabled" type="checkbox" /> 启用免打扰</label>
+            <label>免打扰开始<input id="proactive-quiet_start" type="time" required /></label>
+            <label>免打扰结束<input id="proactive-quiet_end" type="time" required /></label>
+            <label>时区<input id="proactive-timezone" type="text" required /></label>
+            <label>每小时上限<input id="proactive-hourly_limit" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>每日上限<input id="proactive-daily_limit" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>最短间隔（秒）<input id="proactive-min_interval_sec" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>连续未回复次数<input id="proactive-max_unreplied_streak" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>未回复冷却（秒）<input id="proactive-unreplied_cooldown_sec" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>每日主动 Token 额度<input id="proactive-proactive_daily_token_limit" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>每日主动调用额度<input id="proactive-proactive_daily_call_limit" type="number" min="0" max="9007199254740991" step="1" required /></label>
+            <label>用户白名单<input id="proactive-allow_users" type="text" placeholder="用空格或逗号分隔" /></label>
+            <label>用户黑名单<input id="proactive-deny_users" type="text" placeholder="用空格或逗号分隔" /></label>
+            <label>群白名单<input id="proactive-allow_groups" type="text" placeholder="用空格或逗号分隔" /></label>
+            <label>群黑名单<input id="proactive-deny_groups" type="text" placeholder="用空格或逗号分隔" /></label>
+            <div class="row proactive-actions proactive-wide">
+              <button type="submit">保存策略</button>
+              <button type="button" class="secondary" id="proactivePolicyResetBtn">恢复默认</button>
+            </div>
+          </fieldset>
+        </form>
+        <p class="msg" id="proactiveMsg" role="status"></p>
+        <div class="proactive-block">
+          <h2>群聊插话</h2>
+          <ul id="proactiveGroups"></ul>
+          <a href="#sec-group-policy">在分群策略中调整并保存</a>
+        </div>
+        <div class="proactive-block">
+          <h2>定时任务</h2>
+          <form id="schedulerTaskForm">
+            <fieldset id="schedulerTaskFields" class="dialogue-policy-grid" disabled>
+              <label>会话类型<select id="schedulerChatType"><option value="private">私聊</option><option value="group">群聊</option></select></label>
+              <label>白名单目标<input id="schedulerTarget" type="text" inputmode="numeric" required /></label>
+              <label>任务类型<select id="schedulerKind">
+                <option value="reminder">提醒</option><option value="morning_greeting">早安</option>
+                <option value="night_greeting">晚安</option><option value="important_date">重要日期</option>
+                <option value="study_plan">学习计划</option><option value="follow_up">跟进</option>
+                <option value="custom_schedule">自定义</option>
+              </select></label>
+              <label>周期<select id="schedulerPeriod">
+                <option value="once">一次（本机时区）</option><option value="daily">每日</option>
+                <option value="weekly">每周</option><option value="date">指定日期</option>
+                <option value="interval">固定间隔</option>
+              </select></label>
+              <label id="schedulerOnceField">执行时间<input id="schedulerOnce" type="datetime-local" /></label>
+              <label id="schedulerDateField" hidden>日期<input id="schedulerDate" type="date" /></label>
+              <label id="schedulerTimeField" hidden>时间<input id="schedulerTime" type="time" /></label>
+              <label id="schedulerWeekdayField" hidden>星期<select id="schedulerWeekday">
+                <option value="0">周一</option><option value="1">周二</option><option value="2">周三</option>
+                <option value="3">周四</option><option value="4">周五</option><option value="5">周六</option>
+                <option value="6">周日</option>
+              </select></label>
+              <label id="schedulerIntervalField" hidden>间隔（秒）<input id="schedulerInterval" type="number" min="1" max="1000000000" step="1" /></label>
+              <label id="schedulerTimezoneField" hidden>时区<input id="schedulerTimezone" value="Asia/Shanghai" /></label>
+              <label>逾期策略<select id="schedulerMissed"><option value="skip">跳过</option><option value="catch_up_once">补发一次</option></select></label>
+              <label id="schedulerCatchupField" hidden>最长补发窗口（秒）<input id="schedulerCatchup" type="number" min="0" max="2147483647" step="1" value="3600" /></label>
+              <label class="proactive-wide">任务内容<textarea id="schedulerContent" maxlength="1000" rows="3" required></textarea></label>
+              <label class="dialogue-policy-check"><input id="schedulerUseLlm" type="checkbox" />使用模型生成文案</label>
+              <div class="row proactive-actions proactive-wide">
+                <button type="submit" id="schedulerSaveBtn">新增任务</button>
+                <button type="button" id="schedulerCancelEditBtn" class="secondary" hidden>取消编辑</button>
+              </div>
+            </fieldset>
+          </form>
+          <p class="msg" id="schedulerMsg" role="status"></p>
+          <div class="table-wrap">
+            <table id="schedulerTasksTable" aria-label="当前账号定时任务">
+              <thead><tr><th scope="col">任务</th><th scope="col">下次执行（本机）</th><th scope="col">状态</th><th scope="col">上次结果</th><th scope="col">内容</th><th scope="col">操作</th></tr></thead>
+              <tbody id="schedulerTasksBody"></tbody>
+            </table>
+          </div>
+          <div class="row proactive-actions">
+            <button type="button" class="secondary" id="schedulerPrevBtn" hidden>上一页</button>
+            <button type="button" class="secondary" id="schedulerNextBtn" hidden>下一页</button>
+          </div>
         </div>
       </section>
 

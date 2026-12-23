@@ -4,8 +4,12 @@ import asyncio
 import logging
 import re
 import sqlite3
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from ._proactive import detect_proactive_opt_out
+from ._scheduler import resolve_timezone
+from ._tools import ToolCallContext, parse_reminder_command
 from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenRefundableError
 from ._llm_budget import BUDGET_LIMIT_MESSAGE, BudgetDeniedError
 from ._memory_intelligence import (
@@ -25,6 +29,65 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def reminder_intent(settings, text: str) -> dict | None:
+    if "提醒" not in text:
+        return None
+    tz = settings.get_proactive_policy()["timezone"]
+    return parse_reminder_command(text, now=datetime.now(timezone.utc), tz=tz)
+
+
+async def handle_proactive_and_reminder_command(worker, task, mode, mode_version, start_ts) -> bool:
+    if task.command not in {"chat", "ask"} or task.is_chime_in or task.is_quote_only or not task.sender_id:
+        return False
+    if detect_proactive_opt_out(task.argument)[0] and worker.proactive is not None:
+        worker.proactive.record_user_activity(task.account_id, task.sender_id, task.argument)
+        message = "好的，已按你的要求停止这类主动消息。"
+    else:
+        intent = reminder_intent(worker._settings, task.argument)
+        if intent is None:
+            return False
+        action = intent.pop("action")
+        if action == "clarification_needed":
+            message = intent["message"]
+        elif worker.tool_registry is None:
+            return False
+        else:
+            context = ToolCallContext(
+                account_id=task.account_id, chat_type=task.chat_type, target_id=task.target_id,
+                creator_id=task.sender_id, is_owner=task.sender_id in worker._config.allowed_private_qq,
+                scoped_reminders=True,
+            )
+            intent.pop("next_run_at", None)
+            result = await worker.tool_registry.call(f"reminder.{action}", intent, context=context)
+            if not result.ok:
+                message = "暂时无法完成这项提醒操作，请核对提醒时间或编号。"
+            elif action == "list":
+                if not result.data:
+                    message = "你在当前会话还没有提醒。"
+                else:
+                    lines = [_describe_reminder(item) for item in result.data[:8]]
+                    message = "你的提醒\n" + "\n".join(lines)
+                    if len(result.data) > 8:
+                        message += "\n这里只显示最近 8 条。"
+            elif "clarification" in result.data:
+                message = result.data["clarification"]
+            else:
+                label = {"create": "已设置", "update": "已修改", "pause": "已暂停",
+                         "resume": "已恢复", "cancel": "已取消"}[action]
+                message = f"{label}提醒。\n{_describe_reminder(result.data)}"
+    await worker._deliver_text(task, message, mode, mode_version, start_ts, stage="reminder_command")
+    return True
+
+
+def _describe_reminder(task: dict) -> str:
+    status = {"active": "", "paused": "（已暂停）", "completed": "（已结束）",
+              "cancelled": "（已取消）"}[task["status"]]
+    due = task["next_run_at"]
+    time_label = (datetime.fromtimestamp(due, resolve_timezone(task["timezone"])).strftime(" %m-%d %H:%M")
+                  if due is not None else "")
+    return f'{task["content"][:80]}{status}{time_label} #{task["task_id"]}'
 
 
 async def handle_memory_command(worker, task, mode, mode_version, start_ts) -> bool:

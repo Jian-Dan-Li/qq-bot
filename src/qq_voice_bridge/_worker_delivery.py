@@ -165,6 +165,16 @@ class WorkerDelivery:
     def _notify_sent_receipt(
         self, task: CommandTask, receipt: dict[str, object] | None, text: str = ""
     ) -> None:
+        first_chime = task.is_chime_in and task.request_id not in self._recorded_chimes
+        if first_chime:
+            self._recorded_chimes.append(task.request_id)
+            if self.proactive is not None:
+                self.proactive.record_proactive_sent(self._chime_request(task))
+        if task.chat_type == "group" and self._group_tracker is not None:
+            self._group_tracker.record_bot_reply(
+                task.target_id, text, self._delivery_clock(), is_chime_in=first_chime,
+                target_sender_id=task.sender_id, bot_id=task.account_id,
+            )
         if not self._on_bot_message_sent or not isinstance(receipt, dict):
             return
         data = receipt.get("data")

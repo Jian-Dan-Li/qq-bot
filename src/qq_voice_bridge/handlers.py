@@ -13,6 +13,8 @@ from typing import Any, Awaitable, Callable
 from . import _group_message, _message_content, _poke_notice
 from ._group_policy import GroupPolicy
 from ._memory_intelligence import is_explicit_memory_request
+from ._group_understanding import GroupContextTracker
+from ._proactive import ProactiveEngine
 from .config import BridgeConfig
 from .models import ChatType, CommandTask, SessionState
 from .settings import AccountSettingsStore
@@ -126,9 +128,13 @@ class MessageHandler:
         fetch_forward_msg: FetchForwardCallback | None = None,
         wall_clock_fn: Callable[[], float] | None = None,
         settings: AccountSettingsStore | None = None,
+        proactive: ProactiveEngine | None = None,
+        group_tracker: GroupContextTracker | None = None,
     ) -> None:
         self._config = config
         self._settings = settings
+        self._proactive = proactive
+        self._group_tracker = group_tracker if group_tracker is not None else GroupContextTracker()
         self._enqueue = enqueue
         self._dedup = deduplicator or MessageDeduplicator(ttl_sec=config.dedup_ttl_sec)
         self._random = random_fn or random.random
@@ -284,8 +290,11 @@ class MessageHandler:
             return False
 
         sender_id = _extract_sender_id(event)
-        if not sender_id or sender_id == account_id or sender_id in self._config.ignored_bot_qq:
+        if not sender_id or sender_id == account_id:
             return False
+        sender = event.get("sender")
+        is_bot = (sender_id in self._config.ignored_bot_qq or event.get("is_bot") is True
+                  or isinstance(sender, dict) and sender.get("is_bot") is True)
 
         msg_type = str(event.get("message_type", "")).strip().lower()
         chat_type: ChatType
@@ -317,7 +326,7 @@ class MessageHandler:
         try:
             async with self._chat_lock(account_id, session.connection_id, chat_key):
                 return await self._handle_message(event, session, account_id, chat_type, target_id,
-                                                  sender_id, message_id)
+                                                  sender_id, message_id, is_bot=is_bot)
         except asyncio.CancelledError:
             if message_id:
                 self._dedup.unmark(account_id, chat_key, message_id)
@@ -325,7 +334,7 @@ class MessageHandler:
 
     async def _handle_message(
         self, event: dict[str, Any], session: SessionState, account_id: str,
-        chat_type: ChatType, target_id: str, sender_id: str, message_id: str,
+        chat_type: ChatType, target_id: str, sender_id: str, message_id: str, *, is_bot: bool = False,
     ) -> bool:
         assert session.connection_id
         raw_msg_segments = event.get("message")
@@ -341,6 +350,15 @@ class MessageHandler:
         plain_text, mentions = content.plain_text, content.mentions
         reply_ids, own_image_urls = content.reply_ids, content.image_urls
         forward_ids = content.forward_ids
+        if is_bot:
+            if chat_type == "group":
+                self._group_tracker.record_message(
+                    target_id, sender_id, plain_text, now, is_bot=True, mentions=mentions,
+                    is_reply=bool(reply_ids),
+                )
+            return False
+        if self._proactive is not None:
+            self._proactive.record_user_activity(account_id, sender_id, plain_text)
         allow_lookup = policy is None or (not reply_ids and not forward_ids) or self._group_quote_lookup_allowed(
             target_id, sender_id, plain_text, now, policy
         )
@@ -407,6 +425,13 @@ class MessageHandler:
             key = _message_content._message_cache_key(account_id, chat_type, target_id, message_id)
             _message_content._cache_seen_message(self, key, sender_id, cache_preview, own_image_urls)
 
+        now = self._clock()
+        if chat_type == "group":
+            self._group_tracker.record_message(
+                target_id, sender_id, plain_text, now, mentions=mentions, is_reply=bool(reply_ids),
+                quoted_sender_id=quoted_sender_id,
+            )
+
         is_quote_only_mention = bool(
             not rich_text and chat_type == "group" and reply_ids and account_id in mentions
         )
@@ -442,7 +467,7 @@ class MessageHandler:
             return False
 
         sender_name = _extract_sender_name(event, sender_id)
-        now = self._clock()
+        has_message_context = not content.repeat_segments
 
         if chat_type == "private":
             if not rich_text:
@@ -488,6 +513,7 @@ class MessageHandler:
                 image_urls=combined_images if self._config.vision_enabled else (),
                 enqueued_monotonic=now,
                 is_quote_only=not plain_text and bool(quoted_context),
+                has_message_context=has_message_context,
             )
             return await self._enqueue(task)
 
@@ -511,6 +537,7 @@ class MessageHandler:
             now=now,
             policy=policy,
             quoted_sender_id=quoted_sender_id,
+            has_message_context=has_message_context,
         )
 
     def _check_group_cooldown(
@@ -577,10 +604,12 @@ class MessageHandler:
         )
 
     def _should_chime_in(
-        self, group_id: str, text: str, now: float, policy: GroupPolicy | None = None,
+        self, group_id: str, text: str, now: float, policy: GroupPolicy | None = None, *,
+        account_id: str = "", sender_id: str = "", bot_nickname: str = "",
     ) -> bool:
         return _group_message._should_chime_in(
-            self, group_id, text, now, policy or self._resolve_group_policy(group_id)
+            self, group_id, text, now, policy or self._resolve_group_policy(group_id),
+            account_id=account_id, sender_id=sender_id, bot_nickname=bot_nickname,
         )
 
     def _pick_poke_reply(self, chat_key: str, pool: tuple[str, ...]) -> str:

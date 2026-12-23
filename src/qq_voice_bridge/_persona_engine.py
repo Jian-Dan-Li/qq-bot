@@ -6,7 +6,8 @@ import math
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+import unicodedata
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Iterable
@@ -95,13 +96,85 @@ _RULES = (
     ("farewell", r"^(?:先走了|我(?:先)?(?:走了|下了|去睡了|睡啦)|下次聊|回头聊|明天见|再见|拜拜|晚安(?:啦|呀)?|bye|good night)$"),
     ("short_ack", r"^(?:嗯+|哦+|好(?:的|呀|吧|哒)?|行(?:吧)?|可以|收到|了解|懂了|知道了|对|谢谢|ok(?:ay)?|thanks)$"),
     ("seeking_comfort", r"安慰(?:我|一下)|想被安慰|想(?:要)?(?:你|人)陪|陪陪我|抱抱我|想(?:要)?(?:个)?抱抱|我该怎么熬"),
-    ("emotional_venting", r"好(?:难过|委屈|伤心|烦|崩溃|累)|太烦了|烦死|烦透|心里难受|受不了了|气死我|很(?:难过|难受|委屈|伤心|失落)|想哭|心情不好|好焦虑"),
     ("study_tech", _TECH),
     ("teasing_joke", r"哈哈|笑死|绷不住|开[个个]?玩笑|逗你|狗头|讲个笑话|^你可真行"),
     ("serious_question", r"为什么|怎么办|请问|是否|能否|有什么区别|原因|风险|如何|怎么(?:办|处理|避免|申请|理解)|吗$|[？?]"),
     ("sharing_daily", r"今天|刚才|刚刚|刚去|昨[天晚]|下班|放学|周末|我(?:刚|终于|已经)"),
 )
 _RULES = tuple((intent, re.compile(pattern, re.I)) for intent, pattern in _RULES)
+
+_VENT_LINES = tuple(re.compile(pattern) for pattern in (
+    r"难过|委屈|伤心|失落|心里(?:很?难受|空落落|堵得慌|沉甸甸)|想哭|掉眼泪|心情不好|焦虑|崩溃",
+    r"顶不住|撑不住|扛不住|受不了|喘不过气|压得|忙不过来|快被.{0,8}压垮|快熬不下去",
+    r"(?:啥|什么|什么事)都不想(?:干|做)|提不起(?:劲|精神)|打不起精神|懒得(?:吃|动)|"
+    r"没(?:能)?缓过来|缓不过来|发(?:了会儿|了会)?呆|不想说话|没胃口|没力气|累|疲惫|精疲力尽|没精神|烦",
+))
+_VENT_CONTEXT = re.compile(
+    r"今天|最近|这[两几]天|这阵子|这段时间|一天|整天|每天|一连|一直|好几天|到现在|动不动|"
+    r"连.{0,10}都|又被|越来越|反复|怎么都|下班后"
+)
+_VENT_STANCE = re.compile(r"感觉|觉得|有点|其实|好像|快要?|真的|实在|怎么也")
+_VENT_PLAIN = re.compile(
+    r"好(?:难过|委屈|伤心|焦虑)|很(?:难过|委屈|伤心|失落)|"
+    r"心里(?:很?难受|空落落|堵得慌|沉甸甸)|(?:忍不住|动不动就)想哭"
+)
+_VENT_IMPACT = re.compile(
+    r"顶不住|撑不住|扛不住|提不起(?:劲|精神)|缓不过来|没(?:能)?缓过来|"
+    r"(?:啥|什么|什么事)都不想(?:干|做)|没胃口|打不起精神|不想说话|懒得吃|喘不过气|熬不下去"
+)
+_VENT_JOKE = re.compile(r"哈哈|呵呵|嘿嘿|笑死|笑不活|狗头|开玩笑|反话|反讽|才怪|手动滑稽|[😂🤣🙃]|乐死")
+_VENT_QUOTE = re.compile(r"“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|\"[^\"]*\"")
+_VENT_REPORTED = re.compile(
+    r"^(?:(?:我(?:的)?)?(?:他|她|朋友|同事|同学|舍友|室友|网友|别人|对方|妈|爸|姐|哥|弟|妹)"
+    r"(?:刚刚|刚才|跟我|就|也|又)?(?:说|问|讲|抱怨|吐槽|发消息)|据说|听说)"
+)
+_VENT_OTHER = re.compile(
+    r"^(?:你(?:们)?|他(?:们)?|她(?:们)?|朋友|同事|同学|室友|网友|别人|对方|"
+    r"我(?:的)?(?:朋友|同事|同学|室友|妈|爸|姐|哥))"
+)
+_VENT_QUESTION = re.compile(r"[？?]|(?:吗|么)$|^(?:请问|为什么|如何|怎样|怎么|有没有人|如果|假如|要是|我是不是)")
+_VENT_NEGATED = re.compile(r"^(?:(?:我|其实|已经|也|现在|今天)\s*)*(?:没(?:有)?|并不|不(?:怎么|太|再)?)"
+                           r"(?:觉得|那么|很)?(?:难过|委屈|伤心|失落|想哭|累|烦|焦虑)")
+
+
+def _venting_score(text: str) -> tuple[int, bool]:
+    # Score self-reports clause by clause so a quote or a question cannot supply
+    # evidence for an unrelated statement. Chinese self-reports often omit 我.
+    own_text = _VENT_QUOTE.sub("，", text)
+    peak, supporting = 0, 0
+    had_cue = any(pattern.search(text) for pattern in _VENT_LINES)
+    previous_context = reported = False
+    for match in re.finditer(r"([^，。！？；,.!?;\n]+)([，。！？；,.!?;\n]*)", own_text):
+        clause, ending = match[1].strip(), match[2]
+        if _VENT_REPORTED.search(clause):
+            reported = True
+        elif re.match(r"^(?:(?:但|而|至于|不过)\s*)?我(?:自己|觉得|最近|也|却|这|其实|今天|很|已经|快|有点)", clause):
+            reported = False
+        quoted_or_reported = reported
+        if re.search(r"[。！？；.!?;\n]", ending):
+            reported = False
+        clause += "？" if re.search(r"[？?]", ending) else ""
+        if quoted_or_reported:
+            previous_context = False
+            continue
+        if _VENT_OTHER.search(clause) or _VENT_QUESTION.search(clause) or _VENT_NEGATED.search(clause):
+            previous_context = False
+            continue
+        signals = sum(bool(pattern.search(clause)) for pattern in _VENT_LINES)
+        context = bool(_VENT_CONTEXT.search(clause))
+        if not signals:
+            previous_context = context
+            continue
+        score = 2 * signals
+        score += 2 * bool(_VENT_PLAIN.search(clause) or _VENT_IMPACT.search(clause))
+        score += bool(re.search(r"^我|让我|把我|得我|对我|我自己", clause))
+        score += (context or previous_context) + bool(_VENT_STANCE.search(clause))
+        previous_context = context
+        peak = max(peak, score)
+        supporting += 1
+    if _VENT_JOKE.search(text):
+        return 0, had_cue
+    return peak + min(2, max(0, supporting - 1) * 2), had_cue
 
 
 @dataclass(frozen=True)
@@ -121,7 +194,12 @@ def _intent(text: str) -> str:
     if not text:
         return "casual_chat"
     stripped = text.rstrip("。！!～~ ")
+    venting_score, has_venting_cue = _venting_score(stripped)
     for name, pattern in _RULES:
+        if name == "study_tech" and venting_score >= 5:
+            return "emotional_venting"
+        if name == "sharing_daily" and has_venting_cue:
+            return "casual_chat"
         if pattern.search(stripped):
             return name
     return "casual_chat"
@@ -272,6 +350,7 @@ _FLAG_GUIDANCE = {
     "template": "省去反复出现的套话和自我介绍。",
     "answered_question": "沿用必要事实，简洁衔接已答部分并补充当前所需信息。",
     "sticker_category": "避免连续使用同类表情，贴合当前语境再选用。",
+    "short_reply": "简短接话时换个说法，也可以顺着当前细节接一句。",
 }
 
 
@@ -285,9 +364,23 @@ class _ReplyFeatures:
     ending: bytes | None
     templates: frozenset[str]
     question: bytes | None
+    short_reply: bytes | None = None
 
 
-def _reply_features(reply: str, user_message: str) -> _ReplyFeatures:
+def _short_reply_fingerprint(reply: str) -> bytes | None:
+    normalized = "".join(
+        char for char in unicodedata.normalize("NFKC", reply).casefold()
+        if not char.isspace() and not unicodedata.category(char).startswith("P")
+    )
+    if not 1 <= len(normalized) <= 14:
+        return None
+    match = re.fullmatch(r"(嗯+|好|确实|对|是|行|哦+|噢+)(?:嗯|呀|啊|呢|哦|哒|的|吧)*", normalized)
+    if match:
+        normalized = re.sub(r"^(.)\1+$", r"\1", match[1])
+    return _fingerprint(normalized)
+
+
+def _reply_features(reply: str, user_message: str, *, serious: bool = False) -> _ReplyFeatures:
     # Keep derived features only. Technical lists and repeated facts are not whole-reply matches.
     clauses = [part for part in _CLAUSE.split(reply.strip().casefold()) if part]
     first = clauses[0] if clauses and 2 <= len(clauses[0]) <= 24 else ""
@@ -302,6 +395,7 @@ def _reply_features(reply: str, user_message: str) -> _ReplyFeatures:
         _fingerprint(rhetorical[1] if rhetorical else last) if rhetorical or last else None,
         frozenset(templates),
         _fingerprint(_CLAUSE.sub("", question.casefold())) if reply and _QUESTION.search(question) else None,
+        None if serious else _short_reply_fingerprint(reply),
     )
 
 
@@ -311,7 +405,7 @@ class ExpressionHistoryStore(_ScopedStore):
 
     def record(
         self, account_id: str, chat_key: str, reply: str, *,
-        user_message: str = "", sticker_category: str | None = None,
+        user_message: str = "", sticker_category: str | None = None, serious: bool = False,
     ) -> None:
         clean_reply = (reply or "").strip()
         clean_sticker = (sticker_category or "").strip()
@@ -323,7 +417,7 @@ class ExpressionHistoryStore(_ScopedStore):
             entry = self._read(key, now)
             replies, stickers = entry[1] if entry else (deque(maxlen=8), deque(maxlen=4))
             if clean_reply:
-                replies.append(_reply_features(clean_reply, user_message))
+                replies.append(_reply_features(clean_reply, user_message, serious=serious))
             if clean_sticker:
                 stickers.append(_fingerprint(clean_sticker.casefold()))
             self._write(key, now, (replies, stickers))
@@ -342,6 +436,13 @@ class ExpressionHistoryStore(_ScopedStore):
                 values = [getattr(item, feature) for item in replies if getattr(item, feature) is not None]
                 if not serious and len(set(values)) < len(values):
                     flags.append(feature)
+            if not serious and len(replies) >= 2:
+                recent = [item.short_reply for item in replies]
+                counts = Counter(value for value in recent if value is not None)
+                if (recent[-1] is not None and recent[-2] == recent[-1]) or any(
+                    count >= 3 for count in counts.values()
+                ):
+                    flags.append("short_reply")
             templates = [phrase for item in replies for phrase in item.templates]
             if len(set(templates)) < len(templates):
                 flags.append("template")
@@ -517,4 +618,5 @@ class DialogueEngine:
         self.expression_store.record(
             account_id, chat_key, reply,
             user_message=user_message, sticker_category=sticker_category,
+            serious=classify_dialogue_intent(user_message).is_serious,
         )

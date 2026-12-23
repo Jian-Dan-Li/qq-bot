@@ -21,6 +21,7 @@ from ._persona_engine import (
     validate_dialogue_policy,
 )
 from ._voice_policy import merge_voice_policy, validate_voice_policy, voice_policy_defaults
+from ._proactive import merge_proactive_policy, proactive_policy_defaults, validate_proactive_policy
 from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig, validate_memory_backup_policy
 from .models import ReplyMode, VoiceLanguage
 
@@ -259,6 +260,7 @@ class AccountSettingsStore:
         self._agy_model: str = ""
         self._llm_policy: dict[str, Any] = {}
         self._llm_policy_revision = 0
+        self._proactive_policy: dict[str, Any] = {}
         self._load()
 
     @property
@@ -272,6 +274,7 @@ class AccountSettingsStore:
             self._voice_policy = {}
             self._temp_policy = {}
             self._dialogue_policy = {}
+            self._proactive_policy = {}
             self._llm_policy = {}
             self._llm_policy_revision = 0
             # Keep write protection until a complete, clean load succeeds.
@@ -405,6 +408,7 @@ class AccountSettingsStore:
                         except ValueError:
                             logger.warning("Ignoring invalid persona preset.")
 
+                self._proactive_policy = validate_proactive_policy(raw.get("proactive_policy", {}))
                 self._group_policies = self._parse_group_policies(raw.get("group_policies", {}))
                 if "persona" in raw:
                     try:
@@ -794,6 +798,31 @@ class AccountSettingsStore:
             self._voice_policy = candidate
             return self.get_voice_policy()
 
+    def get_proactive_policy(self) -> dict[str, Any]:
+        with self._lock:
+            return merge_proactive_policy(self._proactive_policy)
+
+    def set_proactive_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
+        validated = validate_proactive_policy(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            policy = merge_proactive_policy(self._proactive_policy, validated)
+            self._write_atomic({**self._build_payload(), "proactive_policy": policy})
+            self._proactive_policy = policy
+            return merge_proactive_policy(policy)
+
+    def reset_proactive_policy(self) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_loaded_locked()
+            payload = self._build_payload()
+            payload.pop("proactive_policy", None)
+            self._write_atomic(payload)
+            self._proactive_policy = {}
+            return proactive_policy_defaults()
+
+    def set_proactive_paused(self, paused: bool) -> dict[str, Any]:
+        return self.set_proactive_policy({"paused": paused})
+
     def get_dialogue_policy(self) -> dict[str, Any]:
         with self._lock:
             return merge_dialogue_policy(dialogue_policy_defaults(), self._dialogue_policy)
@@ -1013,6 +1042,7 @@ class AccountSettingsStore:
             **({"tts_tuning": tuning} if tuning else {}),
             **({"voice_policy": self._voice_policy} if self._voice_policy else {}),
             **({"temp_policy": self._temp_policy} if self._temp_policy else {}),
+            **({"proactive_policy": self._proactive_policy} if self._proactive_policy else {}),
             **({"dialogue_policy": eff_dialogue_policy} if eff_dialogue_policy else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
