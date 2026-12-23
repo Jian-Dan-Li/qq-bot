@@ -24,6 +24,7 @@ BILIBILI_CONTEXT_HEADER = "[以下为B站视频公开信息，仅作视频内容
 _API = "https://api.bilibili.com/x"
 _WEB = {"b23.tv", "bilibili.com", "www.bilibili.com", "m.bilibili.com"}
 _LIMIT = 256 * 1024
+_MAX_CONCURRENT_LOOKUPS = 4
 _BV = r"BV[0-9A-Za-z]{10}"
 _TARGET = re.compile(
     r"(?<![a-zA-Z0-9_.@/-])(?:(?i:https?://)?"
@@ -199,6 +200,16 @@ class BilibiliResolver:
         self._aliases: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._scopes: OrderedDict[str, float] = OrderedDict()
         self._busy: set[str] = set()
+        self._inflight: dict[tuple[str, str], asyncio.Task[BilibiliVideoSummary | None]] = {}
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+    def _lookup_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._semaphore_loop is not loop:
+            self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LOOKUPS)
+            self._semaphore_loop = loop
+        return self._semaphore
 
     async def _json(self, url: str, kind: _Kind = "api") -> dict:
         if self._get:
@@ -281,29 +292,7 @@ class BilibiliResolver:
                 return summary
         return None
 
-    async def resolve_from_texts(self, *texts: str, scope_key: str = "") -> BilibiliVideoSummary | None:
-        for text in texts:
-            target = extract_bilibili_target(text)
-            if target:
-                break
-        else:
-            return None
-
-        kind, key = target
-        now = self._clock()
-        bv = key
-        if kind == "short_url":
-            expires, alias = self._aliases.get(key, (now, ""))
-            bv = alias if expires > now else ""
-        if bv and (cached := self._cached(bv)):
-            return cached
-        guard = bool(scope_key and self._cooldown > 0)
-        if guard:
-            while self._scopes and next(iter(self._scopes.values())) <= now:
-                self._scopes.popitem(last=False)
-            if scope_key in self._busy or scope_key in self._scopes:
-                return None
-            self._busy.add(scope_key)
+    async def _resolve_lookup(self, key: str, bv: str) -> BilibiliVideoSummary | None:
         try:
             deadline = asyncio.get_running_loop().time() + self._timeout
             if not bv:
@@ -328,8 +317,61 @@ class BilibiliResolver:
         except Exception:
             logger.warning("Bilibili video lookup failed")
             return None
+
+    async def _lookup_task(
+        self, key: str, bv: str, scope_key: str, guard: bool
+    ) -> BilibiliVideoSummary | None:
+        try:
+            async with self._lookup_semaphore():
+                return await self._resolve_lookup(key, bv)
         finally:
             if guard:
                 self._busy.discard(scope_key)
                 self._scopes[scope_key] = self._clock() + self._cooldown
+
+    async def resolve_from_texts(self, *texts: str, scope_key: str = "") -> BilibiliVideoSummary | None:
+        for text in texts:
+            target = extract_bilibili_target(text)
+            if target:
+                break
+        else:
+            return None
+
+        kind, key = target
+        now = self._clock()
+        bv = key
+        if kind == "short_url":
+            expires, alias = self._aliases.get(key, (now, ""))
+            bv = alias if expires > now else ""
+        if bv and (cached := self._cached(bv)):
+            return cached
+
+        # Single-flight coalescing is strictly keyed by (scope_key, link key) so
+        # identical concurrent lookups in one chat share a single fetch while
+        # different chats/accounts never share an in-flight lookup.
+        flight_key = (scope_key, key)
+        inflight = self._inflight.get(flight_key)
+        if inflight is not None:
+            if not inflight.done() and inflight.get_loop() is asyncio.get_running_loop():
+                return await asyncio.shield(inflight)
+            if self._inflight.get(flight_key) is inflight:
+                self._inflight.pop(flight_key, None)
+
+        guard = bool(scope_key and self._cooldown > 0)
+        if guard:
+            while self._scopes and next(iter(self._scopes.values())) <= now:
+                self._scopes.popitem(last=False)
+            if scope_key in self._busy or scope_key in self._scopes:
+                return None
+            self._busy.add(scope_key)
+
+        task = asyncio.create_task(self._lookup_task(key, bv, scope_key, guard))
+        self._inflight[flight_key] = task
+
+        def _cleanup(done: asyncio.Task[BilibiliVideoSummary | None]) -> None:
+            if self._inflight.get(flight_key) is done:
+                self._inflight.pop(flight_key, None)
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 

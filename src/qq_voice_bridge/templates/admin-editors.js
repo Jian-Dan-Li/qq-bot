@@ -64,6 +64,7 @@ function clearAudio() {
   URL.revokeObjectURL(audioURL);
   audioURL = null;
 }
+window.addEventListener("pagehide", clearAudio);
 
 function updateEditorControls() {
   for (const control of [ttsAux, ...ttsInputs.values(), ttsText, ttsLang, ttsEmotion,

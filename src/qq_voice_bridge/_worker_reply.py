@@ -77,6 +77,24 @@ def _accepts_keyword(fn: Callable[..., object], name: str) -> bool:
     )
 
 
+def _declares_keyword(fn: Callable[..., object], name: str) -> bool:
+    """Return True only when ``fn`` explicitly declares ``name`` (not via **kwargs)."""
+    try:
+        parameter = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _scope_kwargs(fn: Callable[..., object], scope_key: str) -> dict[str, object]:
+    if scope_key and _declares_keyword(fn, "scope_key"):
+        return {"scope_key": scope_key}
+    return {}
+
+
 async def _download_cover_urls(
     download_images: Callable[..., Awaitable[list[ImageAttachment]]],
     urls: Sequence[str],
@@ -84,6 +102,7 @@ async def _download_cover_urls(
     max_images: int,
     max_bytes: int,
     allowed_hosts: Collection[str] | None,
+    scope_key: str = "",
 ) -> list[ImageAttachment]:
     kwargs: dict[str, object] = {
         "max_images": max_images,
@@ -92,6 +111,7 @@ async def _download_cover_urls(
     }
     if _accepts_keyword(download_images, "url_validator"):
         kwargs["url_validator"] = is_allowed_cover_url
+    kwargs.update(_scope_kwargs(download_images, scope_key))
     return await download_images(urls, **kwargs)
 
 
@@ -101,6 +121,7 @@ async def _download_with_cover_protection(
     cover_url: str,
     *,
     download_images: Callable[..., Awaitable[list[ImageAttachment]]],
+    scope_key: str = "",
 ) -> list[ImageAttachment]:
     max_images = worker._config.vision_max_images
     max_bytes = worker._config.vision_max_bytes
@@ -117,6 +138,7 @@ async def _download_with_cover_protection(
                 max_images=max_images,
                 max_bytes=max_bytes,
                 allowed_hosts=allowed_hosts,
+                **_scope_kwargs(download_images, scope_key),
             ))
     remaining = max_images - len(results)
     if remaining > 0:
@@ -126,6 +148,7 @@ async def _download_with_cover_protection(
             max_images=remaining,
             max_bytes=max_bytes,
             allowed_hosts=allowed_hosts,
+            scope_key=scope_key,
         ))
     return results[:max_images]
 
@@ -298,6 +321,7 @@ async def prepare_reply(
             and worker._config.vision_enabled
             and vision_capable
         ):
+            vision_scope = f"{task.account_id}:{task.chat_key}"
             protected_cover = cover_url if cover_url and cover_url in image_urls else ""
             if protected_cover:
                 vision_images = await _download_with_cover_protection(
@@ -305,6 +329,7 @@ async def prepare_reply(
                     image_urls,
                     protected_cover,
                     download_images=download_images_for_vision,
+                    scope_key=vision_scope,
                 )
             elif worker._image_downloader is not None:
                 vision_images = await worker._image_downloader(image_urls)
@@ -314,6 +339,7 @@ async def prepare_reply(
                     max_images=worker._config.vision_max_images,
                     max_bytes=worker._config.vision_max_bytes,
                     allowed_hosts=worker._vision_allowed_hosts,
+                    **_scope_kwargs(download_images_for_vision, vision_scope),
                 )
             if not vision_images:
                 vision_note = (
@@ -617,4 +643,12 @@ async def prepare_reply(
         used_agy=answered_by_agy or (runtime is not None and use_agy),
         memory_is_current=memory_is_current,
         memory_derived_reply=memory_derived_reply,
+    )
+
+
+def automatic_voice_skip_reason(worker: BridgeWorker, task: CommandTask, reply: _PreparedReply, rule: dict) -> str:
+    if len(reply.voice_text.strip()) > rule["max_chars"]:
+        return "voice_length"
+    return worker._voice_history.skip_reason(
+        (task.account_id, task.chat_key), rule, reply.text, now=worker._delivery_clock(),
     )

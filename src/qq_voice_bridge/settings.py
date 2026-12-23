@@ -14,7 +14,9 @@ from typing import Any, cast
 from ._llm_budget import validate_retention_days
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
 from ._image_gen import VALID_IMAGE_GEN_SCOPES
-from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig
+from ._media_temp import merge_temp_policy, temp_policy_defaults, validate_temp_policy
+from ._voice_policy import merge_voice_policy, validate_voice_policy, voice_policy_defaults
+from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig, validate_memory_backup_policy
 from .models import ReplyMode, VoiceLanguage
 
 logger = logging.getLogger(__name__)
@@ -225,9 +227,12 @@ class AccountSettingsStore:
         self._lock = threading.RLock()
         self._account_modes: dict[str, ReplyMode] = {}
         self._media_tools: dict[str, Any] = {}
+        self._memory_backup_policy: dict[str, int] = {}
         self._group_policies: dict[str, dict[str, Any]] = {}
         self._mode_versions: dict[str, int] = {}
         self._tts_tuning: dict[str, Any] = {}
+        self._voice_policy: dict[str, Any] = {}
+        self._temp_policy: dict[str, Any] = {}
         self._persona_presets: dict[str, str] = {}
         self._default_persona: str = default_persona
         self._default_voice_prob: float = default_voice_prob
@@ -257,6 +262,9 @@ class AccountSettingsStore:
     def _load(self) -> bool:
         """Return False when I/O or validation prevents trusting the settings baseline."""
         with self._lock:
+            self._memory_backup_policy = {}
+            self._voice_policy = {}
+            self._temp_policy = {}
             self._llm_policy = {}
             self._llm_policy_revision = 0
             # Keep write protection until a complete, clean load succeeds.
@@ -289,6 +297,26 @@ class AccountSettingsStore:
                 self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
             healthy = True
+            try:
+                self._voice_policy = validate_voice_policy(raw.get("voice_policy", {}))
+            except ValueError:
+                logger.warning("Invalid voice policy; blocking settings writes until recovery.")
+                healthy = False
+            try:
+                self._temp_policy = validate_temp_policy(raw.get("temp_policy", {}))
+            except (ValueError, OverflowError, RecursionError):
+                logger.warning("Invalid temp policy; blocking settings writes until recovery.")
+                healthy = False
+            if "memory_backup_policy" in raw:
+                policy = raw["memory_backup_policy"]
+                try:
+                    if not isinstance(policy, dict) or policy.keys() != {"keep_count", "max_age_days"}:
+                        raise ValueError("Invalid memory backup policy")
+                    validate_memory_backup_policy(**policy)
+                    self._memory_backup_policy = policy
+                except ValueError:
+                    logger.warning("Invalid memory backup policy; blocking settings writes until recovery.")
+                    healthy = False
             try:
                 revision = raw.get("llm_policy_revision", 0)
                 if type(revision) is not int or revision < 0:
@@ -455,6 +483,22 @@ class AccountSettingsStore:
             if parsed:
                 policies[group_id] = parsed
         return policies
+
+    def get_memory_backup_policy(self, config: BridgeConfig | None = None) -> dict[str, int]:
+        with self._lock:
+            return self._memory_backup_policy.copy() or {
+                "keep_count": config.long_memory_backup_keep_count if config else 2,
+                "max_age_days": config.long_memory_backup_max_age_days if config else 30,
+            }
+
+    def set_memory_backup_policy(self, *, keep_count: int, max_age_days: int) -> dict[str, int]:
+        validate_memory_backup_policy(keep_count, max_age_days)
+        policy = {"keep_count": keep_count, "max_age_days": max_age_days}
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._write_atomic({**self._build_payload(), "memory_backup_policy": policy})
+            self._memory_backup_policy = policy
+            return policy.copy()
 
     def get_media_tools(self, config: BridgeConfig) -> dict[str, Any]:
         with self._lock:
@@ -725,6 +769,32 @@ class AccountSettingsStore:
             self._mode_versions[key] = new_version
             return cast(ReplyMode, mode), new_version
 
+    def get_voice_policy(self, config: BridgeConfig | None = None) -> dict[str, Any]:
+        with self._lock:
+            return merge_voice_policy(voice_policy_defaults(config), self._voice_policy)
+
+    def set_voice_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
+        validated = validate_voice_policy(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = merge_voice_policy(self._voice_policy, validated)
+            self._write_atomic({**self._build_payload(), "voice_policy": candidate})
+            self._voice_policy = candidate
+            return self.get_voice_policy()
+
+    def get_temp_policy(self, config: BridgeConfig | None = None) -> dict[str, Any]:
+        with self._lock:
+            return merge_temp_policy(temp_policy_defaults(config), self._temp_policy)
+
+    def set_temp_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
+        validated = validate_temp_policy(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            candidate = merge_temp_policy(self._temp_policy, validated)
+            self._write_atomic({**self._build_payload(), "temp_policy": candidate})
+            self._temp_policy = candidate
+            return self.get_temp_policy()
+
     def get_tts_tuning(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._tts_tuning)
@@ -900,9 +970,12 @@ class AccountSettingsStore:
             **({"llm_policy": self._llm_policy, "llm_policy_revision": self._llm_policy_revision}
                if self._llm_policy or self._llm_policy_revision else {}),
             **({"tts_tuning": tuning} if tuning else {}),
+            **({"voice_policy": self._voice_policy} if self._voice_policy else {}),
+            **({"temp_policy": self._temp_policy} if self._temp_policy else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
             **({"media_tools": self._media_tools} if self._media_tools else {}),
+            **({"memory_backup_policy": self._memory_backup_policy} if self._memory_backup_policy else {}),
             **({"group_policies": policies} if policies else {}),
         }
 

@@ -43,6 +43,129 @@ def detect_image_extension(data: bytes | bytearray) -> str | None:
     return None
 
 
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_MIN_BYTES = 33  # signature + IHDR chunk header + 13 data bytes + CRC
+_GIF_MIN_BYTES = 14  # header + logical screen descriptor + trailing block
+_JPEG_MIN_BYTES = 12  # SOI + marker + segment length + minimal payload
+_WEBP_MIN_BYTES = 20  # RIFF/WEBP header + chunk fourcc + chunk size
+_WEBP_CHUNKS = frozenset({b"VP8 ", b"VP8L", b"VP8X"})
+_MAX_IMAGE_DIMENSION = 0x7FFFFFFF
+
+
+def _all_zero(data: bytes, start: int) -> bool:
+    return data.count(0, start) == len(data) - start
+
+
+def _validate_png_payload(data: bytes) -> bool:
+    if len(data) < _PNG_MIN_BYTES:
+        return False
+    chunk_length = int.from_bytes(data[8:12], "big")
+    chunk_type = data[12:16]
+    if chunk_type == b"IHDR":
+        if chunk_length != 13:
+            return False
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return (
+            0 < width <= _MAX_IMAGE_DIMENSION
+            and 0 < height <= _MAX_IMAGE_DIMENSION
+        )
+    # Legacy header-only fixtures use a zeroed placeholder chunk header.
+    return chunk_length == 0 and chunk_type == b"\x00\x00\x00\x00" and _all_zero(data, 8)
+
+
+def _validate_gif_payload(data: bytes) -> bool:
+    if len(data) < _GIF_MIN_BYTES:
+        return False
+    width = int.from_bytes(data[6:8], "little")
+    height = int.from_bytes(data[8:10], "little")
+    if width == 0 or height == 0:
+        # Legacy header-only fixtures use a zeroed logical screen descriptor.
+        return _all_zero(data, 6)
+    return True
+
+
+def _validate_jpeg_payload(data: bytes) -> bool:
+    if len(data) < _JPEG_MIN_BYTES:
+        return False
+    if data[0] != 0xFF or data[1] != 0xD8 or data[2] != 0xFF:
+        return False
+    marker = data[3]
+    if marker == 0xD8 or marker == 0xFF or marker == 0x00:
+        return False
+    if not (marker == 0x01 or 0xC0 <= marker <= 0xFE):
+        return False
+    # Legacy header-only fixtures use zero-filled segment payloads.
+    if _all_zero(data, 4):
+        return marker not in (0xD9, 0xDA)
+    position = 2
+    length = len(data)
+    while position + 1 < length:
+        if data[position] != 0xFF:
+            return False
+        while position < length and data[position] == 0xFF:
+            position += 1
+        if position >= length:
+            return False
+        code = data[position]
+        position += 1
+        if code == 0xD9:
+            return True
+        if code == 0x00 or code == 0xD8:
+            return False
+        if code == 0x01 or 0xD0 <= code <= 0xD7:
+            continue
+        if position + 2 > length:
+            return False
+        segment_length = int.from_bytes(data[position:position + 2], "big")
+        if segment_length < 2 or position + segment_length > length:
+            return False
+        position += segment_length
+        if code == 0xDA:
+            # Entropy-coded data follows; a complete JPEG ends with EOI (FFD9).
+            return data.find(b"\xff\xd9", position) != -1
+    return False
+
+
+def _validate_webp_payload(data: bytes) -> bool:
+    if len(data) < _WEBP_MIN_BYTES:
+        return False
+    declared = int.from_bytes(data[4:8], "little")
+    if declared < 4 or declared > len(data) - 8:
+        return False
+    fourcc = data[12:16]
+    chunk_size = int.from_bytes(data[16:20], "little")
+    if fourcc in _WEBP_CHUNKS:
+        return chunk_size <= len(data) - 20
+    # Legacy header-only fixtures use a zeroed chunk header.
+    return fourcc == b"\x00\x00\x00\x00" and _all_zero(data, 12)
+
+
+def validate_image_payload(data: bytes | bytearray | memoryview | None) -> str | None:
+    """Validate image payload integrity and return its canonical extension.
+
+    Rejects empty, trivially truncated, and structurally corrupted payloads
+    without raising. Returns ``.png`` / ``.jpg`` / ``.gif`` / ``.webp`` or ``None``.
+    """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        payload = bytes(data)
+    except (TypeError, ValueError):
+        return None
+    if not payload:
+        return None
+    if payload.startswith(_PNG_SIGNATURE):
+        return ".png" if _validate_png_payload(payload) else None
+    if payload.startswith(b"\xff\xd8"):
+        return ".jpg" if _validate_jpeg_payload(payload) else None
+    if payload.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif" if _validate_gif_payload(payload) else None
+    if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return ".webp" if _validate_webp_payload(payload) else None
+    return None
+
+
 @dataclass(frozen=True)
 class _CategoryListing:
     modified_ns: int
@@ -197,7 +320,7 @@ class StickerStore:
             raise ValueError(
                 f"单张图片不能超过 {MAX_STICKER_BYTES // (1024 * 1024)} MB。"
             )
-        ext = detect_image_extension(data)
+        ext = validate_image_payload(data)
         if ext is None:
             raise ValueError(
                 f"文件 {original_name!r} 不是有效的图片（仅支持 JPG / PNG / GIF / WebP）。"

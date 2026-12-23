@@ -7,6 +7,7 @@ import logging
 import sys
 import wave
 from array import array
+from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -70,4 +71,33 @@ def normalize_pauses(audio: bytes) -> bytes | None:
     with wave.open(buffer, "wb") as dest:
         dest.setparams((channels, width, rate, kept, "NONE", "not compressed"))
         dest.writeframes(output)
+    return buffer.getvalue()
+
+
+def concatenate_pcm_wavs(audio: Sequence[bytes], *, max_bytes: int, pause_ms: int = 100) -> bytes:
+    """Join matching PCM formats with digital silence between segments."""
+    buffer = io.BytesIO()
+    expected = None
+    with wave.open(buffer, "wb") as dest:
+        for segment in audio:
+            with wave.open(io.BytesIO(segment), "rb") as source:
+                channels, width, rate, count, compression, _ = source.getparams()
+                fmt = channels, width, rate, compression
+                stride = channels * width
+                frames = source.readframes(count)
+                if len(frames) != count * stride or compression != "NONE":
+                    raise wave.Error("Invalid PCM segment")
+            if expected is None:
+                expected = fmt
+                dest.setnchannels(channels)
+                dest.setsampwidth(width)
+                dest.setframerate(rate)
+                pause = bytes([128 if width == 1 else 0]) * (stride * round(rate * pause_ms / 1000))
+            elif expected != fmt:
+                raise wave.Error("PCM segment formats differ")
+            if len(frames) + (len(pause) if buffer.tell() else 44) + buffer.tell() > max_bytes:
+                raise wave.Error("Combined WAV response too large")
+            if buffer.tell():
+                dest.writeframesraw(pause)
+            dest.writeframesraw(frames)
     return buffer.getvalue()

@@ -305,6 +305,7 @@ function showUnauthenticated(message) {
   visibleMemories = [];
   memoryAccount = null;
   clearLongMemoryUI();
+  if (typeof clearMemoryBackupUI === "function") clearMemoryBackupUI();
   displayedAccountId = null;
   lastSavedMode = "text";
   lastSavedMultiBubble = false;
@@ -337,6 +338,7 @@ function showUnauthenticated(message) {
   document.getElementById("demoCard").classList.add("hidden");
   if (typeof clearAgyControls === "function") clearAgyControls();
   if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
+  if (typeof clearVoiceMediaUI === "function") clearVoiceMediaUI();
   if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();
   showAuthMessage(message);

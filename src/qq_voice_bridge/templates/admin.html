@@ -17,6 +17,7 @@
   <script src="/assets/admin-memory.js" defer></script>
   <script src="/assets/admin-stickers.js" defer></script>
   <script src="/assets/admin-llm.js" defer></script>
+  <script src="/assets/admin-voice.js" defer></script>
   <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
@@ -355,6 +356,135 @@
           <button class="secondary" type="button" id="ttsReset" disabled>恢复默认</button>
         </div>
         <div class="msg" id="ttsMsg" role="status"></div>
+        <div class="voice-ops" id="voiceOpsPanel">
+          <div class="card-head voice-ops-head">
+            <h3>语音服务监控与临时文件</h3>
+            <span class="badge" id="voiceOpsBadge">等待数据</span>
+          </div>
+          <dl class="voice-ops-metrics" id="voiceOpsMetrics" aria-label="语音服务与临时文件监控">
+            <div><dt>服务状态</dt><dd>—</dd></div>
+            <div><dt>请求次数</dt><dd>—</dd></div>
+            <div><dt>成功率</dt><dd>—</dd></div>
+            <div><dt>平均延迟</dt><dd>—</dd></div>
+            <div><dt>运行/排队</dt><dd>—</dd></div>
+            <div><dt>熔断状态</dt><dd>—</dd></div>
+            <div><dt>临时文件数</dt><dd>—</dd></div>
+            <div><dt>磁盘占用</dt><dd>—</dd></div>
+          </dl>
+          <ul class="voice-failure-list" id="voiceFailureReasons" aria-label="语音失败原因">
+            <li class="meta">暂无失败记录</li>
+          </ul>
+          <div class="row voice-ops-actions">
+            <button class="secondary small" type="button" id="voiceRefreshBtn" disabled>刷新监控</button>
+            <button class="secondary small" type="button" id="voiceHealthBtn" disabled>健康检查</button>
+            <button class="secondary small" type="button" id="voiceWarmupBtn" disabled>预热服务</button>
+            <button class="secondary small" type="button" id="voiceResetCircuitBtn" disabled>复位熔断</button>
+            <button class="secondary small" type="button" id="voiceCleanupTempBtn" disabled>清理临时文件</button>
+          </div>
+          <p class="msg" id="voiceOpsMsg" role="status"></p>
+          <details class="voice-policy-details" id="voicePolicyDetails">
+            <summary>稳定性、智能语音策略与临时文件配置</summary>
+            <form id="voicePolicyForm">
+              <fieldset id="voicePolicyFields" disabled>
+                <h4>TTS 运行参数</h4>
+                <div class="voice-policy-grid">
+                  <label>最大并发
+                    <input id="voiceMaxConcurrency" name="max_concurrency" type="number" inputmode="numeric" min="1" max="16" step="1" required>
+                  </label>
+                  <label>最大排队
+                    <input id="voiceMaxQueue" name="max_queue" type="number" inputmode="numeric" min="0" max="64" step="1" required>
+                  </label>
+                  <label>超时（秒）
+                    <input id="voiceTimeoutSec" name="timeout_sec" type="number" inputmode="decimal" min="0" max="1000000000" step="any" required>
+                  </label>
+                  <label>熔断阈值（连续失败）
+                    <input id="voiceCircuitFailureThreshold" name="circuit_failure_threshold" type="number" inputmode="numeric" min="1" max="100" step="1" required>
+                  </label>
+                  <label>熔断冷却（秒）
+                    <input id="voiceCircuitCooldownSec" name="circuit_cooldown_sec" type="number" inputmode="decimal" min="0" max="86400" step="any" required>
+                  </label>
+                  <label class="voice-policy-check">
+                    <input id="voiceFallbackToText" name="fallback_to_text" type="checkbox">
+                    <span>合成失败时回退为文字</span>
+                  </label>
+                  <label class="voice-policy-check">
+                    <input id="voiceWarmupEnabled" name="warmup_enabled" type="checkbox">
+                    <span>启动时预热语音服务</span>
+                  </label>
+                </div>
+                <h4>智能语音策略</h4>
+                <div class="voice-policy-grid">
+                  <label class="voice-policy-check voice-policy-wide">
+                    <input id="voiceSmartStrategyEnabled" name="smart_strategy_enabled" type="checkbox">
+                    <span>启用智能语音策略</span>
+                  </label>
+                </div>
+                <fieldset class="voice-policy-scope">
+                  <legend>私聊</legend>
+                  <div class="voice-policy-grid">
+                    <label>最大字数
+                      <input id="voicePrivateMaxChars" name="private.max_chars" type="number" inputmode="numeric" min="1" max="5000" step="1" required>
+                    </label>
+                    <label>冷却（秒）
+                      <input id="voicePrivateCooldownSec" name="private.cooldown_sec" type="number" inputmode="decimal" min="0" max="3600" step="any" required>
+                    </label>
+                    <label>窗口内上限
+                      <input id="voicePrivateMaxPerWindow" name="private.max_per_window" type="number" inputmode="numeric" min="1" max="100" step="1" required>
+                    </label>
+                    <label>窗口时长（秒）
+                      <input id="voicePrivateWindowSec" name="private.window_sec" type="number" inputmode="decimal" min="1" max="3600" step="any" required>
+                    </label>
+                    <label>最大连续语音
+                      <input id="voicePrivateMaxConsecutive" name="private.max_consecutive" type="number" inputmode="numeric" min="1" max="100" step="1" required>
+                    </label>
+                    <label class="voice-policy-check">
+                      <input id="voicePrivateSkipCodeFormulaUrl" name="private.skip_code_formula_url" type="checkbox">
+                      <span>跳过代码、公式和链接</span>
+                    </label>
+                  </div>
+                </fieldset>
+                <fieldset class="voice-policy-scope">
+                  <legend>群聊</legend>
+                  <div class="voice-policy-grid">
+                    <label>最大字数
+                      <input id="voiceGroupMaxChars" name="group.max_chars" type="number" inputmode="numeric" min="1" max="5000" step="1" required>
+                    </label>
+                    <label>冷却（秒）
+                      <input id="voiceGroupCooldownSec" name="group.cooldown_sec" type="number" inputmode="decimal" min="0" max="3600" step="any" required>
+                    </label>
+                    <label>窗口内上限
+                      <input id="voiceGroupMaxPerWindow" name="group.max_per_window" type="number" inputmode="numeric" min="1" max="100" step="1" required>
+                    </label>
+                    <label>窗口时长（秒）
+                      <input id="voiceGroupWindowSec" name="group.window_sec" type="number" inputmode="decimal" min="1" max="3600" step="any" required>
+                    </label>
+                    <label>最大连续语音
+                      <input id="voiceGroupMaxConsecutive" name="group.max_consecutive" type="number" inputmode="numeric" min="1" max="100" step="1" required>
+                    </label>
+                    <label class="voice-policy-check">
+                      <input id="voiceGroupSkipCodeFormulaUrl" name="group.skip_code_formula_url" type="checkbox">
+                      <span>跳过代码、公式和链接</span>
+                    </label>
+                  </div>
+                </fieldset>
+                <h4>临时文件生命周期</h4>
+                <div class="voice-policy-grid">
+                  <label>保留时长（秒）
+                    <input id="voiceTempTtlSec" name="ttl_sec" type="number" inputmode="numeric" min="1" max="604800" step="1" required>
+                  </label>
+                  <label>磁盘上限（MiB）
+                    <input id="voiceTempMaxMiB" name="temp_max_mib" type="number" inputmode="decimal" min="1" max="10240" step="any" required>
+                  </label>
+                  <label>清理间隔（秒）
+                    <input id="voiceTempCleanupIntervalSec" name="cleanup_interval_sec" type="number" inputmode="numeric" min="30" max="86400" step="1" required>
+                  </label>
+                </div>
+                <p class="meta">磁盘上限按 MiB 填写，保存时换算为整数字节；临时文件只包含 TTS 音频与生图缓存。</p>
+                <button id="voicePolicySaveBtn" type="submit">保存语音与临时文件策略</button>
+              </fieldset>
+            </form>
+          </details>
+        </div>
       </section>
 
       <section class="card" id="sec-persona">
@@ -580,6 +710,35 @@
             <div class="meta">暂无长期事实记忆</div>
           </div>
           <button class="secondary long-memory-more" id="loadMoreLongMemoryBtn" type="button" hidden disabled>加载更多</button>
+          <details class="memory-backup-details" id="memoryBackupDetails">
+            <summary>记忆数据库备份与保留策略</summary>
+            <div class="memory-backup-body">
+              <p class="meta" id="memoryBackupSafetyNote">代码版本回滚只切换程序版本。用户数据恢复会替换记忆数据库，并重新应用同目录保留的隐私删除记录。</p>
+              <div class="table-wrap" role="region" aria-label="记忆数据库备份列表" tabindex="0">
+                <table>
+                  <thead>
+                    <tr><th scope="col">备份名称</th><th scope="col">创建时间</th><th scope="col">大小</th><th scope="col">校验状态</th></tr>
+                  </thead>
+                  <tbody id="memoryBackupRows">
+                    <tr><td colspan="4" class="meta">暂无备份记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <form id="memoryBackupPolicyForm" class="memory-backup-policy">
+                <label>保留份数
+                  <input id="memoryBackupKeepCount" name="keep_count" type="number" inputmode="numeric" min="1" max="20" step="1" required disabled>
+                </label>
+                <label>最长保留天数
+                  <input id="memoryBackupMaxAgeDays" name="max_age_days" type="number" inputmode="numeric" min="0" max="3650" step="1" required disabled>
+                </label>
+                <div class="row memory-backup-actions">
+                  <button id="saveMemoryBackupPolicyBtn" type="submit" disabled>保存备份策略</button>
+                  <button class="secondary" id="refreshMemoryBackupsBtn" type="button" disabled>刷新备份</button>
+                </div>
+              </form>
+              <p class="msg" id="memoryBackupMsg" role="status"></p>
+            </div>
+          </details>
         </div>
       </section>
     </main>

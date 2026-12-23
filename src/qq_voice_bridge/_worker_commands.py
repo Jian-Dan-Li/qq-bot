@@ -18,7 +18,7 @@ from .long_memory import FactRevisionConflictError, LongTermMemoryStore
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
 from .settings import validate_agy_model
-from .tts_client import SilentAudioError
+from ._worker_delivery import VoiceSynthesisFailure
 
 if TYPE_CHECKING:
     from .worker import BridgeWorker
@@ -64,12 +64,13 @@ def _apply_memory_intent(store, task, intent, persona):
     generation = store.get_clear_generation(account, chat)
     assertion = analyze_utterance(intent.content, speaker_id=speaker, chat_type=chat)
     if intent.action == "remember":
-        lifetime = {"expires_at": None} if intent.permanent else {}
+        permanent = intent.permanent and (assertion is None or assertion.kind != "temporary_state")
+        lifetime = {"expires_at": None} if permanent else {}
         fact = store.add_fact(
             account, chat, intent.content, source="manual", speaker_id=speaker, subject_id=speaker,
             persona_key=persona, category=category, kind=assertion.kind if assertion else "fact",
             slot=assertion.slot if assertion else "", polarity=assertion.polarity if assertion else 1,
-            retention="permanent" if intent.permanent else "normal",
+            retention="permanent" if permanent else "normal",
             event_id=task.message_id or task.request_id, expected_generation=generation,
             source_type="command",
             **lifetime,
@@ -130,6 +131,10 @@ def _apply_memory_intent(store, task, intent, persona):
             return f"找到一条可能的记忆，请用「忘记 #{fact.id}」确认。"
         removed = store.delete_fact(account, fact.id, expected_revision=fact.revision)
         return "已经忘掉这条记忆啦。" if removed else "这条记忆已找不到了。"
+    if assertion and assertion.kind == "temporary_state" and fact.kind != "temporary_state":
+        return "这次描述的是临时状态，原来的长期记忆保留。"
+    if (fact.pinned or fact.source == "manual") and re.match(r"^其实我(?:不再|不是)", task.argument.strip()):
+        return f"这条记忆已固定或手动确认，请用「更正 #{fact.id} 改成…」确认。"
     if intent.slot:
         replacement = f"把我的{target}改成{replacement}"
     normalized = normalize_memory_text(replacement)
@@ -271,8 +276,9 @@ async def handle_clear(
             ):
                 worker._record_reply(task)
             return
-        except SilentAudioError:
-            pass
+        except VoiceSynthesisFailure:
+            if not worker._settings.get_voice_policy(worker._config)["fallback_to_text"]:
+                return
     await worker._deliver_text(
         task,
         message,

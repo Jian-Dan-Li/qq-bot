@@ -8,7 +8,7 @@ from typing import AsyncIterator
 from ._llm_prompts import split_natural_bubbles
 from .models import CommandTask, ReplyMode
 from .onebot_client import OneBotSendError, OneBotUncertainSendError
-from .tts_client import SilentAudioError, remaining_generation_time
+from .tts_client import GPTSoVITSClient, TTSError, remaining_generation_time
 
 TEXT_BUSY_MESSAGE = "等一下哦，上一条还没回完，稍后再发我～"
 BUSY_NOTICE_COOLDOWN_SEC = 10.0
@@ -17,6 +17,10 @@ MAX_BUSY_NOTICES = 4
 
 class DeliveryTimeout(TimeoutError):
     """A OneBot delivery exceeded its action timeout."""
+
+
+class VoiceSynthesisFailure(RuntimeError):
+    """The reply can fall back to text because no voice delivery was attempted."""
 
 
 def _mode_sends_text(mode: ReplyMode) -> bool:
@@ -67,6 +71,8 @@ class WorkerDelivery:
                 )
 
     def _should_attach_voice(self, mode: ReplyMode, task: CommandTask) -> tuple[bool, str]:
+        if task.command == "say" and self._settings.get_voice_policy(self._config)["smart_strategy_enabled"]:
+            return True, "say_forced_voice"
         if mode == "text":
             return False, "text_only"
         if mode == "voice":
@@ -118,25 +124,36 @@ class WorkerDelivery:
                 tts_kwargs["text_lang"] = text_lang
             if emotion:
                 tts_kwargs["emotion"] = emotion
-            async with asyncio.timeout(remaining_generation_time(self._config.tts_timeout_sec)):
+            policy = self._settings.get_voice_policy(self._config)
+            async with asyncio.timeout(remaining_generation_time(policy["timeout_sec"])):
                 wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
             # Providers may include the upstream body, credentials or local paths in errors.
-            detail = "TTS synthesis timed out" if isinstance(exc, TimeoutError) else "TTS synthesis failed"
-            if isinstance(exc, SilentAudioError):
-                detail = "TTS silent after retry"
+            reason = exc.reason if isinstance(exc, TTSError) else None
+            timed_out = isinstance(exc, TimeoutError) or reason == "timeout"
+            detail = "TTS synthesis timed out" if timed_out else {
+                "silent_audio": "TTS silent after retry",
+                "circuit_open": "TTS circuit open",
+                "queue_full": "TTS queue full",
+                "invalid_wav": "TTS invalid WAV",
+                "connection": "TTS connection failed",
+                "http_error": "TTS HTTP request failed",
+                "empty_text": "TTS input empty",
+            }.get(reason, "TTS synthesis failed")
             if self._health_stats:
                 self._health_stats.record("tts_failure", detail)
             self._record_log(
                 task,
                 mode=mode,
                 stage="tts",
-                status="timeout" if isinstance(exc, TimeoutError) else "failed",
+                status="timeout" if timed_out else "failed",
                 start_ts=start_ts,
                 detail=detail,
             )
-            if isinstance(exc, SilentAudioError):
-                raise
+            if reason is not None or (
+                isinstance(self._tts, GPTSoVITSClient) and (timed_out or isinstance(exc, TTSError))
+            ):
+                raise VoiceSynthesisFailure(reason or ("timeout" if timed_out else "synthesis_failed")) from None
             return False
 
         if self._health_stats:
@@ -462,6 +479,16 @@ class WorkerDelivery:
         )
         return True
 
+    def _temp_manager(self):
+        for owner in (self._tts, self):
+            for attr in ("temp_manager", "_temp_manager", "_temp_media"):
+                manager = getattr(owner, attr, None)
+                if manager is not None and callable(getattr(manager, "acquire", None)) and callable(
+                    getattr(manager, "release", None)
+                ):
+                    return manager
+        return None
+
     async def _deliver_voice(
         self,
         task: CommandTask,
@@ -472,6 +499,14 @@ class WorkerDelivery:
         *,
         extra_detail: str = "",
     ) -> bool:
+        manager = self._temp_manager()
+        leased = False
+        if manager is not None:
+            try:
+                manager.acquire(wav_path)
+                leased = True
+            except Exception:
+                leased = False
         should_cleanup = True
         sending = False
         try:
@@ -536,5 +571,10 @@ class WorkerDelivery:
             )
             return False
         finally:
+            if leased and manager is not None:
+                try:
+                    manager.release(wav_path)
+                except Exception:
+                    pass
             if should_cleanup:
                 self._tts.cleanup_file(wav_path)

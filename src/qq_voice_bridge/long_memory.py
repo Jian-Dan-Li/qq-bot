@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -23,8 +24,10 @@ from weakref import WeakValueDictionary
 from ._llm_prompts import sanitize_error_detail
 from ._memory_intelligence import (
     DEFAULT_TTL, MEMORY_KINDS, MEMORY_STATUSES, classify_fact_relation,
-    contains_sensitive_text, compute_effective_score, memory_query_slots, should_recall_memory,
+    contains_sensitive_text, compute_effective_score, expand_query_terms, memory_query_slots,
+    memory_value, query_context_score, query_term_weights, should_recall_memory, timestamp,
 )
+from .config import validate_memory_backup_policy
 from .models import ChatMessage, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -541,6 +544,68 @@ class LongTermMemoryStore:
                 raise
         return dest
 
+    def _migration_backups(self):
+        suffix = self._path.suffix or ".db"
+        pattern = re.compile(
+            rf"{re.escape(self._path.stem)}\.backup-v\d+-(\d{{1,19}}){re.escape(suffix)}"
+        )
+        backups = []
+        try:
+            for path in self._path.parent.iterdir():
+                if match := pattern.fullmatch(path.name):
+                    backups.append((int(match[1]), path))
+        except FileNotFoundError:
+            pass
+        return sorted(backups, reverse=True)
+
+    def _backup_metadata(self, created_ns, path):
+        metadata = {
+            "name": path.name,
+            "created_at": datetime.fromtimestamp(created_ns / 1e9, timezone.utc).isoformat(),
+            "size_bytes": None,
+            "verified": False,
+            "status": "unverified",
+            "schema_version": None,
+            "kind": "migration",
+        }
+        try:
+            if path.is_symlink() or not path.is_file():
+                return metadata
+            metadata["size_bytes"] = path.stat().st_size
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+                metadata["schema_version"] = conn.execute("PRAGMA user_version").fetchone()[0]
+                self._verify_database(conn)
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"facts", "memory_generations"} <= tables:
+                    return metadata
+                conn.execute("SELECT id, account_id, content FROM facts LIMIT 1").fetchone()
+                conn.execute("SELECT scope_key, gen FROM memory_generations LIMIT 1").fetchone()
+            metadata.update(verified=True, status="verified")
+        except (OSError, sqlite3.Error):
+            pass
+        return metadata
+
+    def list_backups(self) -> list[dict[str, Any]]:
+        """Report only filename-based metadata for automatic migration snapshots."""
+        with self._lock:
+            return [self._backup_metadata(created, path) for created, path in self._migration_backups()]
+
+    def prune_backups(self, *, keep_count: int = 2, max_age_days: int = 30) -> list[str]:
+        """Apply both limits, retaining at least the newest verified snapshot."""
+        validate_memory_backup_policy(keep_count, max_age_days)
+        with self._lock:
+            backups = self._migration_backups()
+            if len(backups) < 2 or not self._backup_metadata(*backups[0])["verified"]:
+                return []
+            cutoff = time.time_ns() - max_age_days * 86400 * 10**9
+            removed = []
+            for index, (created, path) in enumerate(backups[1:], start=1):
+                if index >= keep_count or (max_age_days and created < cutoff):
+                    if not path.is_symlink() and path.is_file():
+                        path.unlink()
+                        removed.append(path.name)
+            return removed
+
     def _init_db(self) -> None:
         with self._lock, self._open_conn() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -561,6 +626,8 @@ class LongTermMemoryStore:
             fts_enabled = bool(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name = 'facts_fts'"
             ).fetchone())
+            if fts_enabled and not conn.execute("SELECT 1 FROM facts_fts LIMIT 1").fetchone():
+                self._rebuild_fts(conn)
         self._pending_generations.clear()
         if os.name == "posix":
             os.chmod(self._path, 0o600)
@@ -751,11 +818,15 @@ class LongTermMemoryStore:
         return min(overflow, len(eligible))
 
     @contextmanager
-    def _write_transaction(self):
+    def _write_transaction(self, *, tombstones=False):
         with self._lock:
             self._ensure_initialized()
             with self._open_conn() as conn, conn:
+                if tombstones:
+                    conn.execute("ATTACH DATABASE ? AS privacy", (str(self._tombstone_path),))
                 conn.execute("BEGIN IMMEDIATE")
+                if tombstones:
+                    self._init_tombstones(conn, "privacy.")
                 yield conn
 
     @staticmethod
@@ -877,12 +948,17 @@ class LongTermMemoryStore:
                     replacing is None or src != "manual" or not is_correction
                     or any(replacing[key] != fields[key] for key in ("chat_key", "subject_id", "persona_key"))
                     or replacing["status"] not in {"active", "conflict"}
+                    or (kind == "temporary_state" and replacing["kind"] != kind)
                 ):
                     raise FactRevisionConflictError("Memory is no longer available for correction")
                 matches = [(relation, row) for relation, row in matches if row["id"] != replacing["id"]]
-                if matches:
+                if any(
+                    not replacing["conflict_id"] or row["conflict_id"] != replacing["conflict_id"]
+                    or row["pinned"] or row["source"] == "manual"
+                    for _, row in matches
+                ):
                     raise FactRevisionConflictError("Correction overlaps another memory")
-                matches = [("update", replacing)]
+                matches = [("update", replacing), *(("update", row) for _, row in matches)]
             duplicate = next((row for relation, row in matches if relation.endswith("duplicate")), None)
             if duplicate is not None:
                 fact_id = duplicate["id"]
@@ -908,9 +984,15 @@ class LongTermMemoryStore:
             else:
                 updates = [row for relation, row in matches if relation == "update"]
                 conflicts = [row for relation, row in matches if relation == "conflict"]
-                protected = [row for row in updates if src == "auto" and row["source"] == "manual"]
+                protected = [
+                    row for row in updates
+                    if src == "auto" and (row["source"] == "manual" or row["pinned"])
+                ]
                 conflicts.extend(protected)
                 updates = [row for row in updates if row not in protected]
+                if conflicts:
+                    conflicts.extend(updates)
+                    updates = []
                 if conflicts and not allow_conflict:
                     return None
                 if conflicts:
@@ -921,7 +1003,7 @@ class LongTermMemoryStore:
                 if updates:
                     fields["supersedes_id"] = updates[0]["id"]
                 fields.update(
-                    created_at=now_iso, last_hit_at=now_iso,
+                    created_at=datetime.now(timezone.utc).astimezone().isoformat(), last_hit_at=now_iso,
                     norm_hash=uuid.uuid4().hex, evidence_event_id=event,
                 )
                 placeholders = ", ".join("?" for _ in fields)
@@ -970,10 +1052,20 @@ class LongTermMemoryStore:
             query += " AND slot = '' AND tokens = ?"
             args.append(fields["tokens"])
         incoming = {**fields, "is_correction": is_correction}
-        return [
+        matches = [
             (relation, row) for row in conn.execute(query + " ORDER BY id DESC", args)
             if not row["content"].endswith("…") and not fields["content"].endswith("…")
             if (relation := classify_fact_relation(row, incoming)) != "distinct"
+        ]
+        confirmed = [(relation, row) for relation, row in matches if relation != "uncertain_update"]
+        if not confirmed:
+            return [("conflict", row) for _, row in matches]
+        matches = confirmed
+        possible = sum(relation == "possible_update" for relation, _ in matches)
+        return [
+            (("update" if possible == 1 and len(matches) == 1 else "conflict")
+             if relation == "possible_update" else relation, row)
+            for relation, row in matches
         ]
 
     def _mark_conflicts(self, conn, conflicts, conflict_id):
@@ -1001,9 +1093,11 @@ class LongTermMemoryStore:
             if not acct or not chat or not self._has_db():
                 return []
             now = time.time()
-            terms = tokenize_cjk_terms(query_text)[:48]
-            if apply_topic_gate and recent_context:
-                terms = list(dict.fromkeys(terms + tokenize_cjk_terms(recent_context)[:16]))
+            topical, evidence = query_term_weights(query_text[:512], tokenize_cjk_terms)
+            if apply_topic_gate and query_text.strip("？?。 ") in {"然后呢", "后来呢", "那个呢"}:
+                topical, evidence = query_term_weights(recent_context[-512:], tokenize_cjk_terms)
+            expanded = expand_query_terms(topical)
+            terms = sorted({token for term in topical | expanded for token in tokenize_cjk_terms(term)})
             where = (
                 "f.account_id = ? AND f.chat_key = ? AND f.scope = ? AND f." + _ACTIVE_SQL
                 + " AND f.persona_key IN ('', ?) AND f.tokens <> ''"
@@ -1013,24 +1107,35 @@ class LongTermMemoryStore:
                 where += " AND f.subject_id IN (?, ?)"
                 args.extend((subject_id, chat if chat.startswith("group:") else subject_id))
             scored = {}
-            term_set = set(terms)
             slots = memory_query_slots(query_text)
+            if topical:
+                slots = tuple(slot for slot in slots if slot not in {"food_like", "food_dislike"})
             with self._open_conn() as conn:
                 if terms:
-                    if self._fts_enabled:
+                    if self._fts_enabled and not any(len(term) == 1 for term in topical | expanded):
                         rows = conn.execute(f"""
                             SELECT f.*, bm25(facts_fts, 0, 0, 1) AS rank
                             FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid
-                            WHERE facts_fts MATCH ? AND {where} ORDER BY rank LIMIT ?
-                        """, (self._fts_query(terms, acct, chat), *args, max(64, cap * 12)))
+                            WHERE facts_fts MATCH ? AND {where}
+                        """, (self._fts_query(terms, acct, chat), *args))
                     else:
                         rows = conn.execute(f"SELECT f.*, 0.0 AS rank FROM facts f WHERE {where}", args)
                     for row in rows:
-                        overlap = len(term_set.intersection(row["tokens"].split()))
-                        if overlap:
-                            bonus = 1.5 if row["slot"] in slots else 0.
-                            score = 3 + overlap * 1.4 + min(4., -float(row["rank"])) * .4 + bonus
-                            scored[row["id"]] = (score + compute_effective_score(row, now=now), row)
+                        content = row["content"].lower()
+                        tokens = set(row["tokens"].split())
+                        direct = topical & tokens
+                        entity = memory_value(content, row["slot"])
+                        exact_entity = entity in topical or entity == query_text.strip().lower()
+                        direct.update(term for term in topical if term in content and len(term) == 1)
+                        related = any(term in content for term in expanded)
+                        tier = 4 if exact_entity else 3 if direct else 1 if related else 0
+                        if tier:
+                            score = (
+                                len(direct) * 1.4 + len(evidence & tokens) * .05
+                                + query_context_score(evidence, content, row["polarity"])
+                                + min(4., -float(row["rank"])) * .4 + compute_effective_score(row, now=now)
+                            )
+                            scored[row["id"]] = ((tier, score), row)
                 if slots:
                     placeholders = ", ".join("?" for _ in slots)
                     rows = conn.execute(f"""
@@ -1038,16 +1143,28 @@ class LongTermMemoryStore:
                         ORDER BY f.pinned DESC, f.importance DESC, f.updated_at DESC LIMIT ?
                     """, (*args, *slots, cap * 3))
                     for row in rows:
-                        scored.setdefault(row["id"], (3 + compute_effective_score(row, now=now), row))
-                if not apply_topic_gate or re.search(r"记得|记不记得|待办|你记住了", query_text):
+                        score = (2, compute_effective_score(row, now=now))
+                        if row["id"] not in scored or scored[row["id"]][0] < score:
+                            scored[row["id"]] = (score, row)
+                preference_request = re.fullmatch(
+                    r"(?:你)?(?:还)?(?:记得|记不记得)我(?:平时)?喜欢什么(?:吗)?[？?。]?", query_text.strip()
+                )
+                broad_request = re.fullmatch(
+                    r"(?:你)?(?:还)?(?:记得|记住了)(?:些什么|什么|哪些事)[？?。]?", query_text.strip()
+                )
+                if broad_request or preference_request:
+                    preference_filter = (
+                        "AND (f.kind = 'preference' OR (f.slot = '' AND f.content LIKE '%喜欢%'))"
+                        if preference_request else ""
+                    )
                     rows = conn.execute(f"""
-                        SELECT f.* FROM facts f WHERE {where}
+                        SELECT f.* FROM facts f WHERE {where} {preference_filter}
                         ORDER BY f.pinned DESC, (f.source = 'manual') DESC, f.importance DESC, f.updated_at DESC
                         LIMIT ?
                     """, (*args, cap * 3))
                     for row in rows:
                         score = compute_effective_score(row, now=now) + (.5 if row["source"] == "manual" else 0)
-                        scored.setdefault(row["id"], (score, row))
+                        scored.setdefault(row["id"], ((0, score), row))
             ordered = sorted(scored.values(), key=lambda item: (item[0], item[1]["id"]), reverse=True)
             results = []
             remaining = token_budget
@@ -1111,7 +1228,11 @@ class LongTermMemoryStore:
             }
             if not allowed_chat_keys:
                 return []
-        query_tokens = tokenize_cjk_terms(query_text)[:16]
+        query_tokens = list(dict.fromkeys(tokenize_cjk_terms(query_text)))
+        if require_topic_match:
+            topical, _ = query_term_weights(query_text[:512], tokenize_cjk_terms)
+            query_tokens = [token for token in query_tokens if token in topical]
+        query_tokens = query_tokens[:16]
         now_utc = datetime.now(timezone.utc)
         short_cutoff = now_utc - timedelta(hours=max(1, int(max_age_hours)))
         slang_cutoff = now_utc - timedelta(days=30)
@@ -1360,6 +1481,49 @@ class LongTermMemoryStore:
             with self._open_conn() as conn:
                 return self._generation(conn, acct, chat)
 
+    @property
+    def _tombstone_path(self) -> Path:
+        return self._path.with_name(self._path.name + ".tombstones.sqlite3").resolve()
+
+    @staticmethod
+    def _init_tombstones(conn, prefix=""):
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {prefix}deletions (
+            digest TEXT PRIMARY KEY, deleted_at REAL NOT NULL
+        )""")
+
+    @staticmethod
+    def _privacy_digest(*parts) -> str:
+        return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _fact_digest(cls, row) -> str:
+        return cls._privacy_digest("fact", row["account_id"], row["chat_key"], row["id"], row["norm_hash"])
+
+    @staticmethod
+    def _record_tombstone(conn, digest, *, prefix="privacy."):
+        conn.execute(f"""INSERT INTO {prefix}deletions VALUES (?, ?)
+            ON CONFLICT(digest) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+        """, (digest, time.time()))
+
+    def _apply_tombstones(self, conn):
+        deleted = dict(conn.execute("SELECT digest, deleted_at FROM privacy.deletions"))
+        if not deleted:
+            return
+        rows = conn.execute("SELECT id, account_id, chat_key, norm_hash, created_at FROM facts ORDER BY id LIMIT 500")
+        batch = rows.fetchall()
+        while batch:
+            ids = []
+            for row in batch:
+                keys = self._generation_keys(row["account_id"], row["chat_key"])
+                cutoff = max(deleted.get(self._privacy_digest("scope", key), -1) for key in keys)
+                if self._fact_digest(row) in deleted or timestamp(row["created_at"]) <= cutoff:
+                    ids.append((row["id"],))
+            conn.executemany("DELETE FROM facts WHERE id = ?", ids)
+            batch = conn.execute("""
+                SELECT id, account_id, chat_key, norm_hash, created_at FROM facts
+                WHERE id > ? ORDER BY id LIMIT 500
+            """, (batch[-1]["id"],)).fetchall()
+
     def restore_from_backup(self, backup_path: Path) -> None:
         """Restore a verified snapshot and invalidate pre-restore writes and edits."""
         source_path = Path(backup_path).resolve()
@@ -1377,7 +1541,7 @@ class LongTermMemoryStore:
                     raise sqlite3.DatabaseError("Backup is missing the memory table")
             staged = LongTermMemoryStore(snapshot)
             staged._ensure_initialized()
-            with self._write_transaction() as conn:
+            with self._write_transaction(tombstones=True) as conn:
                 conn.execute("ATTACH DATABASE ? AS snapshot", (str(snapshot),))
                 global_key = self._generation_keys("", "")[0]
                 maximum_revision = conn.execute("SELECT COALESCE(MAX(revision), 0) FROM facts").fetchone()[0]
@@ -1385,6 +1549,7 @@ class LongTermMemoryStore:
                     columns = ", ".join(row["name"] for row in conn.execute(f"PRAGMA table_info({table})"))
                     conn.execute(f"DELETE FROM main.{table}")
                     conn.execute(f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM snapshot.{table}")
+                self._apply_tombstones(conn)
                 for table in ("facts", "memory_evidence"):
                     current = conn.execute(
                         "SELECT seq FROM main.sqlite_sequence WHERE name = ?", (table,),
@@ -1702,13 +1867,14 @@ class LongTermMemoryStore:
         with self._lock:
             if not self._has_db():
                 return False
-            with self._write_transaction() as conn:
+            with self._write_transaction(tombstones=True) as conn:
                 if expected_revision is None:
                     row = conn.execute("SELECT * FROM facts WHERE account_id = ? AND id = ?", (acct, fact_id)).fetchone()
                 else:
                     row = self._get_fact(conn, acct, fact_id, expected_revision)
                 if row is None:
                     return False
+                self._record_tombstone(conn, self._fact_digest(row))
                 conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
                 self._sync_fts_row_locked(conn, fact_id)
                 self._advance_chat(conn, row)
@@ -1716,10 +1882,16 @@ class LongTermMemoryStore:
 
     def _clear_facts(self, key, condition, args):
         with self._lock:
+            digest = self._privacy_digest("scope", key)
             if not self._has_db():
+                if self._path.parent.is_dir():
+                    with closing(sqlite3.connect(self._tombstone_path)) as privacy, privacy:
+                        self._init_tombstones(privacy)
+                        self._record_tombstone(privacy, digest, prefix="")
                 self._pending_generations[key] = self._pending_generations.get(key, 0) + 1
                 return 0
-            with self._write_transaction() as conn:
+            with self._write_transaction(tombstones=True) as conn:
+                self._record_tombstone(conn, digest)
                 self._advance_generation(conn, key)
                 if self._fts_enabled:
                     conn.execute(f"DELETE FROM facts_fts WHERE rowid IN (SELECT id FROM facts {condition})", args)

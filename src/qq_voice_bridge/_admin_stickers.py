@@ -15,6 +15,9 @@ _MAX_JSON_BYTES = 64 * 1024
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_UPLOAD_FILES = 10
 _MAX_CATEGORY_BYTES = 128
+# Combined read+save upload concurrency cap. Kept above the two read slots so
+# in-flight disk saves can never stall admission of a new upload request.
+_MAX_CONCURRENT_UPLOADS = 4
 
 
 class _UploadStream:
@@ -86,6 +89,16 @@ class StickerHandlers:
             {"sticker_enabled": saved_enabled, "sticker_prob": saved_prob}
         )
 
+    def _upload_gate(self) -> asyncio.Semaphore:
+        """Semaphore spanning both multipart reading and off-loop disk saves."""
+        loop = asyncio.get_running_loop()
+        gate = getattr(self, "_sticker_upload_gate", None)
+        if gate is None or getattr(self, "_sticker_upload_gate_loop", None) is not loop:
+            gate = asyncio.Semaphore(_MAX_CONCURRENT_UPLOADS)
+            self._sticker_upload_gate = gate
+            self._sticker_upload_gate_loop = loop
+        return gate
+
     async def _handle_upload_stickers(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
@@ -96,49 +109,57 @@ class StickerHandlers:
             return self._reject_upload("上传请求不能超过 20 MiB。", 413)
         if self._upload_slots.locked():
             return self._reject_upload("同时上传的请求过多，请稍后重试。", 429)
+        gate = self._upload_gate()
+        if gate.locked():
+            return self._reject_upload("同时上传的请求过多，请稍后重试。", 429)
+        await gate.acquire()
+        try:
+            category: str = ""
+            pending_files: list[tuple[str, bytearray]] = []
+            timed_out = False
+            # Read slots bound concurrent multipart readers and reject bursts early.
+            async with self._upload_slots:
+                try:
+                    category, pending_files = await asyncio.wait_for(
+                        self._read_sticker_upload(request), timeout=self._upload_timeout(),
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True  # Release the slot before writing the timeout response.
+                except web.HTTPRequestEntityTooLarge as exc:
+                    return self._reject_upload(exc.text, 413)
+                except (AssertionError, BadHttpMessage, KeyError, RuntimeError, ValueError):
+                    return self._reject_upload("无效的 multipart 上传请求。", 400)
 
-        category: str = ""
-        pending_files: list[tuple[str, bytearray]] = []
-        timed_out = False
-        async with self._upload_slots:
+            if timed_out:
+                # Send the 408 before closing, without lingering to drain the unfinished body.
+                response = self._reject_upload("上传超时，请重试。", 408)
+                transport = request.transport
+                try:
+                    await response.prepare(request)
+                    await response.write_eof()
+                finally:
+                    if transport is not None:
+                        transport.close()
+                return response
+
+            if category not in STICKER_CATEGORIES:
+                return web.json_response(
+                    {"error": f"无效的表情包分类：{category!r}"}, status=400
+                )
+            if not pending_files:
+                return web.json_response({"error": "未收到任何图片文件。"}, status=400)
+            # The combined gate stays held across the thread-pool disk save so
+            # concurrent uploads stay bounded without blocking the event loop.
             try:
-                category, pending_files = await asyncio.wait_for(
-                    self._read_sticker_upload(request), timeout=self._upload_timeout(),
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._save_sticker_upload, category, pending_files),
+                    timeout=self._save_timeout(),
                 )
             except asyncio.TimeoutError:
-                timed_out = True  # Release the slot before writing the timeout response.
-            except web.HTTPRequestEntityTooLarge as exc:
-                return self._reject_upload(exc.text, 413)
-            except (AssertionError, BadHttpMessage, KeyError, RuntimeError, ValueError):
-                return self._reject_upload("无效的 multipart 上传请求。", 400)
-
-        if timed_out:
-            # Send the 408 before closing, without lingering to drain the unfinished body.
-            response = self._reject_upload("上传超时，请重试。", 408)
-            transport = request.transport
-            try:
-                await response.prepare(request)
-                await response.write_eof()
-            finally:
-                if transport is not None:
-                    transport.close()
-            return response
-
-        if category not in STICKER_CATEGORIES:
-            return web.json_response(
-                {"error": f"无效的表情包分类：{category!r}"}, status=400
-            )
-        if not pending_files:
-            return web.json_response({"error": "未收到任何图片文件。"}, status=400)
-        # Disk writes happen outside the read slots so a slow disk cannot hold them.
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._save_sticker_upload, category, pending_files),
-                timeout=self._save_timeout(),
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Sticker upload save timed out.")
-            return web.json_response({"error": "保存表情包超时，请重试。"}, status=504)
+                logger.warning("Sticker upload save timed out.")
+                return web.json_response({"error": "保存表情包超时，请重试。"}, status=504)
+        finally:
+            gate.release()
 
     @staticmethod
     def _reject_upload(message: str, status: int) -> web.Response:

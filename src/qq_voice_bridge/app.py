@@ -14,6 +14,7 @@ from typing import Any
 from ._health_stats import HealthStats
 from ._llm_budget import BudgetLedger
 from ._llm_runtime import LLMRuntime
+from ._media_temp import TempMediaManager
 from .admin_server import AdminServer
 from .agy_client import AgyCliClient
 from .config import BridgeConfig
@@ -144,8 +145,7 @@ class BridgeApplication:
                 token = secrets.token_urlsafe(24)
             self._demo_dir = tempfile.TemporaryDirectory(prefix="qq-bridge-demo-")
             demo_root = Path(self._demo_dir.name)
-            config = replace(
-                config,
+            demo_overrides: dict[str, Any] = dict(
                 allowed_private_qq=demo_allow,
                 admin_token=token,
                 outbox_dir=demo_root / "outbox",
@@ -158,6 +158,9 @@ class BridgeApplication:
                 stickers_dir=demo_root / "stickers",
                 tts_emotion_refs_file=demo_root / "voice_refs.json",
             )
+            if config.temp_cleanup_interval_sec == 1800:
+                demo_overrides["temp_cleanup_interval_sec"] = 3600
+            config = replace(config, **demo_overrides)
 
         if config.llm_budget_file == Path("data/llm_budget.db"):
             config = replace(config, llm_budget_file=config.settings_file.parent / "llm_budget.db")
@@ -195,7 +198,12 @@ class BridgeApplication:
             config, self._settings, ledger=self._llm_ledger, cloud_llm=self._llm, agy_client=self._agy,
             cloud_factory=lambda cfg: CloudLLMClient(cfg, health_stats=self._health_stats),
         )
-        self._tts: GPTSoVITSClient = GPTSoVITSClient(config, settings=self._settings)
+        self._temp_media = TempMediaManager(
+            config.outbox_dir, settings=self._settings, config=config,
+        )
+        self._tts: GPTSoVITSClient = GPTSoVITSClient(
+            config, settings=self._settings, temp_manager=self._temp_media,
+        )
         self._demo_transport: DemoOneBotTransport | None = None
         self._ws_client: OneBotWSClient | None = None
 
@@ -225,6 +233,7 @@ class BridgeApplication:
             timeout_sec=config.image_gen_timeout_sec,
             max_bytes=config.image_gen_max_bytes,
             outbox_dir=config.outbox_dir,
+            temp_manager=self._temp_media,
         )
         self._worker = BridgeWorker(
             image_gen_client=self._image_gen,
@@ -246,6 +255,7 @@ class BridgeApplication:
         self._digest.demo_mode = demo_mode
         self._digest_task: asyncio.Task[None] | None = None
         self._budget_maintenance_task: asyncio.Task[None] | None = None
+        self._tts_warmup_task: asyncio.Task[bool] | None = None
         self._handler_account_id = transport.session_state.account_id
         self._install_handler()
         self._admin = AdminServer(
@@ -255,6 +265,7 @@ class BridgeApplication:
             worker=self._worker,
             llm_runtime=self._llm_runtime,
             tts_client=self._tts,
+            temp_media=self._temp_media,
             health_stats=self._health_stats,
             sticker_store=self._stickers,
             demo_simulate=self._simulate_demo_message if demo_mode else None,
@@ -313,15 +324,26 @@ class BridgeApplication:
         accepted = await self._handler.handle_event(event, session)
         return {"accepted": accepted, "sender_id": effective_sender, "text": text}
 
+    def _temp_cleanup_interval(self) -> float:
+        try:
+            interval = self._temp_media.policy()["cleanup_interval_sec"]
+            if isinstance(interval, (int, float)) and not isinstance(interval, bool):
+                return interval
+        except Exception:
+            pass
+        return self._settings.get_temp_policy(self._config)["cleanup_interval_sec"]
+
     async def _periodic_cleanup_loop(self) -> None:
         while True:
             try:
-                removed = self._tts.cleanup_expired_files()
-                if removed:
-                    logger.info("Cleaned up %d expired uncertain WAV file(s).", removed)
+                removed = self._temp_media.cleanup()
+                legacy_removed = self._tts.cleanup_expired_files()
+                total_removed = removed + legacy_removed
+                if total_removed:
+                    logger.info("Cleaned up %d expired uncertain WAV file(s).", total_removed)
             except Exception:
                 logger.exception("Error during periodic outbox cleanup.")
-            await asyncio.sleep(3600)
+            await asyncio.sleep(self._temp_cleanup_interval())
 
     async def _periodic_budget_maintenance(self) -> None:
         await asyncio.sleep(60)
@@ -330,7 +352,7 @@ class BridgeApplication:
                 await self._llm_runtime.run_budget_maintenance()
             except Exception as exc:
                 logger.warning("LLM budget maintenance failed (%s).", type(exc).__name__)
-            maintenance = asyncio.create_task(asyncio.to_thread(self._long_memory.run_maintenance))
+            maintenance = asyncio.create_task(asyncio.to_thread(self._maintain_long_memory))
             try:
                 await asyncio.shield(maintenance)
             except asyncio.CancelledError:
@@ -341,8 +363,18 @@ class BridgeApplication:
                 logger.warning("Long-memory maintenance failed (%s).", type(exc).__name__)
             await asyncio.sleep(6 * 3600)
 
+    def _maintain_long_memory(self) -> None:
+        self._long_memory.run_maintenance()
+        self._long_memory.prune_backups(**self._settings.get_memory_backup_policy(self._config))
+
     async def start(self) -> None:
         self._config.outbox_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            recovered = self._temp_media.recover_orphans()
+            if recovered:
+                logger.info("Recovered %d orphan temp media file(s).", recovered)
+        except Exception as exc:
+            logger.warning("Temp media orphan recovery failed (%s).", type(exc).__name__)
         await self._worker.start()
         if self._demo_transport is not None:
             await self._demo_transport.start()
@@ -350,6 +382,8 @@ class BridgeApplication:
             await self._ws_client.start()
         await self._admin.start()
         if not self._digest.demo_mode:
+            if self._settings.get_voice_policy(self._config)["warmup_enabled"]:
+                self._tts_warmup_task = asyncio.create_task(self._tts.warmup(force=False), name="tts-warmup")
             self._digest_task = asyncio.create_task(self._digest.run(), name="daily-digest")
             self._budget_maintenance_task = asyncio.create_task(
                 self._periodic_budget_maintenance(), name="llm-budget-maintenance",
@@ -375,6 +409,10 @@ class BridgeApplication:
                     first_error = exc
 
         try:
+            if self._tts_warmup_task is not None:
+                warmup_task, self._tts_warmup_task = self._tts_warmup_task, None
+                warmup_task.cancel()
+                await _stop_step("tts-warmup", lambda: warmup_task)
             if self._digest_task is not None:
                 digest_task = self._digest_task
                 self._digest_task = None

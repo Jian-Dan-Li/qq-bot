@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -11,6 +12,71 @@ MEMORY_KINDS = ("preference", "fact", "temporary_state", "recent_event", "todo")
 MEMORY_STATUSES = ("active", "archived", "expired", "superseded", "conflict", "pending")
 DEFAULT_TTL = {"temporary_state": 86400, "recent_event": 7 * 86400}
 SINGLE_VALUE_SLOTS = frozenset({"nickname", "location", "job", "birthday", "schedule"})
+
+CHINESE_STOPWORDS = frozenset("的 了 吗 嘛 呢 啊 呀 吧 么 什么 怎么 如何 请问 是否".split())
+GENERIC_LOW_WEIGHT_TERMS = frozenset(
+    "喜欢 平时 觉得 经常 比较 一般 有点 时候 东西 今天 通常 可能 感觉 真的 好累".split()
+)
+_NEGATION_TERMS = frozenset("不 不再 讨厌 忌口 别 没".split())
+_TIME_TERMS = frozenset("今天 今晚 明天 昨天 这周 本周 这几天 最近 以前 现在 以后".split())
+_SUPPORTING_QUERY_TERMS = CHINESE_STOPWORDS | GENERIC_LOW_WEIGHT_TERMS | _NEGATION_TERMS | _TIME_TERMS | {
+    "我", "你", "他", "她", "我们", "你们", "他们", "记得", "记不记得",
+}
+_SUPPORTING_QUERY_PATTERN = re.compile("|".join(
+    map(re.escape, sorted(_SUPPORTING_QUERY_TERMS, key=lambda term: (-len(term), term)))
+))
+SYNONYM_GROUPS = (
+    ("运动", "打球", "羽毛球", "篮球", "跑步", "健身"),
+    ("咖啡", "拿铁", "美式", "摩卡", "馥芮白"),
+    ("饮品", "奶茶", "果茶", "饮料"),
+    ("猫", "猫咪", "喵星人"), ("狗", "狗狗", "汪星人"),
+    ("上班", "工作", "通勤", "加班"),
+    ("程序员", "开发", "写代码", "码农", "编程"),
+    ("吃辣", "川菜", "火锅", "麻辣"),
+    ("游戏", "打游戏", "手游", "端游"),
+    ("动漫", "二次元", "追番", "看番"),
+    ("音乐", "听歌", "唱歌"),
+    ("旅行", "旅游", "出游"),
+    ("学习", "考研", "考试", "复习"),
+    ("睡觉", "熬夜", "早睡"),
+    ("水果", "苹果", "草莓", "西瓜"),
+)
+
+
+def register_synonym_group(*terms: str) -> None:
+    """Register a local vocabulary group without expanding through other groups."""
+    global SYNONYM_GROUPS
+    group = tuple(dict.fromkeys(_clean(term).lower() for term in terms if term.strip()))
+    if len(group) < 2:
+        raise ValueError("A synonym group needs at least two distinct terms")
+    SYNONYM_GROUPS += (group,)
+
+
+def expand_query_terms(terms: Iterable[str] | str) -> set[str]:
+    direct = {_clean(term).lower() for term in ([terms] if isinstance(terms, str) else terms)}
+    return {term for group in SYNONYM_GROUPS if direct.intersection(group) for term in group} - direct
+
+
+def query_term_weights(
+    text: str, tokenize: Callable[[str], Sequence[str]],
+) -> tuple[set[str], set[str]]:
+    """Keep time, negation and subjects as supporting evidence in a topical match."""
+    text = _clean(text).lower()
+    # Only mask spans when evaluating bigrams. Keep the original evidence and
+    # match registered entities against the original text.
+    topical = set(tokenize(_SUPPORTING_QUERY_PATTERN.sub(" ", text))) - _SUPPORTING_QUERY_TERMS
+    topical = {term for term in topical if len(term) > 1}
+    entities = {term for group in SYNONYM_GROUPS for term in group if term in text}
+    if len(text) == 1 and text not in _SUPPORTING_QUERY_TERMS and text.isalpha():
+        entities.add(text)
+    evidence = set(tokenize(text)) | {term for term in _SUPPORTING_QUERY_TERMS if term in text}
+    return topical | entities, evidence - CHINESE_STOPWORDS
+
+
+def query_context_score(evidence: set[str], content: str, polarity: int) -> float:
+    time_overlap = sum(term in content for term in evidence & _TIME_TERMS)
+    negated = bool(evidence & _NEGATION_TERMS)
+    return time_overlap * 1.5 + (3.0 if negated and polarity == -1 else 0.0)
 
 _PRIVATE = re.compile(
     r"(?<!\d)(?:\+?86[ -]*)?1[ -]*[3-9](?:[ -]*\d){9}(?!\d)|"
@@ -138,8 +204,9 @@ _ASSERTIONS = (
     ("fact", "job", r"我(?:不再是|不是|是)(.+)"),
     ("fact", "job", r"我(?:在(.+?)工作|的职业是(.+))"),
     ("preference", "food_like", r"(?:我)?(?:平时)?(?:最|很)?(?:喜欢|爱)(?:吃|喝)(.+)"),
-    ("preference", "food_dislike", r"我?(?:不再|不|讨厌)(?:喜欢|爱)?(?:吃|喝)(.+)"),
-    ("preference", "hobby", r"(?:我(?:平时)?(?:不再|不)?(?:最)?(?:喜欢|爱好)|我的爱好是)(.+)"),
+    ("preference", "food_dislike", r"我?(?:(?:不再|不|讨厌)(?:喜欢|爱)?(?:吃|喝)|忌口)(.+)"),
+    ("preference", "preference", r"我(?:平时)?(?:最|很)?(?:喜欢|爱)用(.+)"),
+    ("preference", "hobby", r"(?:我(?:平时)?(?:不再|不)?(?:最)?(?:喜欢|爱好|讨厌)|我的爱好是)(.+)"),
     ("todo", "todo", r"我(?:还)?(?:要记得|待办是|得|需要|打算)(.+)"),
     ("temporary_state", "state", r"我(?:今天|现在|这会儿|目前)(.+)"),
     ("recent_event", "event", r"我(?:昨天|刚刚|上周|最近)(.+)"),
@@ -148,6 +215,58 @@ _ASSERTIONS = (
     ("fact", "schedule", r"(?:本群|群里|我们群)(?:约定|规定|每)(.+)"),
     ("fact", "schedule", r"我(?:的日程是|每)(.+)"),
 )
+
+_TEMPORARY_WINDOW = r"(?:今天|今晚|今早|本周|这周|这几天|这会儿|此刻|目前)"
+_TEMPORARY = re.compile(
+    rf"^(?:我{_TEMPORARY_WINDOW}|{_TEMPORARY_WINDOW}[,， ]*我)(.+)"
+    rf"|^{_TEMPORARY_WINDOW}[,， ]*(?:不想|想|忙着|正在|有点|很|觉得|感冒|好累)(.*)"
+    r"|^(?:我)?(?:现在(?:不想|想|很|有点)|不想|暂时不(?:想|吃|喝|用))(.+)"
+)
+_CORRECTION_PREFIX = re.compile(r"^(?:不对|说错了|其实)[,，:：\s]*")
+_CURRENT_PREFIX = re.compile(r"^我(?:现在|以后)?(?:已经)?(?=不|是|喜欢|住在|叫|讨厌)")
+
+
+def _correction_parts(body: str) -> tuple[str, str, bool]:
+    """Return the current clause and an explicit former value, when supplied."""
+    current = _CORRECTION_PREFIX.sub("", body)
+    if match := re.fullmatch(r"别叫我(.+?)[,，]\s*(以后叫我.+)", current):
+        return match[2], match[1], True
+    if match := re.fullmatch(r"(我(?:以前|之前)|以前我?)(.+?)[,， ]*(?:我?现在|我?以后)(.+)", current):
+        former = "我" + match[2].rstrip(",， ")
+        return "我现在" + match[3], former, True
+    if match := re.fullmatch(r"(我?)(.*?)不是(.+?)[,，]\s*(?:而)?是(.+)", current):
+        subject, prefix, old, new = match.groups()
+        if prefix in {"喜欢喝的", "喜欢吃的", "爱喝的", "爱吃的", "用的", "喝的", "吃的"}:
+            verb = prefix[-2]
+            return f"我改{verb}{new}", old, True
+        if not prefix and new in expand_query_terms({old}) and old in _DRINK_TERMS:
+            return f"我改喝{new}", old, True
+        return f"{subject or '我'}{prefix}{new}" if prefix else f"我是{new}", old, True
+    return current, "", current != body or bool(re.match(
+        r"^(?:我)?(?:现在|以后|已经|从今以后|再也)(?:不|改|换)|"
+        r"^我(?:不再|改[喝吃用]|换成|不(?:喝|吃|用).+了$)", current
+    ))
+
+
+_SHIFT_PREFERENCE = re.compile(
+    r"(?:我)?(?:现在|以后|已经|从今以后|再也)?(?:已经)?"
+    r"(?:(?P<negative>不再|不)(?P<avoid>喜欢|爱)?(?P<avoided>喝|吃|用)|"
+    r"改(?P<action>喝|吃|用)|换成(?:了)?|(?P<positive>喜欢|爱)(?P<liked>喝|吃|用))(?P<value>.+?)了?"
+)
+_DRINK_TERMS = frozenset("饮品 奶茶 果茶 饮料 咖啡 拿铁 美式 摩卡 馥芮白 茶".split())
+
+
+def _preference_shift(body):
+    match = _SHIFT_PREFERENCE.fullmatch(body)
+    if not match:
+        return None
+    negative = bool(match["negative"])
+    slot = "food_dislike" if negative else "food_like"
+    if "用" in (match["avoided"], match["action"], match["liked"]) or (
+        not negative and not (match["action"] or match["liked"]) and match["value"] not in _DRINK_TERMS
+    ):
+        slot = "preference"
+    return slot, -1 if negative else 1, match["value"]
 
 
 def analyze_utterance(text: str, *, speaker_id="", chat_type="private", is_quote=False, is_ai=False) -> MemoryAssertion | None:
@@ -160,18 +279,27 @@ def analyze_utterance(text: str, *, speaker_id="", chat_type="private", is_quote
     intent = parse_memory_command(cleaned)
     if intent and intent.action == "forget":
         return None
-    body = intent.content if intent else re.sub(r"^其实(?=我)", "", cleaned)
-    correction = bool((intent and intent.action == "correct") or cleaned.startswith("其实我"))
+    body = intent.content if intent else cleaned
+    current, _, conversational_correction = _correction_parts(body)
+    correction = bool((intent and intent.action == "correct") or conversational_correction)
     group = chat_type.startswith("group:") and bool(chat_type[6:].strip())
+    if _TEMPORARY.fullmatch(current):
+        return MemoryAssertion(body, "temporary_state", "state", -1 if "不想" in current else 1,
+                               speaker_id, speaker_id, .9)
     if intent and intent.slot:
         kind = "preference" if intent.slot in {"preference", "hobby"} else "fact"
         return MemoryAssertion(cleaned, kind, intent.slot, 1, speaker_id, speaker_id, .95, True)
+    if correction and (shift := _preference_shift(current)):
+        slot, polarity, _ = shift
+        return MemoryAssertion(body, "preference", slot, polarity, speaker_id, speaker_id, .9, True)
+    if correction:
+        current = _CURRENT_PREFIX.sub("我", current)
     for kind, slot, pattern in _ASSERTIONS:
-        if re.fullmatch(pattern, body):
-            public = body.startswith(("本群", "群里", "我们群"))
+        if re.fullmatch(pattern, current):
+            public = current.startswith(("本群", "群里", "我们群"))
             if public and not group:
                 return None
-            negative = re.match(r"(?:我)?(?:平时|现在)?(?:不|讨厌)", body)
+            negative = re.match(r"(?:我)?(?:平时|现在)?(?:不|讨厌|忌口)", current)
             return MemoryAssertion(
                 body, kind, slot, -1 if negative else 1, speaker_id,
                 chat_type if public else speaker_id, .9, correction,
@@ -199,6 +327,14 @@ def _comparison_slot(slot: str) -> str:
 def _entity(text: str, slot: str) -> str:
     if match := re.fullmatch(r"把我的[^,，。]{1,12}改成(.+)", text):
         return match[1].strip()
+    text, _, correction = _correction_parts(text)
+    if correction and (shift := _preference_shift(text)):
+        if _comparison_slot(shift[0]) == _comparison_slot(slot):
+            return shift[2]
+    if correction:
+        text = _CURRENT_PREFIX.sub("我", text)
+        if slot == "hobby" and re.match(r"^我(?:不|讨厌)", text):
+            text = text.removesuffix("了")
     for _, name, pattern in _ASSERTIONS:
         if _comparison_slot(name) == _comparison_slot(slot) and (match := re.fullmatch(pattern, text)):
             value = next(value for value in match.groups() if value is not None).strip()
@@ -230,6 +366,8 @@ def memory_query_slots(text: str) -> tuple[str, ...]:
 
 
 def classify_fact_relation(existing, incoming) -> str:
+    if _field(existing, "kind") != _field(incoming, "kind"):
+        return "distinct"
     if _field(existing, "subject_id", "") != _field(incoming, "subject_id", ""):
         return "distinct"
     old_slot = _field(existing, "slot", "")
@@ -251,6 +389,21 @@ def classify_fact_relation(existing, incoming) -> str:
             return "near_duplicate"
         if not same_polarity:
             return "update" if _field(incoming, "is_correction") else "conflict"
+    if _field(incoming, "is_correction"):
+        _, former, _ = _correction_parts(new)
+        if former:
+            former = _entity(former, old_slot)
+            return "update" if former == old_entity else "distinct"
+        if (
+            _comparison_slot(slot) == "food" and _field(existing, "polarity", 1) == 1
+            and new_entity in expand_query_terms({old_entity})
+            and _preference_shift(_correction_parts(new)[0])
+        ):
+            return "possible_update"
+        if slot == old_slot and slot in {"preference", "food_like"}:
+            shift = re.match(r"^我?(?:现在|以后|已经)?(?:改([吃喝用])|换成)", _correction_parts(new)[0])
+            if shift and (not shift[1] or re.search(rf"(?:喜欢|爱|改){shift[1]}", old)):
+                return "uncertain_update"
     if slot in SINGLE_VALUE_SLOTS:
         if _field(incoming, "is_correction"):
             return "update"

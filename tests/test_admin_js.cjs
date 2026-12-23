@@ -27,6 +27,30 @@ function storage(initialValue) {
   };
 }
 
+function respondDashboard(requests) {
+  const voice = requests.shift();
+  assert.equal(voice.url, "/api/voice-media/status");
+  const rule = { max_chars: 80, cooldown_sec: 1, max_per_window: 3, window_sec: 20,
+    max_consecutive: 2, skip_code_formula_url: true };
+  const status = {
+    tts: { service_status: "ready", total: 4, success_rate: 0.75, avg_latency_ms: 80,
+      failure_reasons: { timeout: 1 }, circuit_state: "closed" },
+    temp_files: { file_count: 3, total_bytes: 1048576 },
+    voice_policy: { max_concurrency: 2, max_queue: 4, timeout_sec: 30, circuit_failure_threshold: 3,
+      circuit_cooldown_sec: 60, fallback_to_text: true, warmup_enabled: false,
+      smart_strategy_enabled: true, private: rule, group: rule },
+    temp_policy: { ttl_sec: 600, cleanup_interval_sec: 120, max_bytes: 3145729 },
+  };
+  voice.resolve({ ok: true, status: 200, json: async () => status });
+  const backups = requests.shift();
+  assert.equal(backups.url, "/api/long-memory/backups");
+  backups.resolve({ ok: true, status: 200, json: async () => ({
+    backups: [{ name: "snapshot.db", created_at: "2026-12-01T08:00:00Z", size_bytes: 2048, verified: true }],
+    policy: { keep_count: 2, max_age_days: 30 }, safety_note: "代码版本回滚不恢复用户数据",
+  }) });
+  return status;
+}
+
 async function testAuthenticationLifecycle() {
   const requests = [];
   const revoked = [];
@@ -74,7 +98,10 @@ async function testAuthenticationLifecycle() {
     },
     window: {
       localStorage, sessionStorage, confirm: () => true,
-      addEventListener: (type, listener) => { listeners[type] = listener; },
+      addEventListener(type, listener) {
+        const previous = listeners[type];
+        listeners[type] = previous ? event => { previous(event); listener(event); } : listener;
+      },
     },
     setInterval: callback => polls.add(callback) && callback,
     clearInterval: callback => polls.delete(callback),
@@ -261,10 +288,58 @@ async function testAuthenticationLifecycle() {
     tts_tuning_defaults: { top_k: 5 }, persona_presets: { "陪伴": "温柔" },
     memories: [{ account_id: "123", chat_key: "private:88", messages: 2, turns: 1 }]
   }; renderFullStatus(fullStatus, true)`);
+  const dashboard = respondDashboard(requests);
+  await tick();
   const respond = (req, data) => {
     assert.equal(req.options.headers.get("Authorization"), "Bearer token-A");
     req.resolve({ ok: true, status: 200, json: async () => data });
   };
+  const metrics = () => getNode("voiceOpsMetrics").children.map(item => item.children[1].textContent);
+  assert.equal(metrics().length, 8);
+  assert.equal(metrics()[2], "75.0%");
+  assert.equal(getNode("voiceFailureReasons").children[0].textContent, "超时 · 1 次");
+  assert.equal(getNode("voicePrivateMaxChars").value, "80");
+  assert.deepEqual(JSON.parse(run("JSON.stringify(collectVoiceMediaPolicy())")), {
+    voice_policy: dashboard.voice_policy, temp_policy: dashboard.temp_policy,
+  });
+  getNode("voiceTempMaxMiB").value = "1.5";
+  getNode("voiceGroupMaxChars").value = "45";
+  const saveVoice = getNode("voicePolicyForm").listeners.submit();
+  const policyRequest = requests.shift();
+  assert.equal(policyRequest.url, "/api/voice-media/policy");
+  const policy = JSON.parse(policyRequest.options.body);
+  assert.equal(policy.temp_policy.max_bytes, 1572864);
+  assert.equal(policy.voice_policy.group.max_chars, 45);
+  respond(policyRequest, policy);
+  await saveVoice;
+  for (const [button, action] of Object.entries({
+    voiceHealthBtn: "check_health", voiceWarmupBtn: "warmup",
+    voiceResetCircuitBtn: "reset_circuit", voiceCleanupTempBtn: "cleanup_temp",
+  })) {
+    const task = getNode(button).listeners.click();
+    const req = requests.shift();
+    assert.equal(req.url, "/api/voice-media/actions");
+    assert.deepEqual(JSON.parse(req.options.body), { action });
+    respond(req, { ok: true, detail: action, status: { ...dashboard, temp_files: { file_count: 0 } } });
+    await task;
+    assert.equal(getNode("voiceOpsMsg").textContent, action);
+    assert.equal(metrics()[6], "0 个");
+  }
+  const cells = getNode("memoryBackupRows").children[0].children;
+  assert.equal(cells[0].firstChild.textContent, "snapshot.db");
+  assert.equal(cells[1].firstChild, "2026-12-01 08:00:00 UTC");
+  assert.equal(cells[2].firstChild, "2.0 KiB");
+  assert.equal(cells[3].firstChild.textContent, "已校验");
+  assert.match(getNode("memoryBackupSafetyNote").textContent, /代码版本回滚/);
+  getNode("memoryBackupKeepCount").value = "4";
+  const savingBackup = getNode("memoryBackupPolicyForm").listeners.submit();
+  const backupRequest = requests.shift();
+  assert.equal(backupRequest.url, "/api/long-memory/backup-policy");
+  const retention = { keep_count: 4, max_age_days: 30 };
+  assert.deepEqual(JSON.parse(backupRequest.options.body), retention);
+  respond(backupRequest, { policy: retention });
+  await savingBackup;
+  assert.match(getNode("memoryBackupMsg").textContent, /已保存/);
   const topK = run('ttsInputs.get("top_k")');
   assert.equal(topK.placeholder, "5");
   assert.equal(topK.max, "100");
@@ -420,11 +495,16 @@ async function testAuthenticationLifecycle() {
   requests.shift().resolve({ ok: true, status: 200, json: async () => run("fullStatus") });
   await relogin;
   flushLayout();
+  respondDashboard(requests);
+  await tick();
   getNode("ttsText").value = "试听";
   const playing = preview();
   requests.shift().resolve({ ok: true, status: 200, blob: async () => "new audio" });
   await playing;
   assert.equal(audio.src, "blob:3");
+  listeners.pagehide();
+  assert.equal(audio.src, undefined);
+  assert.deepEqual(revoked, ["blob:1", "blob:2", "blob:3"]);
   const reopening = run('toggleMemory("private:88")');
   requests.shift().resolve({ ok: true, status: 200, json: async () => ({
     account_id: "123", chat_key: "private:88", revision: "latest", messages: [],
@@ -434,11 +514,22 @@ async function testAuthenticationLifecycle() {
   const lateRefresh = requests.shift();
   const staleDigest = trial.listeners.click();
   const pendingDigest = requests.shift();
+  const pendingRefreshes = [getNode("voiceRefreshBtn").listeners.click(), getNode("refreshMemoryBackupsBtn").listeners.click()];
+  const staleRequests = [requests.shift(), requests.shift()];
   let finishDigest;
   pendingDigest.resolve({ ok: true, status: 200, json: () => new Promise(resolve => { finishDigest = resolve; }) });
   await tick();
   localStorage.removeItem(tokenKey);
   listeners.storage({ storageArea: localStorage, key: tokenKey, newValue: null });
+  for (const req of staleRequests) {
+    assert.ok(req.options.signal.aborted);
+    req.resolve({ ok: true, json: async () => ({ ...dashboard, policy: retention }) });
+  }
+  await Promise.all(pendingRefreshes);
+  assert.equal(metrics().length, 0);
+  assert.equal(getNode("voicePrivateMaxChars").value, "");
+  assert.equal(getNode("memoryBackupKeepCount").value, "");
+  assert.ok(getNode("voicePolicySaveBtn").disabled && getNode("saveMemoryBackupPolicyBtn").disabled);
   assert.ok(lateRefresh.options.signal.aborted);
   assert.ok(pendingDigest.options.signal.aborted);
   finishDigest({ status: "queued" });
@@ -850,6 +941,9 @@ async function testAgyModelHotSwitchAndCircuit() {
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
 
+  respondDashboard(requests);
+  await new Promise(resolve => setImmediate(resolve));
+
   assert.equal(getNode("sec-agy").classList.contains("hidden"), false);
   assert.match(getNode("agyCircuitBadge").textContent, /限流退避/);
   assert.equal(getNode("agyCircuitResetBtn").disabled, false);
@@ -1009,6 +1103,8 @@ async function testPhase3MultiBubbleAndLongMemoryCategories() {
   });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(getNode("longMemoryList").children.length, 1);
+  respondDashboard(requests);
+  await new Promise(resolve => setImmediate(resolve));
 
   // Submit mode save sends multi_bubble_enabled
   getNode("multiBubbleInput").checked = false;
@@ -1043,6 +1139,8 @@ async function testPhase3MultiBubbleAndLongMemoryCategories() {
       long_memory_summary: { total_facts: 0, chats: [] },
     }),
   });
+  await new Promise(resolve => setImmediate(resolve));
+  respondDashboard(requests);
   await modeSave;
   assert.equal(getNode("multiBubbleInput").checked, false);
 
@@ -1273,6 +1371,8 @@ async function testPhase4MediaToolsAndGroupPolicies() {
     }),
   });
   await tick();
+  await tick();
+  respondDashboard(requests);
   await tick();
 
   assert.equal(getNode("bilibiliEnabledInput").checked, true);

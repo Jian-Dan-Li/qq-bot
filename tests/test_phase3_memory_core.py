@@ -54,7 +54,7 @@ def test_migration_backup_restore_and_generation(tmp_path):
     exported = store.backup_database(tmp_path / "export.db")
     with pytest.raises(FileExistsError):
         store.backup_database(exported)
-    store.delete_fact("a", original.id, expected_revision=original.revision)
+    store.archive_fact("a", original.id, expected_revision=original.revision)
     generation = store.get_clear_generation("a", "private:u")
     store.restore_from_backup(backup)
     restored = store.list_facts("a")[0]

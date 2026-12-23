@@ -10,6 +10,17 @@ from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
+from ._voice_policy import validate_voice_policy, voice_policy_defaults
+from ._media_temp import (
+    DEFAULT_TEMP_CLEANUP_INTERVAL_SEC,
+    DEFAULT_TEMP_MAX_BYTES,
+    TEMP_CLEANUP_INTERVAL_MAX,
+    TEMP_CLEANUP_INTERVAL_MIN,
+    TEMP_MAX_BYTES_MAX,
+    TEMP_MAX_BYTES_MIN,
+    validate_temp_policy,
+)
+
 from ._llm_budget import DEFAULT_RETENTION_DAYS, MAX_RETENTION_DAYS, validate_retention_days
 from ._image_gen import (
     MAX_IMAGE_GEN_BYTES,
@@ -124,6 +135,13 @@ def _parse_optional_float(
     if maximum is not None and value > maximum:
         raise ValueError(f"Expected float <= {maximum}, got {value}")
     return value
+
+
+def validate_memory_backup_policy(keep_count: int, max_age_days: int) -> None:
+    if type(keep_count) is not int or not 1 <= keep_count <= 20:
+        raise ValueError("keep_count 必须是 1 到 20 的整数。")
+    if type(max_age_days) is not int or not 0 <= max_age_days <= 3650:
+        raise ValueError("max_age_days 必须是 0 到 3650 的整数。")
 
 
 def _parse_int(
@@ -271,6 +289,12 @@ class BridgeConfig:
     tts_text_lang: str = "zh"
     tts_sample_steps: int = 4
     tts_timeout_sec: float = 60.0
+    tts_max_concurrency: int = field(default=2, kw_only=True)
+    tts_max_queue: int = field(default=4, kw_only=True)
+    tts_fallback_to_text: bool = field(default=True, kw_only=True)
+    tts_warmup_enabled: bool = field(default=False, kw_only=True)
+    tts_circuit_failure_threshold: int = field(default=3, kw_only=True)
+    tts_circuit_cooldown_sec: float = field(default=60.0, kw_only=True)
     tts_emotion_refs_file: Path = field(default_factory=lambda: Path("./data/voice_refs.json"))
     tts_aux_ref_audios: tuple[str, ...] = ()
     tts_top_k: int | None = None
@@ -287,6 +311,10 @@ class BridgeConfig:
     max_pending_queue: int = 2
     dedup_ttl_sec: int = 3600
     uncertain_file_retention_sec: int = 86400
+    temp_max_bytes: int = field(default=DEFAULT_TEMP_MAX_BYTES, kw_only=True)
+    temp_cleanup_interval_sec: int = field(
+        default=DEFAULT_TEMP_CLEANUP_INTERVAL_SEC, kw_only=True,
+    )
 
     # Local admin server
     admin_host: str = "127.0.0.1"
@@ -322,6 +350,8 @@ class BridgeConfig:
     llm_context_summary_enabled: bool = True
     llm_budget_retention_days: int = DEFAULT_RETENTION_DAYS
     long_memory_max_tokens: int = 256
+    long_memory_backup_keep_count: int = field(default=2, kw_only=True)
+    long_memory_backup_max_age_days: int = field(default=30, kw_only=True)
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -367,6 +397,9 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
+        validate_memory_backup_policy(
+            self.long_memory_backup_keep_count, self.long_memory_backup_max_age_days,
+        )
         from .settings import validate_agy_model, validate_llm_model
 
         validate_retention_days(self.llm_budget_retention_days)
@@ -413,8 +446,13 @@ class BridgeConfig:
             or not 0 <= self.image_gen_user_cooldown_sec <= 86400
         ):
             raise ValueError("IMAGE_GEN_USER_COOLDOWN_SEC must be a finite number from 0 to 86400.")
-        if not math.isfinite(self.tts_timeout_sec) or self.tts_timeout_sec <= 0:
+        if type(self.tts_timeout_sec) not in (int, float) or not 0 < self.tts_timeout_sec <= 1e9:
             raise ValueError("TTS_TIMEOUT_SEC must be finite and positive.")
+        validate_voice_policy(voice_policy_defaults(self))
+        validate_temp_policy({
+            "max_bytes": self.temp_max_bytes,
+            "cleanup_interval_sec": self.temp_cleanup_interval_sec,
+        })
         if type(self.tts_sample_steps) is not int or not 1 <= self.tts_sample_steps <= TTS_SAMPLE_STEPS_MAX:
             raise ValueError(f"TTS_SAMPLE_STEPS must be an integer from 1 to {TTS_SAMPLE_STEPS_MAX}.")
         if self.tts_top_k is not None and (
@@ -634,6 +672,12 @@ class BridgeConfig:
             long_memory_max_facts=_parse_int(os.getenv("LONG_MEMORY_MAX_FACTS"), 200, minimum=20),
             long_memory_recall_limit=_parse_int(os.getenv("LONG_MEMORY_RECALL_LIMIT"), 6, minimum=1, maximum=20),
             long_memory_max_tokens=_parse_int(os.getenv("LONG_MEMORY_MAX_TOKENS"), 256, minimum=0, maximum=2048),
+            long_memory_backup_keep_count=_parse_int(
+                os.getenv("LONG_MEMORY_BACKUP_KEEP_COUNT"), 2, minimum=1, maximum=20,
+            ),
+            long_memory_backup_max_age_days=_parse_int(
+                os.getenv("LONG_MEMORY_BACKUP_MAX_AGE_DAYS"), 30, minimum=0, maximum=3650,
+            ),
             long_memory_group_bridge_enabled=_parse_bool(
                 os.getenv("LONG_MEMORY_GROUP_BRIDGE_ENABLED"), True
             ),
@@ -660,6 +704,16 @@ class BridgeConfig:
             tts_text_lang=os.getenv("TTS_TEXT_LANG", "zh").strip() or "zh",
             tts_sample_steps=_parse_int(os.getenv("TTS_SAMPLE_STEPS"), 4, maximum=TTS_SAMPLE_STEPS_MAX),
             tts_timeout_sec=_parse_float(os.getenv("TTS_TIMEOUT_SEC"), 60.0, minimum=1.0),
+            tts_max_concurrency=_parse_int(os.getenv("TTS_MAX_CONCURRENCY"), 2, minimum=1, maximum=16),
+            tts_max_queue=_parse_int(os.getenv("TTS_MAX_QUEUE"), 4, minimum=0, maximum=64),
+            tts_fallback_to_text=_parse_bool(os.getenv("TTS_FALLBACK_TO_TEXT"), True),
+            tts_warmup_enabled=_parse_bool(os.getenv("TTS_WARMUP_ENABLED"), False),
+            tts_circuit_failure_threshold=_parse_int(
+                os.getenv("TTS_CIRCUIT_FAILURE_THRESHOLD"), 3, minimum=1, maximum=100,
+            ),
+            tts_circuit_cooldown_sec=_parse_float(
+                os.getenv("TTS_CIRCUIT_COOLDOWN_SEC"), 60.0, minimum=0.0, maximum=86400.0,
+            ),
             tts_emotion_refs_file=Path(
                 os.getenv("TTS_EMOTION_REFS_FILE", "./data/voice_refs.json").strip()
                 or "./data/voice_refs.json"
@@ -691,6 +745,18 @@ class BridgeConfig:
             dedup_ttl_sec=_parse_int(os.getenv("DEDUP_TTL_SEC"), 3600, minimum=10),
             uncertain_file_retention_sec=_parse_int(
                 os.getenv("UNCERTAIN_FILE_RETENTION_SEC"), 86400, minimum=60
+            ),
+            temp_max_bytes=_parse_int(
+                os.getenv("TEMP_MAX_BYTES"),
+                DEFAULT_TEMP_MAX_BYTES,
+                minimum=TEMP_MAX_BYTES_MIN,
+                maximum=TEMP_MAX_BYTES_MAX,
+            ),
+            temp_cleanup_interval_sec=_parse_int(
+                os.getenv("TEMP_CLEANUP_INTERVAL_SEC"),
+                DEFAULT_TEMP_CLEANUP_INTERVAL_SEC,
+                minimum=TEMP_CLEANUP_INTERVAL_MIN,
+                maximum=TEMP_CLEANUP_INTERVAL_MAX,
             ),
             admin_host=os.getenv("ADMIN_HOST", "127.0.0.1").strip() or "127.0.0.1",
             admin_port=_parse_int(os.getenv("ADMIN_PORT"), 8787, minimum=1),

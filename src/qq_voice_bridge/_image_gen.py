@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
+from ._media_temp import TempMediaManager
 from .stickers import detect_image_extension
 
 logger = logging.getLogger(__name__)
@@ -493,6 +494,7 @@ class ImageGenClient:
         outbox_dir: Path = Path("./data/outbox"),
         cf_aig_token: str = "",
         http_client: httpx.AsyncClient | None = None,
+        temp_manager: TempMediaManager | None = None,
     ) -> None:
         self._provider = str(provider or "").strip().lower()
         self._api_key = str(api_key or "").strip()
@@ -506,6 +508,15 @@ class ImageGenClient:
         self._cf_aig_token = str(cf_aig_token or "").strip()
         self._external_client = http_client
         self._owned_client: httpx.AsyncClient | None = None
+        self._temp_manager = (
+            temp_manager
+            if temp_manager is not None
+            else TempMediaManager(self._outbox_dir)
+        )
+
+    @property
+    def temp_manager(self) -> TempMediaManager:
+        return self._temp_manager
 
     def clean_prompt(self, raw: str) -> str:
         text = str(raw or "")
@@ -714,17 +725,37 @@ class ImageGenClient:
 
     def _persist_image_atomic(self, img_bytes: bytes, ext: str) -> Path:
         tmp_path: Path | None = None
+        final_path: Path | None = None
+        manager = self._temp_manager
+        tmp_leased = False
+        final_leased = False
         try:
             outbox = self._outbox_dir.resolve()
             outbox.mkdir(parents=True, exist_ok=True)
             final_path = outbox / f"draw-{uuid.uuid4().hex}{ext}"
             tmp_path = outbox / f".{final_path.name}.tmp"
+            manager.acquire(tmp_path)
+            tmp_leased = True
             tmp_path.write_bytes(img_bytes)
+            manager.acquire(final_path)
+            final_leased = True
             os.replace(tmp_path, final_path)
         except OSError:
+            if tmp_leased and tmp_path is not None:
+                manager.release(tmp_path)
+                tmp_leased = False
+            if final_leased and final_path is not None:
+                manager.release(final_path)
+                final_leased = False
             if tmp_path is not None:
                 self.cleanup_file(tmp_path)
             raise ImageGenError("Failed to write generated image.") from None
+        finally:
+            if tmp_leased and tmp_path is not None:
+                manager.release(tmp_path)
+            if final_leased and final_path is not None:
+                manager.release(final_path)
+        assert final_path is not None
         return final_path
 
     def cleanup_file(self, path: Path) -> None:

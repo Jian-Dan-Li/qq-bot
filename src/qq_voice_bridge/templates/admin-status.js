@@ -575,6 +575,10 @@ function renderStatus(data, syncForms) {
     ...(data.allowed_private_qq || []).map(id => "private:" + id),
     ...(data.allowed_group_ids || []).map(id => "group:" + id),
   ], syncForms);
+  if (authenticated && syncForms) {
+    refreshVoiceMediaStatus();
+    refreshMemoryBackups();
+  }
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
@@ -658,7 +662,6 @@ document.getElementById("demoSendBtn").addEventListener("click", () => {
 window.addEventListener("pagehide", () => {
   clearTimeout(railClickTimer);
   railClickTimer = null;
-  clearAudio();
   statusRequest?.abort();
   clearStickerPreviews();
 });

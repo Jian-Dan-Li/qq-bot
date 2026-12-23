@@ -17,6 +17,7 @@ from ._rich_message import FORWARD_UNAVAILABLE
 from .agy_client import AgyCliClient, _persona_hash
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
+    VoiceSynthesisFailure,
     BUSY_NOTICE_COOLDOWN_SEC, MAX_BUSY_NOTICES, TEXT_BUSY_MESSAGE, DeliveryTimeout,
     WorkerDelivery, _mode_sends_text,
 )
@@ -46,8 +47,9 @@ from .models import ChatMessage, ChatType, CommandTask, ImageAttachment, ReplyMo
 from .onebot_client import OneBotSendError, OneBotTransport, OneBotUncertainSendError
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
+from ._voice_policy import VoiceDeliveryHistory
 from .tts_client import (
-    SilentAudioError, TTSClientProtocol, generation_deadline, infer_voice_emotion, remaining_generation_time,
+    TTSClientProtocol, generation_deadline, infer_voice_emotion, remaining_generation_time,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,6 +110,7 @@ class BridgeWorker(WorkerDelivery):
         self._llm = llm_client
         self._llm_runtime = llm_runtime
         self._tts = tts_client
+        self._voice_history = VoiceDeliveryHistory()
         self._transport = transport
         self.daily_digest = DailyDigest(self)
         self._memory = memory or ConversationMemoryStore(
@@ -546,7 +549,7 @@ class BridgeWorker(WorkerDelivery):
             await self.daily_digest.process(task)
             return
         start_ts = time.monotonic()
-        budget = max(self._config.llm_timeout_sec, self._config.tts_timeout_sec)
+        budget = max(self._config.llm_timeout_sec, self._settings.get_voice_policy(self._config)["timeout_sec"])
         if self._config.agy_enabled and self._agy is not None:
             budget = max(budget, self._config.agy_timeout_sec + self._config.llm_timeout_sec)
         token = generation_deadline.set(start_ts + budget)
@@ -711,8 +714,16 @@ class BridgeWorker(WorkerDelivery):
             )
             return
 
+        voice_policy = self._settings.get_voice_policy(self._config)
+        automatic_voice = mode == "text_mostly" and task.command != "say" and not task.wants_voice
+        if send_voice and automatic_voice and voice_policy["smart_strategy_enabled"]:
+            rule = voice_policy["group" if task.chat_type == "group" else "private"]
+            if skip := _worker_reply.automatic_voice_skip_reason(self, task, reply, rule):
+                send_voice, voice_reason = False, skip
+
         delivered_any = False
         delivered_text = ""
+        voice_ok = False
         sticker_only_turn = bool(
             send_text and not send_voice and not reply.text and reply.chosen_sticker
         )
@@ -762,11 +773,13 @@ class BridgeWorker(WorkerDelivery):
                 if voice_ok and not delivered_any:
                     self._record_reply(task)
                     delivered_any = True
-            except SilentAudioError:
-                if not send_text:
+            except VoiceSynthesisFailure as exc:
+                if not send_text and voice_policy["fallback_to_text"]:
                     delivered_any = await self._deliver_text(
                         task, reply.text, mode, mode_version, start_ts,
-                        stage="send_text", extra_detail="silent_tts_fallback",
+                        stage="send_text", extra_detail=(
+                            "silent_tts_fallback" if str(exc) == "silent_audio" else "tts_fallback"
+                        ),
                     )
         elif sticker_only_turn and reply.chosen_sticker:
             sticker_ok = await self._maybe_deliver_sticker(
@@ -802,6 +815,9 @@ class BridgeWorker(WorkerDelivery):
                 mode_version,
                 start_ts,
             )
+
+        if delivered_any:
+            self._voice_history.record((task.account_id, task.chat_key), voice=voice_ok, now=self._delivery_clock())
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
         if delivered_any and reply.memory_user_text:

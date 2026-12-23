@@ -23,6 +23,7 @@ from ._diagnostics import run_diagnostics
 from ._group_policy import is_group_id
 from ._llm_runtime import LLMRuntime
 from ._health_stats import HealthStats
+from ._media_temp import TempMediaManager
 from .config import BridgeConfig, normalize_admin_hostname
 from .models import SessionState
 from .onebot_client import OneBotTransport
@@ -49,6 +50,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-memory.js": ("text/javascript", "admin-memory.js"),
     "/assets/admin-stickers.js": ("text/javascript", "admin-stickers.js"),
     "/assets/admin-llm.js": ("text/javascript", "admin-llm.js"),
+    "/assets/admin-voice.js": ("text/javascript", "admin-voice.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
@@ -154,6 +156,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         health_stats: HealthStats | None = None,
         sticker_store: StickerStore | None = None,
         tts_client: PreviewTTSClient | None = None,
+        temp_media: TempMediaManager | None = None,
         demo_simulate: DemoSimulateCallback | None = None,
         demo_messages: DemoMessagesCallback | None = None,
         llm_runtime: LLMRuntime | None = None,
@@ -166,6 +169,9 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         self._config = config
         self._health_stats = health_stats if health_stats is not None else HealthStats()
         self._tts = tts_client
+        self._temp_media = (
+            temp_media if temp_media is not None else getattr(tts_client, "temp_manager", None)
+        )
         self._preview_lock = asyncio.Lock()
         self._preview_next = 0.0
         self._diagnostic_lock = asyncio.Lock()
@@ -216,10 +222,15 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         app.router.add_post("/api/persona-presets", self._handle_persona_presets)
         app.router.add_post("/api/tts/tuning", self._handle_tts_tuning)
         app.router.add_post("/api/tts/preview", self._handle_tts_preview)
+        app.router.add_get("/api/voice-media/status", self._handle_voice_media_status)
+        app.router.add_post("/api/voice-media/policy", self._handle_voice_media_policy)
+        app.router.add_post("/api/voice-media/actions", self._handle_voice_media_actions)
         app.router.add_get("/api/memory/session", self._handle_memory_session)
         app.router.add_post("/api/memory/delete-item", self._handle_delete_item)
         app.router.add_post("/api/memory/clear", self._handle_clear_memory)
         app.router.add_get("/api/long-memory", self._handle_list_long_memory)
+        app.router.add_get("/api/long-memory/backups", self._handle_list_memory_backups)
+        app.router.add_post("/api/long-memory/backup-policy", self._handle_memory_backup_policy)
         app.router.add_post("/api/long-memory/add", self._handle_add_long_memory)
         for action in ("update", "pin", "archive", "restore", "resolve-conflict", "merge-duplicate", "delete"):
             app.router.add_post(f"/api/long-memory/{action}", self._handle_mutate_long_memory)

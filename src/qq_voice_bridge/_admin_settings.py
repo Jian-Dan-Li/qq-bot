@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import time
 import re
 import sqlite3
@@ -12,15 +14,47 @@ from aiohttp import web
 from ._group_policy import is_group_id
 from ._llm_budget import BudgetLedger
 from ._llm_router import ModelRouter
+from ._media_temp import validate_temp_policy
 from ._memory_intelligence import MEMORY_KINDS, MEMORY_STATUSES
+from ._voice_policy import validate_voice_policy
 from .long_memory import FactRevisionConflictError, VALID_FACT_CATEGORIES
 from .settings import (
     VALID_MODES, VALID_VOICE_LANGUAGES, AccountMismatchError, LLMPolicyConflictError, validate_llm_model,
 )
 
+logger = logging.getLogger(__name__)
+
 _VALID_CHAT_KEY_RE = re.compile(r"^(?:private|group):[0-9]{1,20}$", re.ASCII)
 _MAX_JSON_BYTES = 64 * 1024
 _MAX_PERSONA_BYTES = 32 * 1024
+
+_TTS_UNAVAILABLE_METRICS: dict[str, Any] = {
+    "status": "unavailable",
+    "service_status": "unavailable",
+    "total": 0,
+    "success": 0,
+    "failure": 0,
+    "degraded": 0,
+    "success_rate": 0.0,
+    "avg_latency_ms": 0.0,
+    "in_flight": 0,
+    "queued": 0,
+    "circuit_state": "closed",
+    "remaining_cooldown_sec": 0.0,
+    "failure_reasons": {},
+}
+_TEMP_UNAVAILABLE_SNAPSHOT: dict[str, Any] = {
+    "file_count": 0,
+    "total_bytes": 0,
+    "active_leases": 0,
+    "max_bytes": 0,
+    "ttl_sec": 0,
+    "cleaned_total": 0,
+    "quota_evicted_total": 0,
+    "orphan_cleaned_total": 0,
+    "last_cleanup_at": None,
+}
+_VOICE_MEDIA_ACTIONS = frozenset({"reset_circuit", "check_health", "warmup", "cleanup_temp"})
 
 
 def _is_valid_chat_key(value: object) -> bool:
@@ -241,6 +275,156 @@ class SettingsHandlers:
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(self._media_status())
+
+    @staticmethod
+    def _voice_snapshot(source: Any, method: str, defaults: dict[str, Any]) -> dict[str, Any]:
+        getter = getattr(source, method, None)
+        result = defaults.copy()
+        if not callable(getter):
+            return result
+        try:
+            snapshot = getter()
+        except Exception as exc:
+            logger.warning("Voice dashboard %s failed (%s).", method, type(exc).__name__)
+            return result
+        if not isinstance(snapshot, dict):
+            return result
+
+        # Only public counters and short machine labels may cross the admin boundary.
+        def valid_label(value: Any) -> bool:
+            return isinstance(value, str) and bool(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}", value))
+
+        for key, default in defaults.items():
+            value = snapshot.get(key)
+            if isinstance(default, str):
+                if valid_label(value):
+                    result[key] = value
+            elif key == "failure_reasons":
+                if isinstance(value, dict):
+                    result[key] = {
+                        reason: count for reason, count in value.items()
+                        if valid_label(reason) and type(count) is int and count >= 0
+                    }
+            elif type(value) is int or (type(value) is float and math.isfinite(value)):
+                if value >= 0:
+                    result[key] = value
+        if "status" in defaults and not valid_label(snapshot.get("service_status")):
+            result["service_status"] = result["status"]
+        return result
+
+    async def _voice_media_status(self) -> dict[str, Any]:
+        # The temp manager scans disk under its lock. Keep that work off the event loop.
+        temp_files = await asyncio.to_thread(
+            self._voice_snapshot, self._temp_media, "snapshot", _TEMP_UNAVAILABLE_SNAPSHOT,
+        )
+        return {
+            "tts": self._voice_snapshot(self._tts, "metrics_snapshot", _TTS_UNAVAILABLE_METRICS),
+            "temp_files": temp_files,
+            "voice_policy": self._settings.get_voice_policy(self._config),
+            "temp_policy": self._settings.get_temp_policy(self._config),
+        }
+
+    async def _handle_voice_media_status(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        return web.json_response(await self._voice_media_status())
+
+    async def _handle_voice_media_policy(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        body = await self._read_json_object(request, max_bytes=4096)
+        if not body or body.keys() - {"voice_policy", "temp_policy"}:
+            return web.json_response({"error": "请提交有效的语音或临时文件策略。"}, status=400)
+        patches: dict[str, dict[str, Any]] = {}
+        try:
+            if "voice_policy" in body:
+                patches["voice_policy"] = validate_voice_policy(body["voice_policy"])
+            if "temp_policy" in body:
+                patches["temp_policy"] = validate_temp_policy(body["temp_policy"])
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OverflowError, RecursionError):
+            return web.json_response({"error": "策略参数无效。"}, status=400)
+        try:
+            if "voice_policy" in patches:
+                await asyncio.to_thread(self._settings.set_voice_policy, patches["voice_policy"])
+            if "temp_policy" in patches:
+                await asyncio.to_thread(self._settings.set_temp_policy, patches["temp_policy"])
+        except ValueError:
+            return web.json_response({"error": "策略参数无效。"}, status=400)
+        except OSError:
+            return web.json_response({"error": "暂时无法保存语音与临时文件策略。"}, status=503)
+        return web.json_response({
+            "voice_policy": self._settings.get_voice_policy(self._config),
+            "temp_policy": self._settings.get_temp_policy(self._config),
+        })
+
+    async def _handle_voice_media_actions(self, request: web.Request) -> web.Response:
+        if (auth_error := self._check_auth(request)) is not None:
+            return auth_error
+        body = await self._read_json_object(request, max_bytes=1024)
+        action = body.get("action")
+        if body.keys() != {"action"} or not isinstance(action, str) or action not in _VOICE_MEDIA_ACTIONS:
+            return web.json_response({"error": "请指定有效的语音服务操作。"}, status=400)
+        tts = getattr(self, "_tts", None)
+        temp_media = getattr(self, "_temp_media", None)
+        extra: dict[str, Any] = {}
+        if action == "reset_circuit":
+            reset = getattr(tts, "reset_circuit", None)
+            if not callable(reset):
+                return web.json_response({"error": "尚未接入 TTS 服务。"}, status=503)
+            try:
+                reset()
+            except Exception as exc:
+                logger.warning("TTS circuit reset failed (%s).", type(exc).__name__)
+                return web.json_response({"error": "语音服务操作失败，请稍后重试。"}, status=503)
+            ok = True
+            detail = "已解除 TTS 熔断状态。"
+        elif action == "check_health":
+            if self._demo_simulate is not None:
+                return web.json_response({"error": "演示模式下无法检查语音服务健康状态。"}, status=503)
+            check = getattr(tts, "check_health", None)
+            if not callable(check):
+                return web.json_response({"error": "尚未接入 TTS 服务。"}, status=503)
+            try:
+                ok = bool(await check())
+            except Exception as exc:
+                logger.warning("TTS health check failed (%s).", type(exc).__name__)
+                return web.json_response({"error": "语音服务健康检查失败，请稍后重试。"}, status=503)
+            detail = "语音服务健康检查通过。" if ok else "语音服务当前不可达。"
+        elif action == "warmup":
+            if self._demo_simulate is not None:
+                return web.json_response({"error": "演示模式下无法预热语音服务。"}, status=503)
+            warmup = getattr(tts, "warmup", None)
+            if not callable(warmup):
+                return web.json_response({"error": "尚未接入 TTS 服务。"}, status=503)
+            try:
+                ok = bool(await warmup(force=True))
+            except Exception as exc:
+                logger.warning("TTS warmup failed (%s).", type(exc).__name__)
+                return web.json_response({"error": "语音服务预热失败，请稍后重试。"}, status=503)
+            detail = "语音服务预热完成。" if ok else "语音服务预热未通过，请检查 TTS 服务。"
+        else:
+            cleanup = getattr(temp_media, "cleanup", None)
+            if not callable(cleanup):
+                return web.json_response({"error": "尚未接入临时文件管理。"}, status=503)
+            try:
+                removed = await asyncio.to_thread(cleanup)
+            except Exception as exc:
+                logger.warning("Temp media cleanup failed (%s).", type(exc).__name__)
+                return web.json_response({"error": "清理临时文件失败，请稍后重试。"}, status=503)
+            if type(removed) is not int or removed < 0:
+                removed = 0
+            ok = True
+            detail = f"已清理 {removed} 个临时文件。"
+            extra["removed"] = removed
+        return web.json_response({
+            "action": action,
+            "ok": ok,
+            "detail": detail,
+            "status": await self._voice_media_status(),
+            **extra,
+        })
 
     async def _handle_group_policy(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
@@ -499,6 +683,35 @@ class SettingsHandlers:
             "counts": page["counts"],
             "telemetry": store.telemetry_snapshot(account_id=session.account_id) if store is not None else {},
         })
+
+    async def _handle_list_memory_backups(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        store = self._worker.long_memory
+        backups = await asyncio.to_thread(store.list_backups) if store is not None else []
+        return web.json_response({
+            "backups": backups,
+            "policy": self._settings.get_memory_backup_policy(self._config),
+            "safety_note": (
+                "代码版本回滚只切换程序版本。用户数据恢复会替换记忆数据库，并重新应用同目录保留的隐私删除记录。"
+            ),
+        })
+
+    async def _handle_memory_backup_policy(self, request: web.Request) -> web.Response:
+        auth_err = self._check_auth(request)
+        if auth_err is not None:
+            return auth_err
+        body = await self._read_json_object(request, max_bytes=1024)
+        if body.keys() != {"keep_count", "max_age_days"}:
+            return web.json_response({"error": "请提交 keep_count 和 max_age_days。"}, status=400)
+        try:
+            policy = await asyncio.to_thread(self._settings.set_memory_backup_policy, **body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except OSError:
+            return web.json_response({"error": "暂时无法保存备份保留策略。"}, status=503)
+        return web.json_response({"policy": policy})
 
     async def _handle_add_long_memory(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)

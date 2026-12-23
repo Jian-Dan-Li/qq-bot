@@ -102,6 +102,7 @@ function updateMemoryButtons() {
     button.disabled = !authenticated || Boolean(memoryRequest);
   }
   if (typeof updateLongMemoryControls === "function") updateLongMemoryControls();
+  if (typeof updateMemoryBackupControls === "function") updateMemoryBackupControls();
 }
 
 async function clearMemory(scope, target) {
@@ -529,3 +530,196 @@ lmAdd.addEventListener("click", () => {
     pinned, retention: pinned ? "permanent" : "normal",
   });
 });
+
+const memoryBackupDetails = document.getElementById("memoryBackupDetails");
+const memoryBackupRows = document.getElementById("memoryBackupRows");
+const memoryBackupPolicyForm = document.getElementById("memoryBackupPolicyForm");
+const memoryBackupKeepCount = document.getElementById("memoryBackupKeepCount");
+const memoryBackupMaxAgeDays = document.getElementById("memoryBackupMaxAgeDays");
+const saveMemoryBackupPolicyBtn = document.getElementById("saveMemoryBackupPolicyBtn");
+const refreshMemoryBackupsBtn = document.getElementById("refreshMemoryBackupsBtn");
+const memoryBackupSafetyNote = document.getElementById("memoryBackupSafetyNote");
+const memoryBackupMsg = document.getElementById("memoryBackupMsg");
+const MEMORY_BACKUP_DEFAULT_NOTE = "代码版本回滚只切换程序版本。用户数据恢复会替换记忆数据库，并重新应用同目录保留的隐私删除记录。";
+let memoryBackupRequest = null;
+let memoryBackupBusy = false;
+let memoryBackupLoaded = false;
+
+function formatMemoryBackupTime(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "—";
+  return raw.replace("T", " ").replace(/\.\d+/, "").replace(/Z$/, " UTC");
+}
+
+function formatMemoryBackupSize(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
+  if (bytes < 1024) return Math.round(bytes) + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MiB";
+  return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GiB";
+}
+
+function updateMemoryBackupControls() {
+  const disabled = !authenticated || memoryBackupBusy;
+  refreshMemoryBackupsBtn.disabled = disabled;
+  const policyDisabled = disabled || !memoryBackupLoaded;
+  memoryBackupKeepCount.disabled = policyDisabled;
+  memoryBackupMaxAgeDays.disabled = policyDisabled;
+  saveMemoryBackupPolicyBtn.disabled = policyDisabled;
+}
+
+function renderMemoryBackups(data) {
+  const payload = data && typeof data === "object" ? data : {};
+  const backups = Array.isArray(payload.backups) ? payload.backups : [];
+  const rows = backups.map(backup => {
+    const verified = Boolean(backup && backup.verified);
+    const status = element("span", verified ? "badge badge-ok" : "badge badge-warn", verified ? "已校验" : "未校验");
+    return tableRow([
+      element("span", "memory-backup-name", String(backup?.name ?? "—")),
+      formatMemoryBackupTime(backup?.created_at),
+      formatMemoryBackupSize(backup?.size_bytes),
+      status,
+    ]);
+  });
+  memoryBackupRows.replaceChildren(...(rows.length ? rows : [emptyRow(4, "暂无备份记录")]));
+  const policy = payload.policy && typeof payload.policy === "object" ? payload.policy : {};
+  if (policy.keep_count !== undefined && policy.keep_count !== null) {
+    memoryBackupKeepCount.value = String(policy.keep_count);
+  }
+  if (policy.max_age_days !== undefined && policy.max_age_days !== null) {
+    memoryBackupMaxAgeDays.value = String(policy.max_age_days);
+  }
+  memoryBackupSafetyNote.textContent = payload.safety_note || MEMORY_BACKUP_DEFAULT_NOTE;
+  memoryBackupLoaded = true;
+  updateMemoryBackupControls();
+}
+
+function clearMemoryBackupUI() {
+  memoryBackupDetails.open = false;
+  memoryBackupRequest?.abort();
+  memoryBackupRequest = null;
+  memoryBackupBusy = false;
+  memoryBackupLoaded = false;
+  memoryBackupRows.replaceChildren(emptyRow(4, "暂无备份记录"));
+  memoryBackupKeepCount.value = "";
+  memoryBackupMaxAgeDays.value = "";
+  memoryBackupSafetyNote.textContent = MEMORY_BACKUP_DEFAULT_NOTE;
+  memoryBackupMsg.className = "msg";
+  memoryBackupMsg.textContent = "";
+  updateMemoryBackupControls();
+}
+
+async function refreshMemoryBackups({ notify = false } = {}) {
+  if (!authenticated || memoryBackupBusy) return;
+  const generation = authGeneration;
+  const controller = new AbortController();
+  memoryBackupRequest = controller;
+  memoryBackupBusy = true;
+  updateMemoryBackupControls();
+  if (notify) {
+    memoryBackupMsg.className = "msg";
+    memoryBackupMsg.textContent = "正在读取备份列表…";
+  }
+  const current = () => generation === authGeneration
+    && memoryBackupRequest === controller && !controller.signal.aborted;
+  try {
+    const res = await adminFetch("/api/long-memory/backups", { signal: controller.signal });
+    if (!current()) return;
+    if (res.status === 401 || res.status === 403) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!current()) return;
+    renderMemoryBackups(data);
+    if (notify) {
+      memoryBackupMsg.className = "msg ok";
+      memoryBackupMsg.textContent = "备份列表已刷新。";
+    }
+  } catch (error) {
+    if (!current() || error.name === "AbortError") return;
+    memoryBackupMsg.className = "msg err";
+    memoryBackupMsg.textContent = "暂时无法读取备份列表，请稍后重试。";
+  } finally {
+    if (memoryBackupRequest === controller) memoryBackupRequest = null;
+    if (generation === authGeneration) {
+      memoryBackupBusy = false;
+      updateMemoryBackupControls();
+    }
+  }
+}
+
+function readMemoryBackupInteger(input, label, min, max) {
+  if (input.validity?.valid === false) {
+    input.reportValidity?.();
+    throw new Error(`${label}设置无效。`);
+  }
+  const raw = String(input.value ?? "").trim();
+  if (!/^\d+$/.test(raw)) throw new Error(`${label}需为非负整数。`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${label}需在 ${min} 到 ${max} 之间。`);
+  }
+  return value;
+}
+
+async function saveMemoryBackupPolicy(event) {
+  event?.preventDefault?.();
+  if (!authenticated || memoryBackupBusy || !memoryBackupLoaded) return;
+  let payload;
+  try {
+    payload = {
+      keep_count: readMemoryBackupInteger(memoryBackupKeepCount, "保留份数", 1, 20),
+      max_age_days: readMemoryBackupInteger(memoryBackupMaxAgeDays, "最长保留天数", 0, 3650),
+    };
+  } catch (error) {
+    memoryBackupMsg.className = "msg err";
+    memoryBackupMsg.textContent = error.message;
+    return;
+  }
+  const generation = authGeneration;
+  const controller = new AbortController();
+  memoryBackupRequest = controller;
+  memoryBackupBusy = true;
+  updateMemoryBackupControls();
+  memoryBackupMsg.className = "msg";
+  memoryBackupMsg.textContent = "正在保存备份保留策略…";
+  const current = () => generation === authGeneration
+    && memoryBackupRequest === controller && !controller.signal.aborted;
+  try {
+    const res = await adminFetch("/api/long-memory/backup-policy", {
+      method: "POST",
+      signal: controller.signal,
+      body: JSON.stringify(payload),
+    });
+    if (!current()) return;
+    const body = await res.json();
+    if (!current()) return;
+    if (!res.ok) {
+      memoryBackupMsg.className = "msg err";
+      memoryBackupMsg.textContent = `保存失败：${body.error || "请稍后重试。"}`;
+      return;
+    }
+    const policy = body.policy && typeof body.policy === "object" ? body.policy : payload;
+    memoryBackupKeepCount.value = String(policy.keep_count ?? payload.keep_count);
+    memoryBackupMaxAgeDays.value = String(policy.max_age_days ?? payload.max_age_days);
+    memoryBackupMsg.className = "msg ok";
+    memoryBackupMsg.textContent = "备份保留策略已保存。";
+  } catch (error) {
+    if (!current() || error.name === "AbortError") return;
+    memoryBackupMsg.className = "msg err";
+    memoryBackupMsg.textContent = "保存失败，请重试。";
+  } finally {
+    if (memoryBackupRequest === controller) memoryBackupRequest = null;
+    if (generation === authGeneration) {
+      memoryBackupBusy = false;
+      updateMemoryBackupControls();
+    }
+  }
+}
+
+memoryBackupPolicyForm.addEventListener("submit", saveMemoryBackupPolicy);
+refreshMemoryBackupsBtn.addEventListener("click", () => refreshMemoryBackups({ notify: true }));
+memoryBackupDetails.addEventListener("toggle", () => {
+  if (memoryBackupDetails.open && authenticated && !memoryBackupLoaded && !memoryBackupBusy) refreshMemoryBackups();
+});
+updateMemoryBackupControls();
