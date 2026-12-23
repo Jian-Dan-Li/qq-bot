@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 import aiohttp
 
+from ._trace import classify_error
 from .config import BridgeConfig, validate_onebot_ws_url
 from ._rich_message import MAX_FORWARD_NODES_VISITED, sanitize_forward_id
 from .handlers import _event_chat_key
@@ -61,10 +63,12 @@ class OneBotWSClient:
         on_session_change: SessionCallback | None = None,
         *,
         max_event_tasks: int = 64,
+        on_health_event: Callable[[str, str, str], None] | None = None,
     ) -> None:
         if max_event_tasks < 1:
             raise ValueError("max_event_tasks must be positive")
         self._config = config
+        self._on_health_event = on_health_event
         self._on_event = on_event
         self._on_session_change = on_session_change
         self._session: aiohttp.ClientSession | None = None
@@ -139,10 +143,23 @@ class OneBotWSClient:
     async def _set_state(self, new_state: SessionState) -> None:
         old_state = self._state
         self._state = new_state
+        if new_state.connected and new_state != old_state:
+            if new_state.authorized:
+                self._health("healthy")
+            else:
+                self._health("fault", "auth_failed")
         if self._on_session_change is not None and old_state != new_state:
             await self._on_session_change(old_state, new_state)
 
+    def _health(self, status: str, error: str = "") -> None:
+        if self._on_health_event is not None:
+            try:
+                self._on_health_event("onebot", status, error)
+            except Exception:
+                logger.warning("OneBot health callback failed.")
+
     async def _run_loop(self) -> None:
+        attempts = 0
         while not self._stop_event.is_set():
             reason = "disconnected"
             try:
@@ -150,9 +167,13 @@ class OneBotWSClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._health("fault", classify_error(exc))
                 logger.warning("OneBot WebSocket error: %s", type(exc).__name__)
                 reason = f"connection_error: {type(exc).__name__}"
             finally:
+                if self.session_state.connected:
+                    attempts = 0
+                    self._health("degraded", "network")
                 self._fail_all_pending(
                     OneBotUncertainSendError("WebSocket disconnected before action receipt.")
                 )
@@ -170,7 +191,11 @@ class OneBotWSClient:
                     await self._cancel_event_tasks()
 
             if not self._stop_event.is_set():
-                await asyncio.sleep(self._config.onebot_reconnect_delay_sec)
+                self._health("recovering")
+                base = self._config.onebot_reconnect_delay_sec
+                delay = min(60.0, base * 2 ** min(attempts, 10))
+                attempts += 1
+                await asyncio.sleep(delay * random.uniform(0.8, 1.0))
 
     async def _connect_once(self) -> None:
         assert self._session is not None
@@ -216,9 +241,9 @@ class OneBotWSClient:
                     )
                 )
                 if authorized:
-                    logger.info("OneBot connected: account=%s (%s)", account_id, nickname)
+                    logger.info("OneBot connected and authorized.")
                 else:
-                    logger.warning("OneBot auto-reply disabled: %s", reason)
+                    logger.warning("OneBot auto-reply disabled: account mismatch.")
 
                 await reader_task
             finally:

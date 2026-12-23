@@ -28,7 +28,8 @@ function renderMemoryRows(mems) {
         clearMemory({ account_id: m.account_id, chat_key: m.chat_key }, target);
       }
     }));
-    memoryRows.push(tableRow([session, actions, m.last_timestamp, m.last_preview]));
+    memoryRows.push(tableRow([session, actions, m.last_timestamp, m.last_preview],
+      ["会话 / 账号", "对话记忆", "最后活跃", "最近预览"]));
     if (open) {
       const detailRow = tableRow([expandedMemory.panel]);
       detailRow.firstChild.colSpan = 4;
@@ -582,7 +583,7 @@ function renderMemoryBackups(data) {
       status,
     ]);
     const labels = ["备份名", "时间", "大小", "校验状态"];
-    row.children?.forEach?.((cell, idx) => cell.setAttribute?.("data-label", labels[idx] || ""));
+    Array.from(row.children || []).forEach((cell, idx) => cell.setAttribute?.("data-label", labels[idx] || ""));
     return row;
   });
   memoryBackupRows.replaceChildren(...(rows.length ? rows : [emptyRow(4, "暂无备份记录")]));

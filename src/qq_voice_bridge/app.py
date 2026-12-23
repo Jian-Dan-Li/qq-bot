@@ -5,6 +5,7 @@ import inspect
 import logging
 import secrets
 import tempfile
+import time
 import uuid
 import weakref
 from collections import deque
@@ -13,6 +14,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ._backup_manager import BackupManager
+from ._config_history import ConfigHistoryStore
+from ._runtime_ops import RuntimeOpsMonitor
+from ._trace import RequestTracer
+from ._proactive import ProactiveStateStore
 from ._diagnostics import run_config_self_check
 from ._group_understanding import GroupContextTracker
 from ._llm_context import ContextInput
@@ -179,6 +185,9 @@ class BridgeApplication:
                 long_memory_file=demo_root / "long_memory.db",
                 llm_budget_file=Path(":memory:"),
                 scheduler_db_file=demo_root / "scheduler.db",
+                proactive_state_db_file=demo_root / "proactive_state.db",
+                backups_dir=demo_root / "backups",
+                config_history_file=demo_root / "config_history.json",
                 agy_enabled=False,
                 agy_sandbox_dir=demo_root / "agy-sandbox",
                 stickers_dir=demo_root / "stickers",
@@ -188,10 +197,12 @@ class BridgeApplication:
                 demo_overrides["temp_cleanup_interval_sec"] = 3600
             config = replace(config, **demo_overrides)
 
-        if config.llm_budget_file == Path("data/llm_budget.db"):
-            config = replace(config, llm_budget_file=config.settings_file.parent / "llm_budget.db")
-        if config.scheduler_db_file == Path("data/scheduler.db"):
-            config = replace(config, scheduler_db_file=config.settings_file.parent / "scheduler.db")
+        defaults = BridgeConfig()
+        for key in ("llm_budget_file", "scheduler_db_file", "proactive_state_db_file",
+                    "backups_dir", "config_history_file"):
+            path = getattr(config, key)
+            if path == getattr(defaults, key):
+                config = replace(config, **{key: config.settings_file.parent / path.name})
         self._config = config
         self._settings = AccountSettingsStore(
             config.settings_file,
@@ -203,8 +214,27 @@ class BridgeApplication:
             default_sticker_prob=config.sticker_prob,
             default_multi_bubble_enabled=config.multi_bubble_enabled,
         )
+        self._ops_monitor = RuntimeOpsMonitor()
+        self._tracer = RequestTracer(timer=time.perf_counter)
+        self._config_history = ConfigHistoryStore(config.config_history_file)
+        self._backup_manager = BackupManager(
+            config.settings_file.parent, backup_dir=config.backups_dir,
+            policy=self._settings.get_backup_policy(),
+            proactive_tables=("proactive_opt_outs", "proactive_history", "proactive_send_log",
+                              "proactive_llm_usage", "proactive_dedup"),
+            sources={
+                "account_modes.json": config.settings_file, "memory.json": config.memory_file,
+                "long_memory.db": config.long_memory_file, "llm_budget.db": config.llm_budget_file,
+                "scheduler.db": config.scheduler_db_file, "proactive_state.db": config.proactive_state_db_file,
+            },
+        )
+        self._last_backup = None
+        self._proactive_state = ProactiveStateStore(config.proactive_state_db_file)
+        if self._demo_dir is not None:
+            self._demo_dir._resources.callback(self._proactive_state.close)
         self._proactive = ProactiveEngine(
             self._settings.get_proactive_policy(), policy_source=self._settings.get_proactive_policy,
+            state_store=self._proactive_state,
         )
         self._scheduler_store = ScheduledTaskStore(config.scheduler_db_file)
         if self._demo_dir is not None:
@@ -260,6 +290,7 @@ class BridgeApplication:
                 config=config,
                 on_event=self._dispatch_event,
                 on_session_change=self._dispatch_session_change,
+                on_health_event=self._on_health_event,
             )
             transport = self._ws_client
 
@@ -275,6 +306,7 @@ class BridgeApplication:
             temp_manager=self._temp_media,
         )
         self._worker = BridgeWorker(
+            ops_monitor=self._ops_monitor, tracer=self._tracer,
             image_gen_client=self._image_gen,
             image_gen_quota=ImageGenQuotaGuard(
                 state_path=config.settings_file.parent / "image_gen_quota.json"
@@ -295,12 +327,12 @@ class BridgeApplication:
         )
         self._digest = self._worker.daily_digest
         self._digest.demo_mode = demo_mode
-        self._digest_task: asyncio.Task[None] | None = None
-        self._budget_maintenance_task: asyncio.Task[None] | None = None
         self._tts_warmup_task: asyncio.Task[bool] | None = None
         self._handler_account_id = transport.session_state.account_id
         self._install_handler()
         self._admin = AdminServer(
+            ops_monitor=self._ops_monitor, tracer=self._tracer,
+            backup_manager=self._backup_manager, config_history=self._config_history,
             config=config,
             settings=self._settings,
             transport=transport,
@@ -315,7 +347,26 @@ class BridgeApplication:
             demo_simulate=self._simulate_demo_message if demo_mode else None,
             demo_messages=self._demo_transport.recent_sent if self._demo_transport else None,
         )
-        self._cleanup_task: asyncio.Task[None] | None = None
+
+    @property
+    def _cleanup_task(self):
+        return self._ops_monitor.tasks.task_for("outbox-cleanup")
+
+    @property
+    def _digest_task(self):
+        return self._ops_monitor.tasks.task_for("daily-digest")
+
+    @property
+    def _budget_maintenance_task(self):
+        return self._ops_monitor.tasks.task_for("llm-budget-maintenance")
+
+    def _on_health_event(self, service, status, error):
+        if error:
+            self._ops_monitor.record_error(service, error)
+        else:
+            if status == "healthy":
+                self._ops_monitor.circuits[service].allow_request()
+            self._ops_monitor.report_service_state(service, status)
 
     async def _proactive_status(self, scope: TaskScope) -> bool:
         return self._proactive.evaluate(ProactiveRequest(
@@ -324,14 +375,14 @@ class BridgeApplication:
         )).allowed
 
     async def _proactive_opt_out(self, scope: TaskScope) -> bool:
-        self._proactive.record_user_activity(scope.account_id, scope.creator_id, "退订主动消息")
-        return True
+        return self._proactive.opt_out_user(scope.account_id, scope.creator_id, source="user")
 
     async def _self_check(self, scope: TaskScope) -> dict:
         return await asyncio.to_thread(
             run_config_self_check, self._config, self._settings, long_memory=self._long_memory,
             scheduler=self._scheduler, proactive=self._settings.get_proactive_policy(),
             llm_runtime=self._llm_runtime, tts_client=self._tts, temp_media=self._temp_media,
+            proactive_state=self._proactive_state, backup_manager=self._backup_manager,
         )
 
     async def _dispatch_scheduled_task(self, claim: dict) -> DispatchResult:
@@ -391,10 +442,11 @@ class BridgeApplication:
                 purpose="proactive", proactive_admit=admit, proactive_charge=charge,
             )
             try:
-                rendered = await self._llm_runtime.invoke(
-                    ctx, ContextInput(f'写一条简短、礼貌的日程消息。场景文案：{text}\n日程内容：{claim["content"]}'),
-                    timeout_sec=min(10, self._config.llm_timeout_sec),
-                )
+                with worker._stage("llm"):
+                    rendered = await self._llm_runtime.invoke(
+                        ctx, ContextInput(f'写一条简短、礼貌的日程消息。场景文案：{text}\n日程内容：{claim["content"]}'),
+                        timeout_sec=min(10, self._config.llm_timeout_sec),
+                    )
                 if rendered.strip():
                     text = rendered.strip()[:1000]
             except (LLMError, BudgetDeniedError, TimeoutError):
@@ -409,7 +461,8 @@ class BridgeApplication:
                 if not decision.allowed:
                     return DispatchResult("skipped", decision.reason, llm_used)
                 sending = True
-                receipt = await transport.send_text(chat_type, target, text)
+                with worker._stage("send"):
+                    receipt = await transport.send_text(chat_type, target, text)
                 self._proactive.record_proactive_sent(request)
                 if is_group:
                     self._handler._group_tracker.record_bot_reply(
@@ -504,7 +557,7 @@ class BridgeApplication:
                 if total_removed:
                     logger.info("Cleaned up %d expired uncertain WAV file(s).", total_removed)
             except Exception:
-                logger.exception("Error during periodic outbox cleanup.")
+                logger.warning("Error during periodic outbox cleanup.")
             await asyncio.sleep(self._temp_cleanup_interval())
 
     async def _periodic_budget_maintenance(self) -> None:
@@ -513,7 +566,10 @@ class BridgeApplication:
             try:
                 await self._llm_runtime.run_budget_maintenance()
             except Exception as exc:
+                self._ops_monitor.record_error("budget", "service_error")
                 logger.warning("LLM budget maintenance failed (%s).", type(exc).__name__)
+            else:
+                self._ops_monitor.mark_service_recovered("budget")
             maintenance = asyncio.create_task(asyncio.to_thread(self._maintain_long_memory))
             try:
                 await asyncio.shield(maintenance)
@@ -529,6 +585,40 @@ class BridgeApplication:
         self._long_memory.run_maintenance()
         self._long_memory.prune_backups(**self._settings.get_memory_backup_policy(self._config))
 
+    def _maintain_backups(self) -> None:
+        manager = self._backup_manager
+        manager.policy = policy = self._settings.get_backup_policy()
+        audit = manager.run_wal_maintenance()
+        if any(db["status"] not in ("ok", "missing") for db in audit["databases"].values()):
+            self._ops_monitor.record_error("sqlite", "database_error")
+            return
+        self._ops_monitor.mark_service_recovered("sqlite")
+        self._proactive_state.prune()
+        if not policy["enabled"]:
+            return
+        now = time.monotonic()
+        if self._last_backup is None or now - self._last_backup >= policy["interval_hours"] * 3600:
+            # backup_all prunes only after every snapshot has passed inspection.
+            results = manager.backup_all()
+            if results and all(results.values()):
+                self._last_backup = now
+                self._ops_monitor.mark_service_recovered("storage")
+            else:
+                self._ops_monitor.record_error("storage", "io_error")
+
+    async def _periodic_backup_maintenance(self) -> None:
+        while True:
+            maintenance = asyncio.create_task(asyncio.to_thread(self._maintain_backups))
+            try:
+                await asyncio.shield(maintenance)
+            except asyncio.CancelledError:
+                await asyncio.gather(maintenance, return_exceptions=True)
+                raise
+            except Exception:
+                self._ops_monitor.record_error("storage", "io_error")
+                raise
+            await asyncio.sleep(300)
+
     async def start(self) -> None:
         self._config.outbox_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -543,17 +633,15 @@ class BridgeApplication:
         elif self._ws_client is not None:
             await self._ws_client.start()
         await self._admin.start()
+        registry = self._ops_monitor.tasks
         if not self._digest.demo_mode:
-            self._scheduler.start()
+            registry.start("scheduler", self._scheduler.run, controllable=True)
             if self._settings.get_voice_policy(self._config)["warmup_enabled"]:
                 self._tts_warmup_task = asyncio.create_task(self._tts.warmup(force=False), name="tts-warmup")
-            self._digest_task = asyncio.create_task(self._digest.run(), name="daily-digest")
-            self._budget_maintenance_task = asyncio.create_task(
-                self._periodic_budget_maintenance(), name="llm-budget-maintenance",
-            )
-        self._cleanup_task = asyncio.create_task(
-            self._periodic_cleanup_loop(), name="outbox-cleanup"
-        )
+            registry.start("daily-digest", self._digest.run, controllable=True)
+            registry.start("llm-budget-maintenance", self._periodic_budget_maintenance)
+            registry.start("backup-maintenance", self._periodic_backup_maintenance, controllable=True)
+        registry.start("outbox-cleanup", self._periodic_cleanup_loop, controllable=True)
 
     async def stop(self) -> None:
         first_error: Exception | None = None
@@ -572,26 +660,12 @@ class BridgeApplication:
                     first_error = exc
 
         try:
+            await _stop_step("managed-tasks", self._ops_monitor.tasks.shutdown)
             await _stop_step("scheduler", self._scheduler.stop)
             if self._tts_warmup_task is not None:
                 warmup_task, self._tts_warmup_task = self._tts_warmup_task, None
                 warmup_task.cancel()
                 await _stop_step("tts-warmup", lambda: warmup_task)
-            if self._digest_task is not None:
-                digest_task = self._digest_task
-                self._digest_task = None
-                digest_task.cancel()
-                await _stop_step("daily-digest", lambda: digest_task)
-            if self._budget_maintenance_task is not None:
-                maintenance_task = self._budget_maintenance_task
-                self._budget_maintenance_task = None
-                maintenance_task.cancel()
-                await _stop_step("llm-budget-maintenance", lambda: maintenance_task)
-            if self._cleanup_task is not None:
-                cleanup_task = self._cleanup_task
-                self._cleanup_task = None
-                cleanup_task.cancel()
-                await _stop_step("outbox-cleanup", lambda: cleanup_task)
             await _stop_step("admin", self._admin.stop)
             if self._ws_client is not None:
                 await _stop_step("onebot-ws", self._ws_client.stop)
@@ -605,6 +679,7 @@ class BridgeApplication:
             await _stop_step("llm", self._llm.close)
             await _stop_step("tts", self._tts.close)
         finally:
+            await _stop_step("proactive-state", self._proactive_state.close)
             await _stop_step("scheduler-store", self._scheduler_store.close)
             await _stop_step("llm-ledger", self._llm_ledger.close)
             await _stop_step("image-gen", self._image_gen.close)

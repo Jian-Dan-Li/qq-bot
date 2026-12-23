@@ -63,16 +63,16 @@ def resolve_timezone(name: str) -> tzinfo:
         raise ValueError("Invalid timezone")
     if name == DEFAULT_TIMEZONE:
         return SHANGHAI
-    offset = re.fullmatch(r"(?:UTC)?([+-])([01]\d|2[0-3]):([0-5]\d)", name, re.ASCII)
+    offset = re.fullmatch(r"(?:UTC)?([+-])([01]?\d|2[0-3])(?::([0-5]\d))?", name, re.ASCII)
     if offset:
         sign, hours, minutes = offset.groups()
-        delta = timedelta(hours=int(hours), minutes=int(minutes))
+        delta = timedelta(hours=int(hours), minutes=int(minutes or 0))
         return fixed_timezone(delta if sign == "+" else -delta)
-    if name == "UTC":
+    if name in {"UTC", "Etc/UTC"}:
         return fixed_timezone.utc
     try:
         return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         raise ValueError("Invalid or unavailable timezone") from None
 
 
@@ -97,8 +97,22 @@ def _text(value: object, maximum: int, *, empty: bool = False) -> str:
 
 
 def _local_timestamp(wall: datetime, zone: tzinfo) -> float:
-    # The first fold fires once on fall-back. A spring gap shifts by the size of the gap.
-    return wall.replace(tzinfo=zone, fold=0).timestamp()
+    # Always select the earlier occurrence of a repeated wall time.
+    wall = wall.replace(tzinfo=None)
+    first = wall.replace(tzinfo=zone, fold=0).timestamp()
+    if datetime.fromtimestamp(first, zone).replace(tzinfo=None) == wall:
+        return first
+    # In a gap the two hypothetical offsets bracket the transition. TZif
+    # transitions have second precision, including non-hour offset changes.
+    lo = math.floor(wall.replace(tzinfo=zone, fold=1).timestamp())
+    hi = math.ceil(first)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if datetime.fromtimestamp(mid, zone).replace(tzinfo=None) < wall:
+            lo = mid
+        else:
+            hi = mid
+    return float(hi)
 
 
 def _next_run(schedule_type: str, spec: Mapping, zone: tzinfo, after: float) -> float | None:
@@ -141,7 +155,7 @@ def _next_run(schedule_type: str, spec: Mapping, zone: tzinfo, after: float) -> 
         period = 7
     wall = datetime(local_day.year, local_day.month, local_day.day, hour, minute)
     candidate = _local_timestamp(wall, zone)
-    while candidate <= after:
+    if candidate <= after:
         wall += timedelta(days=period)
         candidate = _local_timestamp(wall, zone)
     return candidate
@@ -256,6 +270,14 @@ class ScheduledTaskStore:
             row = self._db.execute(f"SELECT * FROM scheduled_tasks WHERE {clause} AND task_id=?",
                                    (*parameters, task_id)).fetchone()
         return dict(row) if row is not None else None
+
+    def count_tasks(self, *, scope: TaskScope) -> int:
+        clause, parameters = self._scope(scope)
+        with self._lock:
+            return self._db.execute(
+                f"SELECT COUNT(*) FROM scheduled_tasks WHERE {clause} AND status!='cancelled'",
+                parameters,
+            ).fetchone()[0]
 
     def list_tasks(self, *, scope: TaskScope, kind: str | None = None,
                    limit: int = 100, offset: int = 0) -> list[dict]:

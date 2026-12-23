@@ -66,6 +66,8 @@ function respondDashboard(requests) {
     json: async () => ({ policy: { enabled: false, paused: false }, stats: {}, decisions: [], groups: [] }) });
   assert.equal(requests[0]?.url, "/api/scheduler/tasks");
   requests.shift().resolve({ ok: true, status: 200, json: async () => ({ tasks: [], available: true }) });
+  assert.equal(requests[0]?.url, "/api/ops/overview");
+  requests.shift().resolve({ ok: true, status: 200, json: async () => ({}) });
   return status;
 }
 
@@ -1621,6 +1623,37 @@ async function testPhase5DialoguePolicyAndRailAffordance() {
   await flush();
   resolveRequest("/api/scheduler/tasks", { tasks: [task], available: true });
   await edit;
+
+  assert.ok(scripts.indexOf("admin-ops.js") < scripts.indexOf("admin-status.js"));
+  assert.match(html, /href="#sec-status"[\s\S]*?href="#sec-ops"/);
+  railNav.scrollLeft = -3;
+  railNav.listeners.scroll();
+  assert.equal(railNav.attrs["data-scroll-left"], "false");
+  railNav.scrollLeft = 240;
+  railNav.listeners.scroll();
+  assert.equal(railNav.attrs["data-scroll-right"], "false");
+  getNode("tabDiagnostics").listeners.click();
+  assert.equal(getNode("tabDiagnostics").attrs["aria-selected"], "true");
+  assert.equal(getNode("opsOverview").hidden, true);
+  const diagnostic = { errors: [{ recovery_status: "archived", signature: "hidden" }], traces: [] };
+  resolveRequest("/api/ops/diagnostics", diagnostic);
+  await flush();
+  assert.equal(getNode("opsErrors").children[1].textContent, "暂无记录");
+  getNode("opsArchived").checked = true;
+  getNode("opsArchived").listeners.change();
+  resolveRequest("/api/ops/diagnostics", diagnostic);
+  await flush();
+  assert.equal(getNode("opsErrors").children[1].className, "ops-table");
+  getNode("tabTrends").listeners.click();
+  const late = requests.shift();
+  assert.match(late.url, /^\/api\/ops\/trends/);
+  run("opsDashboard.clear()");
+  assert.ok(late.options.signal.aborted);
+  late.resolve({ ok: true, json: async () => ({}) });
+  await flush();
+  assert.equal(getNode("opsErrors").children.length, 0);
+  assert.equal(getNode("opsMsg").textContent, "");
+  assert.equal(getNode("opsOverview").hidden, false);
 
   const checking = getNode("configSelfCheckBtn").listeners.click();
   const checkRequest = requests.shift();

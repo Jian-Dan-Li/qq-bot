@@ -81,7 +81,7 @@ def test_dst_gap_and_fold_use_local_wall_clock(monkeypatch):
     store = ScheduledTaskStore(clock=clock)
     try:
         gap = create(store, "daily", {"hour": 2, "minute": 30}, timezone="Test/Eastern")
-        assert gap["next_run_at"] == local(2028, 3, 12, 3, 30, zone=zone)
+        assert gap["next_run_at"] == local(2028, 3, 12, 3, 0, zone=zone)
         clock.value = gap["next_run_at"]
         claim, = store.claim_due_tasks("spring")
         store.complete_execution(claim["exec_id"], status="sent")

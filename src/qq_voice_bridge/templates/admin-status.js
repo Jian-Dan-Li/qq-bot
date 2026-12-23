@@ -580,7 +580,12 @@ function renderStatus(data, syncForms) {
     refreshMemoryBackups();
     if (typeof refreshDialoguePanel === "function") refreshDialoguePanel(true);
   }
-  if (authenticated) proactiveDashboard.refresh(account, syncForms);
+  if (authenticated) {
+    proactiveDashboard.refresh(account, syncForms);
+    opsDashboard.refresh(account, syncForms);
+  } else {
+    opsDashboard.clear();
+  }
 
   const logs = data.logs || [];
   document.getElementById("logCountMeta").textContent = `${logs.length} 条`;
@@ -610,7 +615,7 @@ function renderStatus(data, syncForms) {
     const sent = data.demo_sent || [];
     const rows = sent.map(m => tableRow([
       m.timestamp, element("code", "", `${m.chat_type}:${m.target_id}`), m.kind, m.content,
-    ]));
+    ], ["时间", "会话", "类型", "内容 / 路径"]));
     document.getElementById("demoSentBody").replaceChildren(...(rows.length
       ? rows : [emptyRow(4, "暂无模拟发送记录")]));
   }

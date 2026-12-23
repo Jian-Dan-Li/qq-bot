@@ -521,6 +521,19 @@ def _backup_and_recovery(config, settings, long_memory):
     return errors, warnings, [f"有效迁移备份 {healthy} 份，已发现 {len(backups)} 份。"]
 
 
+def _check_proactive_state(store):
+    return ([] if store.integrity_ok() else ["主动消息状态库完整性检查失败。"]), [], []
+
+
+def _check_backup_manager(manager, settings):
+    reports = manager.audit_databases()
+    errors = ["备份源数据库异常。"] if any(
+        item["status"] not in ("missing", "ok") for item in reports.values()
+    ) else []
+    policy = _setting(settings, "get_backup_policy", manager.policy)
+    return errors, [] if policy["enabled"] else ["自动备份未启用。"], []
+
+
 def run_config_self_check(
     config: BridgeConfig,
     settings: Any,
@@ -531,6 +544,8 @@ def run_config_self_check(
     llm_runtime: Any = None,
     tts_client: Any = None,
     temp_media: Any = None,
+    proactive_state: Any = None,
+    backup_manager: Any = None,
 ) -> dict[str, Any]:
     """Check local release configuration without calling live service clients.
 
@@ -552,6 +567,10 @@ def run_config_self_check(
         ("voice_and_media", "语音及多媒体", _voice_and_media, (config, settings)),
         ("backup_and_recovery", "备份与恢复", _backup_and_recovery, (config, settings, long_memory)),
     )
+    if proactive_state is not None:
+        checks += (("proactive_state", "主动消息状态库", _check_proactive_state, (proactive_state,)),)
+    if backup_manager is not None:
+        checks += (("backup_manager", "在线备份", _check_backup_manager, (backup_manager, settings)),)
     items = []
     counts = {"ok": 0, "warning": 0, "error": 0}
     for key, title, check, args in checks:

@@ -58,8 +58,9 @@ class WorkerDelivery:
                 return
             try:
                 self._busy_notice_last_sent[(task.account_id, task.chat_key)] = self._delivery_clock()
-                async with asyncio.timeout(self._config.onebot_action_timeout_sec):
-                    await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
+                with self._stage("send"):
+                    async with asyncio.timeout(self._config.onebot_action_timeout_sec):
+                        await self._transport.send_text(task.chat_type, task.target_id, TEXT_BUSY_MESSAGE)
             except Exception as exc:
                 self._record_log(
                     task,
@@ -125,8 +126,9 @@ class WorkerDelivery:
             if emotion:
                 tts_kwargs["emotion"] = emotion
             policy = self._settings.get_voice_policy(self._config)
-            async with asyncio.timeout(remaining_generation_time(policy["timeout_sec"])):
-                wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
+            with self._stage("tts"):
+                async with asyncio.timeout(remaining_generation_time(policy["timeout_sec"])):
+                    wav_path = await self._tts.synthesize(reply_text, **tts_kwargs)  # type: ignore[arg-type]
         except Exception as exc:
             # Providers may include the upstream body, credentials or local paths in errors.
             reason = exc.reason if isinstance(exc, TTSError) else None
@@ -193,6 +195,7 @@ class WorkerDelivery:
             async with asyncio.timeout(self._config.onebot_action_timeout_sec), self._delivery_lock:
                 yield
         except TimeoutError as exc:
+            self._failure("onebot", "timeout")
             raise DeliveryTimeout("delivery timed out") from exc
 
     async def _deliver_text(
@@ -232,14 +235,15 @@ class WorkerDelivery:
                     )
                     return False
                 sending = True
-                if at_user_id is not None:
-                    receipt = await self._transport.send_text(
-                        task.chat_type, task.target_id, text, at_user_id=at_user_id
-                    )
-                else:
-                    receipt = await self._transport.send_text(
-                        task.chat_type, task.target_id, text
-                    )
+                with self._stage("send"):
+                    if at_user_id is not None:
+                        receipt = await self._transport.send_text(
+                            task.chat_type, task.target_id, text, at_user_id=at_user_id
+                        )
+                    else:
+                        receipt = await self._transport.send_text(
+                            task.chat_type, task.target_id, text
+                        )
                 self._notify_sent_receipt(task, receipt, text)
         except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
             if isinstance(exc, DeliveryTimeout) and not sending:
@@ -383,14 +387,15 @@ class WorkerDelivery:
                         )
                         break
                     sending = True
-                    if idx == 0 and at_user_id is not None:
-                        receipt = await self._transport.send_text(
-                            task.chat_type, task.target_id, bubble, at_user_id=at_user_id
-                        )
-                    else:
-                        receipt = await self._transport.send_text(
-                            task.chat_type, task.target_id, bubble
-                        )
+                    with self._stage("send"):
+                        if idx == 0 and at_user_id is not None:
+                            receipt = await self._transport.send_text(
+                                task.chat_type, task.target_id, bubble, at_user_id=at_user_id
+                            )
+                        else:
+                            receipt = await self._transport.send_text(
+                                task.chat_type, task.target_id, bubble
+                            )
                     self._notify_sent_receipt(task, receipt, bubble)
                     sent_bubbles.append(bubble)
                     total_chars += len(bubble)
@@ -482,9 +487,10 @@ class WorkerDelivery:
             non_repeat = tuple(c for c in effective_categories if c.lower() != last_cat.lower())
             if non_repeat:
                 effective_categories = non_repeat
-        picked = self._stickers.pick_from_any(
-            effective_categories, task.chat_key, random_fn=self._random
-        )
+        with self._stage("media"):
+            picked = self._stickers.pick_from_any(
+                effective_categories, task.chat_key, random_fn=self._random
+            )
         if picked is None:
             return False
         chosen_cat, image_path = picked
@@ -494,9 +500,10 @@ class WorkerDelivery:
             if not valid:
                 return False
             try:
-                receipt = await self._transport.send_image(  # type: ignore[attr-defined]
-                    task.chat_type, task.target_id, image_path, as_sticker=True
-                )
+                with self._stage("send"):
+                    receipt = await self._transport.send_image(  # type: ignore[attr-defined]
+                        task.chat_type, task.target_id, image_path, as_sticker=True
+                    )
                 self._notify_sent_receipt(task, receipt)
             except (OneBotSendError, OneBotUncertainSendError) as exc:
                 self._record_log(
@@ -561,7 +568,8 @@ class WorkerDelivery:
         leased = False
         if manager is not None:
             try:
-                manager.acquire(wav_path)
+                with self._stage("media"):
+                    manager.acquire(wav_path)
                 leased = True
             except Exception:
                 leased = False
@@ -583,9 +591,10 @@ class WorkerDelivery:
 
                 try:
                     sending = True
-                    receipt = await self._transport.send_voice(
-                        task.chat_type, task.target_id, wav_path
-                    )
+                    with self._stage("send"):
+                        receipt = await self._transport.send_voice(
+                            task.chat_type, task.target_id, wav_path
+                        )
                     self._notify_sent_receipt(task, receipt)
                 except OneBotUncertainSendError:
                     should_cleanup = False

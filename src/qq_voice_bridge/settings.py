@@ -11,6 +11,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
+from ._backup_manager import backup_policy_defaults, validate_backup_policy
 from ._llm_budget import validate_retention_days
 from ._group_policy import GroupPolicy, is_group_id, validate_policy_value
 from ._image_gen import VALID_IMAGE_GEN_SCOPES
@@ -24,6 +25,20 @@ from ._voice_policy import merge_voice_policy, validate_voice_policy, voice_poli
 from ._proactive import merge_proactive_policy, proactive_policy_defaults, validate_proactive_policy
 from .config import DEFAULT_PERSONA, TTS_TOP_K_MAX, BridgeConfig, validate_memory_backup_policy
 from .models import ReplyMode, VoiceLanguage
+
+def _preserve_hidden(original, visible, replacement):
+    if not isinstance(original, dict) or not isinstance(replacement, dict):
+        return replacement
+    result = replacement.copy()
+    for key, value in original.items():
+        if key not in visible:
+            result[key] = value
+        elif isinstance(value, dict):
+            child = _preserve_hidden(value, visible[key], replacement.get(key, {}))
+            if child:
+                result[key] = child
+    return result
+
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +285,8 @@ class AccountSettingsStore:
     def _load(self) -> bool:
         """Return False when I/O or validation prevents trusting the settings baseline."""
         with self._lock:
+            self._backup_policy = backup_policy_defaults()
+            self._backup_policy_explicit = False
             self._memory_backup_policy = {}
             self._voice_policy = {}
             self._temp_policy = {}
@@ -307,6 +324,12 @@ class AccountSettingsStore:
                 self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
             healthy = True
+            try:
+                self._backup_policy = validate_backup_policy(raw.get("backup_policy", {}))
+                self._backup_policy_explicit = "backup_policy" in raw
+            except ValueError:
+                logger.warning("Invalid backup policy; blocking settings writes until recovery.")
+                healthy = False
             try:
                 self._voice_policy = validate_voice_policy(raw.get("voice_policy", {}))
             except ValueError:
@@ -499,6 +522,125 @@ class AccountSettingsStore:
             if parsed:
                 policies[group_id] = parsed
         return policies
+
+    def get_backup_policy(self) -> dict[str, Any]:
+        with self._lock:
+            return self._backup_policy.copy()
+
+    def set_backup_policy(self, patch: dict[str, Any]) -> dict[str, Any]:
+        validate_backup_policy(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            policy = validate_backup_policy(self._backup_policy | patch)
+            self._write_atomic({**self._build_payload(), "backup_policy": policy})
+            self._backup_policy = policy
+            self._backup_policy_explicit = True
+            return policy.copy()
+
+    def export_sanitized_snapshot(self) -> dict[str, Any]:
+        # History imports the settings validators. Keep the reverse import lazy.
+        from ._config_history import sanitize_config_snapshot
+
+        with self._lock:
+            self._ensure_loaded_locked()
+            return sanitize_config_snapshot(dict(
+                account_modes=self._account_modes, persona=self._persona,
+                media_tools=self._media_tools, agy_model=self._agy_model,
+                group_policies=self._group_policies,
+                occasional_voice_prob=self._occasional_voice_prob, voice_language=self._voice_language,
+                sticker_enabled=self._sticker_enabled, sticker_prob=self._sticker_prob,
+                multi_bubble_enabled=self.get_multi_bubble_enabled(),
+                dialogue_policy=self._dialogue_policy, proactive_policy=self._proactive_policy,
+                llm_policy=self._llm_policy, voice_policy=self._voice_policy,
+                temp_policy=self._temp_policy, tts_tuning=self._tts_tuning,
+                memory_backup_policy=self.get_memory_backup_policy(), backup_policy=self._backup_policy,
+            ))
+
+    def versioned_change(self, history, section, expected, operation, *, protected=()):
+        """Keep the CAS, atomic settings save and history append under one store lock."""
+        from ._config_history import ConfigRevisionConflictError, sanitize_config_snapshot
+
+        with self._lock:
+            revision = history.current_revision()
+            if expected is not None and revision != expected:
+                raise ConfigRevisionConflictError
+            before = self.export_sanitized_snapshot()
+            # Setters replace sections. Keep the original unredacted values in memory
+            # only, to compensate if the second file cannot be committed.
+            original = self._build_payload()
+            state = vars(self).copy()
+            state["_mode_versions"] = self._mode_versions.copy()
+            try:
+                result = operation()
+                snapshots = sanitize_config_snapshot(
+                    [before, self.export_sanitized_snapshot()], protected=protected,
+                )
+                history.record_change(section, *snapshots, expected_revision=revision)
+                return result
+            except Exception:
+                if self._build_payload() != original:
+                    self._write_atomic(original)
+                    vars(self).update(state)
+                raise
+
+    def apply_rollback_snapshot(self, snapshot: dict[str, Any], *, runtime_config=None) -> None:
+        """Replace supplied sections together. Never restore redacted values or stale revisions."""
+        from ._config_history import sanitize_config_snapshot, validate_cross_field_config
+
+        with self._lock:
+            current = self.export_sanitized_snapshot()
+            if (not isinstance(snapshot, dict) or snapshot.keys() - current.keys()
+                    or sanitize_config_snapshot(snapshot) != snapshot):
+                raise ValueError("Unsafe rollback snapshot")
+            candidate = current | snapshot
+            if not validate_cross_field_config(candidate, runtime_config)["ok"]:
+                raise ValueError("Invalid rollback configuration")
+            if not isinstance(candidate.get("agy_model", ""), str):
+                raise ValueError("Invalid model")
+            modes = candidate["account_modes"]
+            if any(not key.strip() or key != key.strip() for key in modes):
+                raise ValueError("Invalid account identifier")
+            changes = {}
+            validators = dict(
+                dialogue_policy=validate_dialogue_policy, proactive_policy=validate_proactive_policy,
+                voice_policy=validate_voice_policy, temp_policy=validate_temp_policy,
+                llm_policy=validate_llm_policy, backup_policy=validate_backup_policy,
+                tts_tuning=validate_tts_tuning, media_tools=_validate_media_tools,
+            )
+            for key, value in snapshot.items():
+                if value == current[key]:
+                    continue
+                if key in validators:
+                    # Token limits can be hidden by the history sanitizer. Preserve them.
+                    value = _preserve_hidden(getattr(self, "_" + key), current[key], value)
+                    value = validators[key](value)
+                elif key == "group_policies":
+                    allowed = (runtime_config.allowed_private_qq if runtime_config is not None
+                               else self._allowed_private_qq) or ()
+                    if any(p.get("digest_private_qq") and p["digest_private_qq"] not in allowed
+                           for p in value.values()):
+                        raise ValueError("Invalid digest recipient")
+                    # Restore public overrides only. Preserve current private presets
+                    # even if the target revision predates this group's creation.
+                    value = {group: policy.copy() for group, policy in value.items()}
+                    for group, policy in self._group_policies.items():
+                        private = {k: policy[k] for k in ("persona", "persona_preset") if k in policy}
+                        if private:
+                            value.setdefault(group, {}).update(private)
+                elif isinstance(value, dict):
+                    value = value.copy()
+                changes[key] = value
+            if "llm_policy" in changes:
+                changes["llm_policy_revision"] = self._llm_policy_revision + 1
+            self._write_atomic(self._build_payload() | changes)
+            if "backup_policy" in changes:
+                self._backup_policy_explicit = True
+            if "account_modes" in changes:
+                for account in self._account_modes.keys() | modes.keys():
+                    self._mode_versions[account] = self._mode_versions.get(account, 0) + 1
+            for key, value in changes.items():
+                attr = "_multi_bubble_override" if key == "multi_bubble_enabled" else "_" + key
+                setattr(self, attr, value)
 
     def get_memory_backup_policy(self, config: BridgeConfig | None = None) -> dict[str, int]:
         with self._lock:
@@ -1047,6 +1189,7 @@ class AccountSettingsStore:
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
             **({"media_tools": self._media_tools} if self._media_tools else {}),
+            **({"backup_policy": self._backup_policy} if self._backup_policy_explicit else {}),
             **({"memory_backup_policy": self._memory_backup_policy} if self._memory_backup_policy else {}),
             **({"group_policies": policies} if policies else {}),
         }

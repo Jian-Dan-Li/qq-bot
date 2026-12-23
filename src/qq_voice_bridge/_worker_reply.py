@@ -348,15 +348,16 @@ async def prepare_reply(
         voice_text = task.argument
         if use_ja_voice and (runtime is not None or hasattr(worker._llm, "translate_to_japanese")):
             try:
-                if runtime is not None:
-                    voice_text = await runtime.translate_to_japanese(
-                        reply_text, persona=persona, call_ctx=worker._llm_call_context(task, "translate"),
-                        context=structured,
-                    )
-                else:
-                    voice_text = await worker._llm.translate_to_japanese(  # type: ignore[attr-defined]
-                        reply_text, persona=persona
-                    )
+                with worker._stage("llm"):
+                    if runtime is not None:
+                        voice_text = await runtime.translate_to_japanese(
+                            reply_text, persona=persona, call_ctx=worker._llm_call_context(task, "translate"),
+                            context=structured,
+                        )
+                    else:
+                        voice_text = await worker._llm.translate_to_japanese(  # type: ignore[attr-defined]
+                            reply_text, persona=persona
+                        )
             except (LLMError, BudgetDeniedError) as exc:
                 get_logger().warning(
                     "Japanese translation for /say failed (%s); falling back to raw text.", exc
@@ -371,12 +372,13 @@ async def prepare_reply(
                 inferred = infer_voice_emotion(voice_text, avail_emotions)
             voice_emotion = inferred
     else:
-        if _accepts_keyword(worker._memory.get_history, "persona_hash"):
-            history = worker._memory.get_history(
-                task.account_id, task.chat_key, persona_hash=active_persona_hash
-            )
-        else:
-            history = worker._memory.get_history(task.account_id, task.chat_key)
+        with worker._stage("memory"):
+            if _accepts_keyword(worker._memory.get_history, "persona_hash"):
+                history = worker._memory.get_history(
+                    task.account_id, task.chat_key, persona_hash=active_persona_hash
+                )
+            else:
+                history = worker._memory.get_history(task.account_id, task.chat_key)
         if task.chat_type == "group":
             suffix = task.sender_id[-4:] if len(task.sender_id) >= 4 else (task.sender_id or "")
             speaker_tag = f"群友#{suffix}" if suffix else "群友"
@@ -406,9 +408,10 @@ async def prepare_reply(
                 is_llm_turn and not task.is_chime_in and media["bilibili_enabled"]
                 and (group_policy is None or group_policy.bilibili_enabled)
             ):
-                summary = await worker._bilibili.resolve_from_texts(
-                    task.argument, task.quoted_context, scope_key=task.chat_key
-                )
+                with worker._stage("media"):
+                    summary = await worker._bilibili.resolve_from_texts(
+                        task.argument, task.quoted_context, scope_key=task.chat_key
+                    )
                 if summary is not None:
                     extra_context = summary.format_context()
                     prompt_parts.append(extra_context)
@@ -440,26 +443,27 @@ async def prepare_reply(
             and worker._config.vision_enabled
             and vision_capable
         ):
-            vision_scope = f"{task.account_id}:{task.chat_key}"
-            protected_cover = cover_url if cover_url and cover_url in image_urls else ""
-            if protected_cover:
-                vision_images = await _download_with_cover_protection(
-                    worker,
-                    image_urls,
-                    protected_cover,
-                    download_images=download_images_for_vision,
-                    scope_key=vision_scope,
-                )
-            elif worker._image_downloader is not None:
-                vision_images = await worker._image_downloader(image_urls)
-            else:
-                vision_images = await download_images_for_vision(
-                    image_urls,
-                    max_images=worker._config.vision_max_images,
-                    max_bytes=worker._config.vision_max_bytes,
-                    allowed_hosts=worker._vision_allowed_hosts,
-                    **_scope_kwargs(download_images_for_vision, vision_scope),
-                )
+            with worker._stage("media"):
+                vision_scope = f"{task.account_id}:{task.chat_key}"
+                protected_cover = cover_url if cover_url and cover_url in image_urls else ""
+                if protected_cover:
+                    vision_images = await _download_with_cover_protection(
+                        worker,
+                        image_urls,
+                        protected_cover,
+                        download_images=download_images_for_vision,
+                        scope_key=vision_scope,
+                    )
+                elif worker._image_downloader is not None:
+                    vision_images = await worker._image_downloader(image_urls)
+                else:
+                    vision_images = await download_images_for_vision(
+                        image_urls,
+                        max_images=worker._config.vision_max_images,
+                        max_bytes=worker._config.vision_max_bytes,
+                        allowed_hosts=worker._vision_allowed_hosts,
+                        **_scope_kwargs(download_images_for_vision, vision_scope),
+                    )
             if not vision_images:
                 vision_note = (
                     "\n\uff08\u56fe\u7247\u52a0\u8f7d\u5931\u8d25\uff0c\u8bf7\u8bf4\u660e\u6ca1\u770b\u6e05\uff0c\u4e0d\u8981\u7f16\u9020\u56fe\u7247\u5185\u5bb9\u3002\uff09"
@@ -568,7 +572,8 @@ async def prepare_reply(
                 return tuple(items)
 
             try:
-                memory_items = await asyncio.to_thread(recall_sync)
+                with worker._stage("memory"):
+                    memory_items = await asyncio.to_thread(recall_sync)
             except (sqlite3.Error, OSError) as exc:
                 get_logger().warning("Long-memory recall degraded (%s).", type(exc).__name__)
 
@@ -644,11 +649,12 @@ async def prepare_reply(
             if wants_images and not vision_capable:
                 call_ctx = replace(call_ctx, required_capabilities=frozenset({"vision"}))
             try:
-                result = await runtime.generate_conversation(
-                    replace(call_ctx, images=tuple(vision_images)), context, bilingual=use_ja_voice,
-                    voice_emotions=avail_emotions if len(avail_emotions) > 1 else (),
-                    sticker_categories=avail_stickers,
-                )
+                with worker._stage("llm"):
+                    result = await runtime.generate_conversation(
+                        replace(call_ctx, images=tuple(vision_images)), context, bilingual=use_ja_voice,
+                        voice_emotions=avail_emotions if len(avail_emotions) > 1 else (),
+                        sticker_categories=avail_stickers,
+                    )
             except (LLMError, BudgetDeniedError) as exc:
                 return exc if current() else _cancelled_reply("memory_context_changed")
             if structured.generation_is_current is not None and not structured.generation_is_current():
@@ -681,16 +687,17 @@ async def prepare_reply(
                 isolation["generation_is_current"] = current
             try:
                 if use_ja_voice:
-                    bilingual = await worker._agy.generate_bilingual_ja_reply(
-                        llm_prompt,
-                        account_id=task.account_id,
-                        chat_key=task.chat_key,
-                        history=history,
-                        persona=persona,
-                        voice_emotions=avail_emotions if len(avail_emotions) > 1 else None,
-                        images=vision_images or None,
-                        long_memory_block=long_memory_block, **isolation,
-                    )
+                    with worker._stage("llm"):
+                        bilingual = await worker._agy.generate_bilingual_ja_reply(
+                            llm_prompt,
+                            account_id=task.account_id,
+                            chat_key=task.chat_key,
+                            history=history,
+                            persona=persona,
+                            voice_emotions=avail_emotions if len(avail_emotions) > 1 else None,
+                            images=vision_images or None,
+                            long_memory_block=long_memory_block, **isolation,
+                        )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
                     if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
@@ -707,16 +714,17 @@ async def prepare_reply(
                             infer_voice_emotion,
                         )
                 else:
-                    reply_text, chosen_sticker = await worker._agy.generate_reply_with_sticker(
-                        llm_prompt,
-                        account_id=task.account_id,
-                        chat_key=task.chat_key,
-                        history=history,
-                        persona=persona,
-                        sticker_categories=avail_stickers or None,
-                        images=vision_images or None,
-                        long_memory_block=long_memory_block, **isolation,
-                    )
+                    with worker._stage("llm"):
+                        reply_text, chosen_sticker = await worker._agy.generate_reply_with_sticker(
+                            llm_prompt,
+                            account_id=task.account_id,
+                            chat_key=task.chat_key,
+                            history=history,
+                            persona=persona,
+                            sticker_categories=avail_stickers or None,
+                            images=vision_images or None,
+                            long_memory_block=long_memory_block, **isolation,
+                        )
                     voice_text = reply_text
                     if send_voice and not voice_emotion and avail_emotions:
                         voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
@@ -754,10 +762,11 @@ async def prepare_reply(
                         bi_kwargs["images"] = cloud_vision_images
                     if len(avail_emotions) > 1:
                         bi_kwargs["voice_emotions"] = avail_emotions
-                    bilingual = await worker._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
-                        llm_prompt,
-                        **bi_kwargs,
-                    )
+                    with worker._stage("llm"):
+                        bilingual = await worker._llm.generate_bilingual_ja_reply(  # type: ignore[attr-defined]
+                            llm_prompt,
+                            **bi_kwargs,
+                        )
                     reply_text = bilingual.text
                     voice_text = bilingual.voice_text
                     if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
@@ -783,23 +792,25 @@ async def prepare_reply(
                     }
                     if cloud_vision_images:
                         kwargs["images"] = cloud_vision_images
-                    reply_text, chosen_sticker = await worker._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
-                        llm_prompt,
-                        **kwargs,
-                    )
+                    with worker._stage("llm"):
+                        reply_text, chosen_sticker = await worker._llm.generate_reply_with_sticker(  # type: ignore[attr-defined]
+                            llm_prompt,
+                            **kwargs,
+                        )
                     voice_text = reply_text
                     if send_voice and not voice_emotion and avail_emotions:
                         voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
                 else:
-                    reply_text = await worker._llm.generate_reply(
-                        llm_prompt,
-                        history=history,
-                        persona=effective_persona,
-                    )
+                    with worker._stage("llm"):
+                        reply_text = await worker._llm.generate_reply(
+                            llm_prompt,
+                            history=history,
+                            persona=effective_persona,
+                        )
                     voice_text = reply_text
                     if send_voice and not voice_emotion and avail_emotions:
                         voice_emotion = infer_voice_emotion(reply_text, avail_emotions)
-            except LLMError as exc:
+            except (LLMError, BudgetDeniedError) as exc:
                 return exc
 
         if runtime is None and memory_items:

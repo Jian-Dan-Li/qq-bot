@@ -248,10 +248,11 @@ function actionButton(className, label, action) {
   return button;
 }
 
-function tableRow(values) {
+function tableRow(values, labels = []) {
   const row = element("tr");
-  for (const value of values) {
+  for (const [index, value] of values.entries()) {
     const cell = element("td");
+    if (labels[index]) cell.setAttribute?.("data-label", labels[index]);
     cell.append(value instanceof Node ? value : String(value ?? ""));
     row.append(cell);
   }
@@ -341,6 +342,7 @@ function showUnauthenticated(message) {
   if (typeof clearMediaToolsControls === "function") clearMediaToolsControls();
   if (typeof clearVoiceMediaUI === "function") clearVoiceMediaUI();
   if (typeof clearDialogueUI === "function") clearDialogueUI();
+  if (typeof opsDashboard !== "undefined") opsDashboard.clear();
   if (typeof proactiveDashboard !== "undefined") proactiveDashboard.clear();
   if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();

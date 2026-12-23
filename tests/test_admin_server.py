@@ -320,7 +320,7 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert head_resp.status == 200
         assert await head_resp.read() == b""
 
-        scripts = ['admin', 'admin-nav', 'admin-editors', 'admin-groups', 'admin-memory', 'admin-stickers', 'admin-llm', 'admin-voice', 'admin-dialogue', 'admin-proactive', 'admin-status']
+        scripts = ['admin', 'admin-nav', 'admin-editors', 'admin-groups', 'admin-memory', 'admin-stickers', 'admin-llm', 'admin-voice', 'admin-dialogue', 'admin-proactive', 'admin-ops', 'admin-status']
         for panel in ("sec-proactive", "proactivePolicyForm", "schedulerTasksTable", "configSelfCheckResults"):
             assert f'id="{panel}"' in body
         assert re.findall(r"<script\b[^>]*>", body) == [
@@ -350,7 +350,10 @@ async def test_admin_index_get_and_head_serve_external_template(tmp_path: Path) 
         assert stylesheet.headers["X-Content-Type-Options"] == "nosniff"
         css = await stylesheet.text()
         assert "min-height: 44px" in css
-        assert "gradient(" not in css
+        assert 'href="#sec-ops"' in body and body.count('role="tabpanel"') >= 4
+        assert 'data-scroll-left="true"' in css and 'data-scroll-right="true"' in css
+        assert "mask-image: linear-gradient(" in css
+        assert "gradient(" not in css.replace("mask-image: linear-gradient(", "")
 
 
 @pytest.mark.asyncio

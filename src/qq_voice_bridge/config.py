@@ -353,6 +353,9 @@ class BridgeConfig:
     long_memory_backup_keep_count: int = field(default=2, kw_only=True)
     long_memory_backup_max_age_days: int = field(default=30, kw_only=True)
     scheduler_db_file: Path = field(default=Path("data/scheduler.db"), kw_only=True)
+    proactive_state_db_file: Path = field(default=Path("data/proactive_state.db"), kw_only=True)
+    backups_dir: Path = field(default=Path("data/backups"), kw_only=True)
+    config_history_file: Path = field(default=Path("data/config_history.json"), kw_only=True)
 
     def _image_gen_main_base_url(self) -> str:
         if self.image_gen_provider == "gemini":
@@ -591,6 +594,9 @@ class BridgeConfig:
                 os.getenv("GROUP_REPEAT_MAX_CHARS"), 80, minimum=10
             ),
             scheduler_db_file=Path(os.getenv("SCHEDULER_DB_FILE", "").strip() or "data/scheduler.db"),
+            proactive_state_db_file=Path(os.getenv("PROACTIVE_STATE_DB_FILE", "").strip() or "data/proactive_state.db"),
+            backups_dir=Path(os.getenv("BACKUPS_DIR", "").strip() or "data/backups"),
+            config_history_file=Path(os.getenv("CONFIG_HISTORY_FILE", "").strip() or "data/config_history.json"),
             llm_budget_file=Path(os.getenv("LLM_BUDGET_FILE", "").strip() or "./data/llm_budget.db"),
             llm_budget_retention_days=_parse_int(
                 os.getenv("LLM_BUDGET_RETENTION_DAYS"), DEFAULT_RETENTION_DAYS, maximum=MAX_RETENTION_DAYS,

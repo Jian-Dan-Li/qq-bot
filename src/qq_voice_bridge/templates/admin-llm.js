@@ -123,7 +123,7 @@ const { clearLLMDashboard, syncLLMDashboard } = (() => {
     const rows = Object.entries(data?.models || {}).map(([model, row]) => tableRow([
       model, format(row.upstream_attempts), format(actual(row)), format(estimated(row)),
       latency(row.average_latency_ms), percent(row.failure_rate),
-    ]));
+    ], ["模型", "调用", "实际 Token", "估算 Token", "平均延迟", "失败率"]));
     node("llmModels").replaceChildren(...(rows.length ? rows : [emptyRow(6, "暂无模型数据")]));
     renderAlerts(data?.circuits, data?.alerts, data?.alert_counts);
     node("llmScopeLabel").textContent = data?.scope === "account"

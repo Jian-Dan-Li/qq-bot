@@ -291,17 +291,18 @@ class DailyDigest:
                 lines = [line for start in starts for line in lines[start:start + size]]
                 scope += f"（抽取 {len(lines)} 条）"
             transcript = "\n".join(lines)
-            if worker._llm_runtime is not None:
-                context = worker._llm_context_for_task(task, task.policy.persona or self.settings.get_persona())
-                ctx = CallContext(
-                    account_id=task.account_id, chat_type="group", chat_target=task.group_id,
-                    purpose="digest", scope_group_id=task.group_id, scope_user_id="",
-                )
-                text = await worker._llm_runtime.summarize_group_chat(
-                    transcript, scope_label=scope, purpose="digest", call_ctx=ctx, context=context,
-                )
-            else:
-                text = await worker._llm.summarize_group_chat(transcript, scope_label=scope)
+            with worker._stage("llm"):
+                if worker._llm_runtime is not None:
+                    context = worker._llm_context_for_task(task, task.policy.persona or self.settings.get_persona())
+                    ctx = CallContext(
+                        account_id=task.account_id, chat_type="group", chat_target=task.group_id,
+                        purpose="digest", scope_group_id=task.group_id, scope_user_id="",
+                    )
+                    text = await worker._llm_runtime.summarize_group_chat(
+                        transcript, scope_label=scope, purpose="digest", call_ctx=ctx, context=context,
+                    )
+                else:
+                    text = await worker._llm.summarize_group_chat(transcript, scope_label=scope)
         if not text.strip():
             return "failed", "日报内容为空"
         sent = await worker._deliver_text(

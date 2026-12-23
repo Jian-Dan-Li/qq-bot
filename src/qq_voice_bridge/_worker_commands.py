@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from ._proactive import detect_proactive_opt_out
+from ._proactive import detect_proactive_opt_out, detect_proactive_resubscribe
 from ._scheduler import resolve_timezone
 from ._tools import ToolCallContext, parse_reminder_command
 from ._image_gen import MAX_IMAGE_GEN_PROMPT_CHARS, ImageGenRefundableError
@@ -41,9 +41,22 @@ def reminder_intent(settings, text: str) -> dict | None:
 async def handle_proactive_and_reminder_command(worker, task, mode, mode_version, start_ts) -> bool:
     if task.command not in {"chat", "ask"} or task.is_chime_in or task.is_quote_only or not task.sender_id:
         return False
-    if detect_proactive_opt_out(task.argument)[0] and worker.proactive is not None:
-        worker.proactive.record_user_activity(task.account_id, task.sender_id, task.argument)
-        message = "好的，已按你的要求停止这类主动消息。"
+    refusal, scene = detect_proactive_opt_out(task.argument)
+    resume, restored = detect_proactive_resubscribe(task.argument)
+    if worker.proactive is not None and (refusal or resume):
+        saved = task.proactive_saved
+        if refusal:
+            if saved is None:
+                saved = worker.proactive.opt_out_user(task.account_id, task.sender_id, scene, source="user")
+            message = ("好的，已按你的要求停止这类主动消息。" if saved else
+                       "退订保存失败，已暂时拦截主动消息，请稍后重试。")
+        else:
+            if saved is None:
+                saved = worker.proactive.resubscribe_user(task.account_id, task.sender_id, restored)
+            message = ("已恢复接收这类主动消息，仍受管理员设置和频率限制。" if saved else
+                       "重新订阅保存失败，请稍后重试。")
+        if not saved:
+            worker._failure("sqlite", "service_error")
     else:
         intent = reminder_intent(worker._settings, task.argument)
         if intent is None:
@@ -266,7 +279,8 @@ async def handle_draw(
         # Keep its result available for cleanup even if the caller stops waiting.
         generation = asyncio.create_task(client.generate_to_file(prompt))
         try:
-            image_path = await asyncio.shield(generation)
+            with worker._stage("media"):
+                image_path = await asyncio.shield(generation)
         except asyncio.CancelledError:
             def discard_result(completed: asyncio.Task) -> None:
                 worker._discarded_draws.discard(completed)
@@ -290,9 +304,10 @@ async def handle_draw(
                                    start_ts=start_ts, detail=reason or "生图权限已变更")
                 return
             try:
-                receipt = await worker._transport.send_image(
-                    task.chat_type, task.target_id, image_path, as_sticker=False
-                )
+                with worker._stage("send"):
+                    receipt = await worker._transport.send_image(
+                        task.chat_type, task.target_id, image_path, as_sticker=False
+                    )
             except OneBotUncertainSendError:
                 # QQ may still be reading file://; keep the file for TTL cleanup.
                 cleanup_image = False
@@ -384,9 +399,10 @@ async def handle_poke(
                 )
                 return
             try:
-                await worker._transport.send_poke(  # type: ignore[attr-defined]
-                    task.chat_type, task.target_id, task.sender_id
-                )
+                with worker._stage("send"):
+                    await worker._transport.send_poke(  # type: ignore[attr-defined]
+                        task.chat_type, task.target_id, task.sender_id
+                    )
                 status, detail = "ok", f"target={task.sender_id}"
             except OneBotUncertainSendError as exc:
                 status, detail = "send_uncertain", str(exc)
@@ -432,19 +448,20 @@ async def handle_summary(
         return
     transcript = "\n".join(task.ambient_context)
     try:
-        if worker._llm_runtime is not None:
-            policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
-            context = worker._llm_context_for_task(task, policy.persona or worker._settings.get_persona())
-            digest = await worker._llm_runtime.summarize_group_chat(
-                transcript, scope_label=task.argument,
-                call_ctx=worker._llm_call_context(task, "summary"), context=context,
-            )
-        elif hasattr(worker._llm, "summarize_group_chat"):
-            digest = await worker._llm.summarize_group_chat(  # type: ignore[attr-defined]
-                transcript, scope_label=task.argument
-            )
-        else:
-            digest = await worker._llm.generate_reply(transcript)
+        with worker._stage("llm"):
+            if worker._llm_runtime is not None:
+                policy = worker._settings.resolve_group_policy(task.target_id, worker._config)
+                context = worker._llm_context_for_task(task, policy.persona or worker._settings.get_persona())
+                digest = await worker._llm_runtime.summarize_group_chat(
+                    transcript, scope_label=task.argument,
+                    call_ctx=worker._llm_call_context(task, "summary"), context=context,
+                )
+            elif hasattr(worker._llm, "summarize_group_chat"):
+                digest = await worker._llm.summarize_group_chat(  # type: ignore[attr-defined]
+                    transcript, scope_label=task.argument
+                )
+            else:
+                digest = await worker._llm.generate_reply(transcript)
     except (LLMError, BudgetDeniedError) as exc:
         worker._record_log(
             task,

@@ -5,12 +5,16 @@ import logging
 import random
 import time
 from collections import OrderedDict, deque
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Collection, Protocol, Sequence
 
 from . import _worker_commands, _worker_reply
+from ._runtime_ops import RuntimeOpsMonitor
+from ._trace import RequestTracer, classify_error
 from ._bilibili import BilibiliResolver
 from ._group_understanding import GroupContextTracker
 from ._proactive import ProactiveEngine, ProactiveRequest
@@ -74,6 +78,13 @@ class BotMessageSentCallback(Protocol):
     ) -> None: ...
 
 
+@dataclass
+class _Observation:
+    trace: Any
+    error: str | None = None
+    service: str | None = None
+
+
 class BridgeWorker(WorkerDelivery):
     """Serial task worker supporting text/voice/both/text_mostly modes and multi-turn memory."""
 
@@ -103,7 +114,12 @@ class BridgeWorker(WorkerDelivery):
         proactive: ProactiveEngine | None = None,
         scheduler: TaskScheduler | None = None,
         tool_registry: InternalToolRegistry | None = None,
+        ops_monitor: RuntimeOpsMonitor | None = None,
+        tracer: RequestTracer | None = None,
     ) -> None:
+        self._ops_monitor = ops_monitor
+        self._tracer = tracer
+        self._observation = ContextVar("worker_observation", default=None)
         self._health_stats = health_stats
         self._config = config
         self._settings = settings
@@ -178,6 +194,52 @@ class BridgeWorker(WorkerDelivery):
         self._stop_event = asyncio.Event()
         self._in_flight: CommandTask | None = None
         self._logs: deque[TaskLogEntry] = deque(maxlen=max_logs)
+
+    @property
+    def ops_monitor(self) -> RuntimeOpsMonitor | None:
+        return self._ops_monitor
+
+    @property
+    def tracer(self) -> RequestTracer | None:
+        return self._tracer
+
+    def _failure(self, service, kind):
+        observation = self._observation.get()
+        if observation is not None:
+            observation.error, observation.service = kind, service
+        if self.ops_monitor and service and kind != "user_cancelled":
+            self.ops_monitor.record_error(service, kind)
+
+    def _recovered(self, service):
+        if self.ops_monitor:
+            self.ops_monitor.circuits[service].allow_request()
+            self.ops_monitor.mark_service_recovered(service)
+
+    @contextmanager
+    def _stage(self, name):
+        observation = self._observation.get()
+        trace = observation.trace if observation else None
+        service = {"llm": "llm", "tts": "tts", "send": "onebot",
+                   "media": "storage", "memory": "sqlite"}.get(name)
+        try:
+            with trace.stage(name) if trace else nullcontext():
+                yield
+        except BudgetDeniedError:
+            self._failure("budget", "budget_denied")
+            raise
+        except asyncio.CancelledError:
+            if observation is not None:
+                observation.service = service
+            raise
+        except Exception as exc:
+            kind = "timeout" if getattr(exc, "reason", None) == "timeout" else classify_error(exc)
+            self._failure("budget" if kind == "budget_denied" else service, kind)
+            raise
+        else:
+            if service:
+                self._recovered(service)
+            if name == "llm":
+                self._recovered("budget")
 
     @property
     def proactive(self) -> ProactiveEngine | None:
@@ -424,6 +486,7 @@ class BridgeWorker(WorkerDelivery):
             and not task.argument.lstrip().startswith("/")
             and not is_memory_command_form(task.argument)
             and not _worker_commands.detect_proactive_opt_out(task.argument)[0]
+            and not _worker_commands.detect_proactive_resubscribe(task.argument)[0]
             and _worker_commands.reminder_intent(self._settings, task.argument) is None
             and not task.image_urls
             and not task.quoted_context
@@ -494,6 +557,7 @@ class BridgeWorker(WorkerDelivery):
                         start_ts=now,
                         detail=f"merged_into={waiting.request_id}",
                     )
+                    self._recovered("queue")
                     self._queue_event.set()
                     return True
                 break
@@ -526,6 +590,7 @@ class BridgeWorker(WorkerDelivery):
                 and self._queue and self._queue_priority(self._queue[-1], vip_ids) == 2):
             self._evict_waiting(len(self._queue) - 1, now, "evicted_for_high_priority")
         if len(self._queue) >= queue_cap:
+            self._failure("queue", "rate_limited")
             self._record_log(
                 task,
                 mode=mode,
@@ -538,6 +603,7 @@ class BridgeWorker(WorkerDelivery):
                 self._schedule_busy_text_notice(task, now)
             return False
 
+        self._recovered("queue")
         for index, waiting in enumerate(self._queue):
             if self._queue_priority(waiting, vip_ids) > priority:
                 self._queue.insert(index, task)
@@ -684,6 +750,21 @@ class BridgeWorker(WorkerDelivery):
         )
 
     async def process_one(self, task: CommandTask) -> None:
+        trace = self.tracer.start(task.request_id, task.chat_type) if self.tracer else None
+        observation = _Observation(trace)
+        token = self._observation.set(observation)
+        try:
+            await self._process_request(task)
+        except (Exception, asyncio.CancelledError) as exc:
+            if not observation.error:
+                self._failure(observation.service, classify_error(exc))
+            raise
+        finally:
+            self._observation.reset(token)
+            if trace:
+                trace.finish(error=observation.error, service=observation.service)
+
+    async def _process_request(self, task: CommandTask) -> None:
         if isinstance(task, DigestTask):
             await self.daily_digest.process(task)
             return
@@ -696,6 +777,9 @@ class BridgeWorker(WorkerDelivery):
         try:
             await self._process_one(task, start_ts, budget)
         except TimeoutError as exc:
+            observation = self._observation.get()
+            if observation.error != "timeout":
+                self._failure(observation.service, "timeout")
             self._record_log(
                 task, mode=self._settings.get_mode(task.account_id),
                 stage="delivery" if isinstance(exc, DeliveryTimeout) else "worker",
@@ -706,10 +790,11 @@ class BridgeWorker(WorkerDelivery):
             generation_deadline.reset(token)
 
     async def _process_one(self, task: CommandTask, start_ts: float, budget: float) -> None:
-        enqueue_mem_gen = self._task_enqueue_mem_gen.pop(task.request_id, None)
-        mode, mode_version = self._settings.get_mode_and_version(task.account_id)
+        with self._stage("route"):
+            enqueue_mem_gen = self._task_enqueue_mem_gen.pop(task.request_id, None)
+            mode, mode_version = self._settings.get_mode_and_version(task.account_id)
 
-        valid, reason = self._is_task_still_valid(task, mode_version)
+            valid, reason = self._is_task_still_valid(task, mode_version)
         if not valid:
             self._record_log(
                 task,
@@ -781,12 +866,13 @@ class BridgeWorker(WorkerDelivery):
             return
 
         # Plan delivery first so Japanese voice can use a single bilingual LLM call.
-        memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
-        long_memory_generation = (
-            self._long_memory.get_clear_generation(task.account_id, task.chat_key)
-            if self._long_memory is not None
-            else None
-        )
+        with self._stage("memory"):
+            memory_generation = self._memory.get_clear_generation(task.account_id, task.chat_key)
+            long_memory_generation = (
+                self._long_memory.get_clear_generation(task.account_id, task.chat_key)
+                if self._long_memory is not None
+                else None
+            )
         send_text = _mode_sends_text(mode)
         send_voice, voice_reason = self._should_attach_voice(mode, task)
         async with asyncio.timeout(remaining_generation_time(budget)):
@@ -973,22 +1059,23 @@ class BridgeWorker(WorkerDelivery):
                 self._memory.append_turn, "persona_hash"
             ):
                 append_kwargs["persona_hash"] = reply.persona_hash
-            if not reply.memory_derived_reply:
-                self._memory.append_turn(
-                    task.account_id,
-                    task.chat_key,
+            with self._stage("memory"):
+                if not reply.memory_derived_reply:
+                    self._memory.append_turn(
+                        task.account_id,
+                        task.chat_key,
+                        reply.memory_user_text,
+                        assistant_memory_text,
+                        **append_kwargs,
+                    )
+                await self._maybe_update_long_memory(
+                    task,
                     reply.memory_user_text,
-                    assistant_memory_text,
-                    **append_kwargs,
+                    memory_generation,
+                    long_memory_generation=long_memory_generation,
+                    used_agy=reply.used_agy,
+                    persona_key=reply.persona_hash,
                 )
-            await self._maybe_update_long_memory(
-                task,
-                reply.memory_user_text,
-                memory_generation,
-                long_memory_generation=long_memory_generation,
-                used_agy=reply.used_agy,
-                persona_key=reply.persona_hash,
-            )
 
     def _is_long_memory_active(self, task: CommandTask) -> bool:
         if self._long_memory is None:

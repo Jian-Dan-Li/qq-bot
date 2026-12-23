@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import random
 import time
 import uuid
@@ -14,7 +15,7 @@ from . import _group_message, _message_content, _poke_notice
 from ._group_policy import GroupPolicy
 from ._memory_intelligence import is_explicit_memory_request
 from ._group_understanding import GroupContextTracker
-from ._proactive import ProactiveEngine
+from ._proactive import ProactiveEngine, detect_proactive_opt_out, detect_proactive_resubscribe
 from .config import BridgeConfig
 from .models import ChatType, CommandTask, SessionState
 from .settings import AccountSettingsStore
@@ -357,8 +358,20 @@ class MessageHandler:
                     is_reply=bool(reply_ids),
                 )
             return False
+        proactive_saved = None
         if self._proactive is not None:
-            self._proactive.record_user_activity(account_id, sender_id, plain_text)
+            # Apply immediately even if the queue is full. A delayed reply must
+            # never replay an older command over a more recent preference.
+            refusal, scene = detect_proactive_opt_out(plain_text)
+            resume, restored = detect_proactive_resubscribe(plain_text)
+            if refusal:
+                proactive_saved = self._proactive.opt_out_user(account_id, sender_id, scene, source="user")
+            elif resume:
+                proactive_saved = self._proactive.resubscribe_user(account_id, sender_id, restored)
+            try:
+                self._proactive.record_user_activity(account_id, sender_id)
+            except (sqlite3.Error, OSError):
+                logger.warning("Proactive activity could not be recorded.")
         allow_lookup = policy is None or (not reply_ids and not forward_ids) or self._group_quote_lookup_allowed(
             target_id, sender_id, plain_text, now, policy
         )
@@ -481,7 +494,7 @@ class MessageHandler:
                     command, argument = ("chat", "请看看这张图，自然评价或回应一下。")
             else:
                 parsed = (
-                    ("chat", rich_text) if is_explicit_memory_request(rich_text)
+                    ("chat", rich_text) if proactive_saved is not None or is_explicit_memory_request(rich_text)
                     else parse_command(rich_text, natural_chat=self._config.natural_chat_enabled)
                 )
                 if parsed is None:
@@ -513,6 +526,7 @@ class MessageHandler:
                 image_urls=combined_images if self._config.vision_enabled else (),
                 enqueued_monotonic=now,
                 is_quote_only=not plain_text and bool(quoted_context),
+                proactive_saved=proactive_saved,
                 has_message_context=has_message_context,
             )
             return await self._enqueue(task)
@@ -522,6 +536,7 @@ class MessageHandler:
             self,
             event,
             session,
+            proactive_saved=proactive_saved,
             account_id=account_id,
             target_id=target_id,
             sender_id=sender_id,

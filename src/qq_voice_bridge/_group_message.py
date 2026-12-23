@@ -208,6 +208,7 @@ async def _handle_group_message(
     policy: GroupPolicy,
     quoted_sender_id: str = "",
     has_message_context: bool = False,
+    proactive_saved: bool | None = None,
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
     is_owner = sender_id in handler._config.allowed_private_qq
@@ -259,8 +260,10 @@ async def _handle_group_message(
     summary_speaker = _sanitize_summary_speaker(event, sender_id)
 
     is_mentioned = account_id in mentions
-    opt_out = handler._proactive is not None and detect_proactive_opt_out(plain_text)[0]
-    is_direct = is_mentioned or is_reply_to_bot or memory_request or opt_out
+    preference = proactive_saved is not None or (
+        handler._proactive is not None and detect_proactive_opt_out(plain_text)[0]
+    )
+    is_direct = is_mentioned or is_reply_to_bot or memory_request or preference
     is_at_all_only = ("all" in mentions) and not is_direct
     other_member_mentions = mentions - {account_id, "all"}
     if quoted_sender_id:
@@ -433,7 +436,7 @@ async def _handle_group_message(
                     command, argument = ("chat", "请看我引用的上面这条消息，直接自然回应一下。")
             else:
                 return False
-        elif memory_request or opt_out:
+        elif memory_request or preference:
             command, argument = ("chat", rich_text)
         else:
             parsed = parse_command(rich_text, natural_chat=handler._config.natural_chat_enabled)
@@ -510,6 +513,7 @@ async def _handle_group_message(
         ambient_context=ambient_snapshot,
         enqueued_monotonic=now,
         is_quote_only=not plain_text and bool(quoted_context),
+        proactive_saved=proactive_saved,
         has_message_context=has_message_context,
     )
     if not await handler._enqueue(task):

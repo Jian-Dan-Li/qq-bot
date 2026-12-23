@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from ._admin_ops import OpsHandlers, _expected
 from ._admin_settings import SettingsHandlers
 from ._admin_stickers import StickerHandlers, _MAX_REQUEST_BYTES
 from ._diagnostics import run_diagnostics
@@ -53,6 +54,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-voice.js": ("text/javascript", "admin-voice.js"),
     "/assets/admin-dialogue.js": ("text/javascript", "admin-dialogue.js"),
     "/assets/admin-proactive.js": ("text/javascript", "admin-proactive.js"),
+    "/assets/admin-ops.js": ("text/javascript", "admin-ops.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
@@ -135,7 +137,7 @@ def _release_id() -> str:
         return "dev"
 
 
-class AdminServer(SettingsHandlers, StickerHandlers):
+class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
     """Loopback-only HTTP server for reply mode, persona, memory, and observability."""
 
     _read_json_object = staticmethod(_read_json_object)
@@ -164,6 +166,10 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         llm_runtime: LLMRuntime | None = None,
         proactive=None,
         scheduler=None,
+        ops_monitor=None,
+        tracer=None,
+        backup_manager=None,
+        config_history=None,
     ) -> None:
         self._admin_html = _read_admin_asset("admin.html")
         self._admin_assets = {
@@ -186,6 +192,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         self._llm_runtime = llm_runtime
         self._proactive = proactive
         self._scheduler = scheduler
+        self._init_ops(ops_monitor, tracer, backup_manager, config_history)
         self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
         self._demo_messages = demo_messages
@@ -206,6 +213,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
             middlewares=[self._handle_internal_error, self._validate_host],
             handler_args={"lingering_time": 0},
         )
+        self._register_ops(app)
         app.on_response_prepare.append(self._set_response_headers)
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/manifest.json", self._handle_manifest)
@@ -567,6 +575,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         if auth_err is not None:
             return auth_err
         body = await _read_json_object(request, max_bytes=4096)
+        expected = _expected(body)
         if body.keys() == {"reset"} and body["reset"] is True:
             tuning = {}
         elif body.keys() == {"tuning"}:
@@ -576,7 +585,7 @@ class AdminServer(SettingsHandlers, StickerHandlers):
         else:
             return web.json_response({"error": "请提交调参值或明确恢复默认。"}, status=400)
         try:
-            await asyncio.to_thread(self._settings.set_tts_tuning, tuning)
+            await self._save_config("tts_tuning", expected, self._settings.set_tts_tuning, tuning)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"tts_tuning": self._settings.get_tts_tuning()})

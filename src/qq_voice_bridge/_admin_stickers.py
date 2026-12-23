@@ -6,6 +6,7 @@ import logging
 from aiohttp import BodyPartReader, MultipartReader, StreamReader, web
 from aiohttp.http_exceptions import BadHttpMessage
 
+from ._admin_ops import _expected
 from .stickers import MAX_STICKER_BYTES, STICKER_CATEGORIES
 
 logger = logging.getLogger(__name__)
@@ -84,7 +85,9 @@ class StickerHandlers:
                     raise ValueError
             except (TypeError, ValueError, OverflowError):
                 return web.json_response({"error": "prob 必须是 0~1 的数字。"}, status=400)
-        saved_enabled, saved_prob = self._settings.set_sticker_settings(enabled=enabled, prob=prob)
+        saved_enabled, saved_prob = await self._save_config(
+            "stickers", _expected(body), self._settings.set_sticker_settings, enabled=enabled, prob=prob
+        )
         return web.json_response(
             {"sticker_enabled": saved_enabled, "sticker_prob": saved_prob}
         )

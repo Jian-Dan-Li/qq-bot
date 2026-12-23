@@ -11,6 +11,7 @@ from typing import Any
 
 from aiohttp import web
 
+from ._admin_ops import _expected
 from ._diagnostics import run_config_self_check
 from ._group_policy import is_group_id
 from ._llm_budget import BudgetLedger
@@ -216,22 +217,22 @@ class SettingsHandlers:
         if (error := self._check_auth(request)) is not None:
             return error
         body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
+        expected = _expected(body)
         reset = request.path.endswith("/policy") and body == {"reset": True} and body["reset"] is True
         try:
             if request.path.endswith("/pause"):
                 if body.keys() != {"paused"} or type(body["paused"]) is not bool:
                     raise ValueError
-                policy = self._settings.set_proactive_paused(body["paused"])
+                policy = await self._save_config("proactive_policy", expected, self._settings.set_proactive_paused, body["paused"])
             elif reset:
-                policy = self._settings.reset_proactive_policy()
+                policy = await self._save_config("proactive_policy", expected, self._settings.reset_proactive_policy)
             else:
                 if not body:
                     raise ValueError
-                policy = self._settings.set_proactive_policy(body)
+                policy = await self._save_config("proactive_policy", expected, self._settings.set_proactive_policy, body)
         except ValueError:
             return web.json_response({"error": "主动交互策略字段或值无效。"}, status=400)
-        if self._proactive is not None:
-            self._proactive.update_policy(policy, replace=True)
+        self._refresh_proactive()
         return web.json_response({"policy": policy})
 
     async def _handle_scheduler_tasks(self, request: web.Request) -> web.Response:
@@ -375,10 +376,11 @@ class SettingsHandlers:
         if request.method in {"GET", "HEAD"}:
             return self._llm_policy_response()
         body = await self._read_json_object(request, max_bytes=32 * 1024)
+        expected = _expected(body)
         if set(body) != {"revision", "policy"}:
             return web.json_response({"error": "请同时提交配置版本和策略。"}, status=400)
         try:
-            await asyncio.to_thread(self._settings.set_llm_policy, body["policy"], revision=body["revision"])
+            await self._save_config("llm_policy", expected, self._settings.set_llm_policy, body["policy"], revision=body["revision"])
         except ValueError:
             return web.json_response({"error": "策略或配置版本无效。"}, status=400)
         except LLMPolicyConflictError:
@@ -408,7 +410,7 @@ class SettingsHandlers:
             return auth_err
         body = await self._read_json_object(request, max_bytes=4096)
         try:
-            await asyncio.to_thread(self._settings.set_media_tools, body)
+            await self._save_config("media_tools", _expected(body), self._settings.set_media_tools, body)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(self._media_status())
@@ -470,6 +472,7 @@ class SettingsHandlers:
         if (auth_error := self._check_auth(request)) is not None:
             return auth_error
         body = await self._read_json_object(request, max_bytes=4096)
+        expected = _expected(body)
         if not body or body.keys() - {"voice_policy", "temp_policy"}:
             return web.json_response({"error": "请提交有效的语音或临时文件策略。"}, status=400)
         patches: dict[str, dict[str, Any]] = {}
@@ -483,10 +486,13 @@ class SettingsHandlers:
         except (OverflowError, RecursionError):
             return web.json_response({"error": "策略参数无效。"}, status=400)
         try:
-            if "voice_policy" in patches:
-                await asyncio.to_thread(self._settings.set_voice_policy, patches["voice_policy"])
-            if "temp_policy" in patches:
-                await asyncio.to_thread(self._settings.set_temp_policy, patches["temp_policy"])
+            def update_media():
+                if "voice_policy" in patches:
+                    self._settings.set_voice_policy(patches["voice_policy"])
+                if "temp_policy" in patches:
+                    self._settings.set_temp_policy(patches["temp_policy"])
+
+            await self._save_config("voice_media", expected, update_media)
         except ValueError:
             return web.json_response({"error": "策略参数无效。"}, status=400)
         except OSError:
@@ -569,16 +575,17 @@ class SettingsHandlers:
             return auth_err
 
         body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
+        expected = _expected(body)
         group_id = body.get("group_id")
         if not is_group_id(group_id) or group_id not in self._config.allowed_group_ids:
             return web.json_response({"error": "请选择白名单中的有效群号。"}, status=400)
 
         try:
             if body.keys() == {"group_id", "reset"} and body["reset"] is True:
-                await asyncio.to_thread(self._settings.reset_group_policy, group_id)
+                await self._save_config("group_policies", expected, self._settings.reset_group_policy, group_id)
             elif body.keys() == {"group_id", "policy"}:
-                await asyncio.to_thread(
-                    self._settings.set_group_policy, group_id, body["policy"],
+                await self._save_config(
+                    "group_policies", expected, self._settings.set_group_policy, group_id, body["policy"],
                     allowed_private_qq=self._config.allowed_private_qq,
                 )
             else:
@@ -601,6 +608,7 @@ class SettingsHandlers:
             return auth_err
 
         body = await self._read_json_object(request, max_bytes=_MAX_JSON_BYTES)
+        expected = _expected(body)
 
         account_id = str(body.get("account_id") or "").strip()
         mode = str(body.get("mode") or "").strip()
@@ -636,7 +644,8 @@ class SettingsHandlers:
             return web.json_response({"error": "voice_language 必须为 same 或 ja。"}, status=400)
 
         try:
-            saved_mode, version = self._settings.set_mode(
+            saved_mode, version = await self._save_config(
+                "mode", expected, self._settings.set_mode,
                 account_id,
                 mode,
                 active_account_id=session.account_id,
@@ -840,10 +849,11 @@ class SettingsHandlers:
         if auth_err is not None:
             return auth_err
         body = await self._read_json_object(request, max_bytes=1024)
+        expected = _expected(body)
         if body.keys() != {"keep_count", "max_age_days"}:
             return web.json_response({"error": "请提交 keep_count 和 max_age_days。"}, status=400)
         try:
-            policy = await asyncio.to_thread(self._settings.set_memory_backup_policy, **body)
+            policy = await self._save_config("memory_backup_policy", expected, self._settings.set_memory_backup_policy, **body)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except OSError:
@@ -989,14 +999,15 @@ class SettingsHandlers:
         if not self._config.agy_enabled:
             return web.json_response({"error": "当前未启用 Antigravity (AGY) 路由。"}, status=409)
         body = await self._read_json_object(request, max_bytes=1024)
+        expected = _expected(body)
         try:
             if body.keys() == {"reset"} and body["reset"] is True:
-                override = await asyncio.to_thread(self._settings.set_agy_model, "")
+                override = await self._save_config("agy_model", expected, self._settings.set_agy_model, "")
             elif body.keys() == {"model"}:
                 raw_model = body["model"]
                 if not isinstance(raw_model, str) or not raw_model.strip():
                     raise ValueError("模型名不能为空；如需恢复默认请提交 reset: true。")
-                override = await asyncio.to_thread(self._settings.set_agy_model, raw_model)
+                override = await self._save_config("agy_model", expected, self._settings.set_agy_model, raw_model)
             else:
                 raise ValueError("请提交 model 字段或 reset: true。")
         except ValueError as exc:
@@ -1032,19 +1043,20 @@ class SettingsHandlers:
                 "defaults": defaults,
             })
         body = await self._read_json_object(request, max_bytes=4096)
+        expected = _expected(body)
         if not body:
             return web.json_response({"error": "请提交对话策略字段或 reset: true。"}, status=400)
         try:
             if body.keys() == {"reset"} and body["reset"] is True:
-                updated = await asyncio.to_thread(self._settings.reset_dialogue_policy)
+                updated = await self._save_config("dialogue_policy", expected, self._settings.reset_dialogue_policy)
             elif body.keys() == {"dialogue_policy"}:
                 if not isinstance(body["dialogue_policy"], dict) or not body["dialogue_policy"]:
                     raise ValueError("dialogue_policy 必须为非空对象。")
-                updated = await asyncio.to_thread(
-                    self._settings.set_dialogue_policy, body["dialogue_policy"]
+                updated = await self._save_config(
+                    "dialogue_policy", expected, self._settings.set_dialogue_policy, body["dialogue_policy"]
                 )
             else:
-                updated = await asyncio.to_thread(self._settings.set_dialogue_policy, body)
+                updated = await self._save_config("dialogue_policy", expected, self._settings.set_dialogue_policy, body)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"dialogue_policy": updated, "defaults": defaults})

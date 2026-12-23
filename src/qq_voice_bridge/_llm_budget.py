@@ -441,6 +441,37 @@ class BudgetLedger:
             ).fetchall()
         return [{**dict(row), **self._rates(row)} for row in rows]
 
+    def ops_usage(self, hours=None, account_id=None):
+        """Aggregate in SQLite so a month of detail never enters the HTTP process heap."""
+        now = self._clock()
+        day = _shanghai_time(now).date().isoformat()
+        clause = "" if account_id is None else " AND account=?"
+        scope = () if account_id is None else (account_id,)
+        with self._lock:
+            tokens, calls = self._db.execute(
+                "SELECT COALESCE(SUM(input+output),0), COUNT(*) FROM attempts "
+                "WHERE day=? AND status NOT IN ('released','application_cache')", (day,),
+            ).fetchone()
+            usage = dict(tokens=tokens, calls=calls)
+            if hours is None:
+                return usage, []
+            rows = self._db.execute(
+                "SELECT model, purpose, COUNT(*), SUM(input+output) FROM attempts "
+                "WHERE ts>? AND ts<=? AND submitted=1 AND status!='reserved'" + clause +
+                " GROUP BY model, purpose", (now - hours * 3600, now, *scope),
+            ).fetchall()
+            if hours > _MIN_DETAIL_DAYS * 24:
+                # Archived records only have day/model granularity. Exclude partial
+                # boundary days and keep their missing purpose explicit.
+                start = (_shanghai_time(now).date() - timedelta(days=hours // 24 - 1)).isoformat()
+                rows.extend(self._db.execute(
+                    "SELECT model, 'archived', SUM(upstream_attempts), "
+                    "SUM(actual_input_tokens+actual_output_tokens+estimated_input_tokens+estimated_output_tokens) "
+                    "FROM daily_rollups WHERE day>=? AND day<=? AND upstream_attempts>0" + clause +
+                    " GROUP BY model", (start, day, *scope),
+                ).fetchall())
+        return usage, rows
+
     def query_metrics(self, range_key="24h", account_id=None, *, compact=False):
         if range_key not in {"24h", "7d"}:
             raise ValueError("Invalid metrics range")

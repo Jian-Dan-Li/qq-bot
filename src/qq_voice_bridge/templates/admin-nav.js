@@ -18,7 +18,8 @@ function syncRailNavAffordance() {
   if (!railNav) return;
   const sw = typeof railNav.scrollWidth === "number" ? railNav.scrollWidth : 0;
   const cw = typeof railNav.clientWidth === "number" ? railNav.clientWidth : 0;
-  const sl = typeof railNav.scrollLeft === "number" ? railNav.scrollLeft : 0;
+  // Clamp Safari overscroll before updating the edge masks.
+  const sl = Math.max(0, Math.min(sw - cw, Number(railNav.scrollLeft) || 0));
   const canScroll = sw > cw + 2;
   const hasLeft = canScroll && sl > 2;
   const hasRight = canScroll && (sl + cw) < (sw - 2);
@@ -117,6 +118,7 @@ if (railItems.length) {
   }
 }
 if (railNav && typeof railNav.addEventListener === "function") {
+  if (window.ResizeObserver) new window.ResizeObserver(syncRailNavAffordance).observe(railNav);
   railNav.addEventListener("scroll", syncRailNavAffordance, { passive: true });
   syncRailNavAffordance();
 }

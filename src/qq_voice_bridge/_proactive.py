@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import re
+import sqlite3
 import threading
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, time, timedelta, timezone, tzinfo
-from functools import lru_cache
+from pathlib import Path
 from secrets import token_hex
+from time import time as wall_time
 from typing import Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ._scheduler import resolve_timezone
 
 
 _PRIVATE_SCENES = frozenset({
@@ -50,21 +55,8 @@ def proactive_policy_defaults() -> dict:
     return deepcopy(_DEFAULTS)
 
 
-@lru_cache(maxsize=64)
 def _timezone(name: str) -> tzinfo:
-    offset = re.fullmatch(r"(?:UTC)?([+-])([01][0-9]|2[0-3]):([0-5][0-9])", name)
-    if offset:
-        delta = timedelta(hours=int(offset[2]), minutes=int(offset[3]))
-        return timezone(delta if offset[1] == "+" else -delta)
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        # Windows may have no IANA database. The default uses modern China time.
-        if name == "Asia/Shanghai":
-            return timezone(timedelta(hours=8))
-        if name in {"UTC", "Etc/UTC"}:
-            return timezone.utc
-        raise ValueError("Invalid or unavailable proactive timezone") from None
+    return resolve_timezone(name)
 
 
 def _identifier(value: object) -> str:
@@ -189,6 +181,9 @@ _OPT_OUT_COMMAND = re.compile(
     r"(?:别(?:再)?|不要(?:再)?|停止|暂停|关闭|取消|退订|屏蔽)"
     r"(?:给我|向我|再|一下|我的)*"
 )
+_RESUBSCRIBE_COMMAND = re.compile(
+    r"^(?:(?:麻烦|请|你|我想)[，,\s]*)*(?:重新(?:开启|打开|订阅|启用|接收)|恢复(?:订阅|接收)?)"
+)
 _OPT_OUT_SCENES = {
     "morning_greeting": r"早安|早上好|晨间问候",
     "night_greeting": r"晚安|晚上好|晚间问候",
@@ -196,22 +191,33 @@ _OPT_OUT_SCENES = {
     "study_plan": r"学习计划|学习提醒",
     "follow_up": r"跟进|回访",
     "custom_schedule": r"自定义(?:日程|提醒)|定时问候",
-    "reminder": r"(?:主动)?提醒|通知",
+    "reminder": r"提醒|通知",
+    "chime_in": r"插话",
+    "digest": r"(?:群聊)?日报|群聊总结",
 }
 
 
-def detect_proactive_opt_out(text: str) -> tuple[bool, str]:
-    """Return a recognized kind or 'all' for a general do-not-disturb command."""
-    command = _OPT_OUT_COMMAND.match(text.strip())
-    if not command:
-        return False, ""
-    remainder = text.strip()[command.end():]
-    if re.match(r"打扰我|主动(?:发(?:送)?消息|联系我|私聊|推送|交互|问候)|发主动消息", remainder):
-        return True, "all"
-    for kind, pattern in _OPT_OUT_SCENES.items():
-        if re.match(pattern, remainder):
-            return True, kind
+def _detect_command(text: str, command: re.Pattern) -> tuple[bool, str]:
+    value = text.strip().rstrip("。！!，, ")
+    match = command.match(value)
+    if match:
+        rest = value[match.end():].removesuffix("了").strip()
+        if re.fullmatch(r"主动(?:发(?:送)?消息|消息|联系我|私聊|推送|交互|问候)|发主动消息", rest):
+            return True, "all"
+        if command is _OPT_OUT_COMMAND and rest == "打扰我":
+            return True, "all"
+        for kind, pattern in _OPT_OUT_SCENES.items():
+            if re.fullmatch(rf"(?:主动)?(?:发(?:送)?)?(?:{pattern})(?:问候|提醒|消息)?", rest):
+                return True, kind
     return False, ""
+
+
+def detect_proactive_opt_out(text: str) -> tuple[bool, str]:
+    return _detect_command(text, _OPT_OUT_COMMAND)
+
+
+def detect_proactive_resubscribe(text: str) -> tuple[bool, str]:
+    return _detect_command(text, _RESUBSCRIBE_COMMAND)
 
 
 _COPY = {
@@ -241,13 +247,242 @@ def compose_proactive_text(kind: str, *, detail: str = "", recent_texts: tuple[s
 
 @dataclass
 class _ConversationHistory:
-    sent: deque[datetime] = field(default_factory=deque)
-    last_sent: datetime | None = None
-    unreplied: int = 0
+    sent: list[datetime]
+    last_sent: datetime
+    unreplied: int
 
 
 _HOUR = timedelta(hours=1)
 _RETENTION = timedelta(days=3)
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS proactive_opt_outs (
+    account_id TEXT NOT NULL, user_id TEXT NOT NULL, scene TEXT NOT NULL,
+    updated_at REAL NOT NULL, source TEXT NOT NULL, PRIMARY KEY(account_id,user_id,scene)
+);
+CREATE TABLE IF NOT EXISTS proactive_history (
+    account_id TEXT NOT NULL, scope TEXT NOT NULL, target_id TEXT NOT NULL,
+    last_sent REAL, unreplied INTEGER NOT NULL DEFAULT 0, last_activity REAL,
+    PRIMARY KEY(account_id,scope,target_id)
+);
+CREATE TABLE IF NOT EXISTS proactive_send_log (
+    account_id TEXT NOT NULL, scope TEXT NOT NULL, target_id TEXT NOT NULL, sent_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proactive_target ON proactive_send_log(account_id,scope,target_id,sent_at);
+CREATE INDEX IF NOT EXISTS proactive_sent ON proactive_send_log(sent_at);
+CREATE TABLE IF NOT EXISTS proactive_llm_usage (
+    account_id TEXT NOT NULL, used_at REAL NOT NULL, tokens INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proactive_budget ON proactive_llm_usage(account_id,used_at);
+CREATE INDEX IF NOT EXISTS proactive_used ON proactive_llm_usage(used_at);
+CREATE TABLE IF NOT EXISTS proactive_dedup (
+    account_id TEXT NOT NULL, scope TEXT NOT NULL, target_id TEXT NOT NULL,
+    dedup_key TEXT NOT NULL, expires_at REAL NOT NULL,
+    PRIMARY KEY(account_id,scope,target_id,dedup_key)
+);
+CREATE INDEX IF NOT EXISTS proactive_expiry ON proactive_dedup(expires_at);
+"""
+_TARGET = "account_id=? AND scope=? AND target_id=?"
+_USER = "account_id=? AND user_id=?"
+
+
+def _epoch(value) -> float:
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            raise ValueError("Expected an aware datetime")
+        return value.timestamp()
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("Invalid timestamp")
+    return float(value)
+
+
+class ProactiveStateStore:
+    """One SQLite database per deployment. Never expire refusals or unanswered streaks."""
+
+    # Only outstanding failures are retained across connection replacement.
+    _block_lock = threading.RLock()
+    _conservative_blocks: dict[tuple[object, str, str], set[str]] = {}
+
+    def __init__(self, path: str | Path = ":memory:", *, clock=wall_time):
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._identity = object() if str(path) == ":memory:" else Path(path).resolve()
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        try:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            # Bound storage without silently evicting live limits or user preferences.
+            self._db.execute("PRAGMA max_page_count=65536")
+            self._db.executescript(_SCHEMA)
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def _transaction(self):
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def integrity_ok(self) -> bool:
+        with self._lock:
+            try:
+                return self._db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            except (sqlite3.Error, OSError):
+                return False
+
+    def prune(self, now=None) -> None:
+        stamp = _epoch(self._clock() if now is None else now)
+        with self._transaction():
+            self._prune(stamp)
+
+    def _prune(self, stamp: float) -> None:
+        cutoff = stamp - _RETENTION.total_seconds()
+        for table, column, bound in (
+            ("proactive_dedup", "expires_at", stamp),
+            ("proactive_send_log", "sent_at", cutoff),
+            ("proactive_llm_usage", "used_at", cutoff),
+        ):
+            self._db.execute(
+                f"DELETE FROM {table} WHERE rowid IN "
+                f"(SELECT rowid FROM {table} WHERE {column}<=? ORDER BY {column} LIMIT 512)", (bound,),
+            )
+
+    def list_opt_outs(self, account_id, user_id=None) -> list[dict]:
+        params = (_identifier(account_id),)
+        clause = "account_id=?"
+        if user_id is not None:
+            clause = _USER
+            params += (_identifier(user_id),)
+        with self._lock:
+            return [dict(row) for row in self._db.execute(
+                f"SELECT * FROM proactive_opt_outs WHERE {clause} ORDER BY user_id,scene", params,
+            )]
+
+    def is_opted_out(self, account_id, user_id, scene) -> bool:
+        pair = (_identifier(account_id), _identifier(user_id))
+        with self._lock:
+            with self._block_lock:
+                if (self._identity, *pair) in self._conservative_blocks:
+                    return True
+            return self._db.execute(
+                f"SELECT 1 FROM proactive_opt_outs WHERE {_USER} AND scene IN ('all',?)",
+                (*pair, scene),
+            ).fetchone() is not None
+
+    def opt_out(self, account_id, user_id, scene="all", *, source="user") -> bool:
+        return self._change(_identifier(account_id), _identifier(user_id), scene, _identifier(source))
+
+    def resubscribe(self, account_id, user_id, scene="all") -> bool:
+        """Lift only user refusals. Authorization and administrator rules still apply."""
+        return self._change(_identifier(account_id), _identifier(user_id), scene, None)
+
+    def _block(self, account, user, scene):
+        with self._block_lock:
+            self._conservative_blocks.setdefault((self._identity, account, user), set()).add(scene)
+
+    def _change(self, account, user, scene, source) -> bool:
+        if not isinstance(scene, str) or (scene != "all" and scene not in _KINDS):
+            raise ValueError("Unknown proactive scene")
+        pair = account, user
+        with self._lock:
+            try:
+                with self._transaction() as db:
+                    if scene == "all":
+                        db.execute(f"DELETE FROM proactive_opt_outs WHERE {_USER}", pair)
+                    if source is not None:
+                        db.execute("INSERT OR REPLACE INTO proactive_opt_outs VALUES(?,?,?,?,?)",
+                                   (*pair, scene, _epoch(self._clock()), source))
+                    elif scene != "all":
+                        # Expand a blanket refusal atomically, preserving all other scenes.
+                        blanket = db.execute(
+                            f"SELECT updated_at,source FROM proactive_opt_outs WHERE {_USER} AND scene='all'", pair,
+                        ).fetchone()
+                        if blanket:
+                            db.executemany("INSERT OR IGNORE INTO proactive_opt_outs VALUES(?,?,?,?,?)",
+                                           ((*pair, other, *blanket) for other in _KINDS - {scene}))
+                        db.execute(f"DELETE FROM proactive_opt_outs WHERE {_USER} AND scene IN ('all',?)",
+                                   (*pair, scene))
+            except (sqlite3.Error, OSError):
+                self._block(account, user, scene)
+                return False
+            with self._block_lock:
+                key = (self._identity, *pair)
+                failed = self._conservative_blocks.get(key, set())
+                failed.discard(scene)
+                if scene == "all" or not failed:
+                    self._conservative_blocks.pop(key, None)
+            return True
+
+    def history(self, target, now):
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT last_sent,unreplied FROM proactive_history WHERE {_TARGET}", target,
+            ).fetchone()
+            if not row or row[0] is None:
+                return None
+            sent = [datetime.fromtimestamp(item[0], timezone.utc) for item in self._db.execute(
+                f"SELECT sent_at FROM proactive_send_log WHERE {_TARGET} AND sent_at>=?",
+                (*target, (now - _RETENTION).timestamp()),
+            )]
+            return _ConversationHistory(sent, datetime.fromtimestamp(row[0], timezone.utc), row[1])
+
+    def usage(self, account, now):
+        with self._lock:
+            return [(datetime.fromtimestamp(stamp, timezone.utc), tokens) for stamp, tokens in self._db.execute(
+                "SELECT used_at,tokens FROM proactive_llm_usage WHERE account_id=? AND used_at>=?",
+                (account, (now - _RETENTION).timestamp()),
+            )]
+
+    def duplicate(self, target, key, now):
+        with self._transaction() as db:
+            # Rowid order implements LRU independently of the absolute expiry.
+            return bool(db.execute(
+                "UPDATE proactive_dedup SET rowid=(SELECT MAX(rowid)+1 FROM proactive_dedup) "
+                f"WHERE {_TARGET} AND dedup_key=? AND expires_at>?", (*target, key, now.timestamp()),
+            ).rowcount)
+
+    def record_sent(self, target, now, key, ttl, capacity):
+        stamp = now.timestamp()
+        with self._transaction() as db:
+            self._prune(stamp)
+            db.execute("INSERT INTO proactive_send_log VALUES(?,?,?,?)", (*target, stamp))
+            db.execute(
+                "INSERT INTO proactive_history(account_id,scope,target_id,last_sent,unreplied) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(account_id,scope,target_id) DO UPDATE SET "
+                "last_sent=max(coalesce(last_sent,excluded.last_sent),excluded.last_sent), "
+                "unreplied=unreplied+excluded.unreplied", (*target, stamp, int(target[1] == "private")),
+            )
+            if key:
+                db.execute("INSERT OR REPLACE INTO proactive_dedup VALUES(?,?,?,?,?)",
+                           (*target, key, (now + ttl).timestamp()))
+                db.execute("DELETE FROM proactive_dedup WHERE rowid IN "
+                           "(SELECT rowid FROM proactive_dedup ORDER BY rowid DESC LIMIT -1 OFFSET ?)", (capacity,))
+
+    def record_usage(self, account, now, tokens):
+        with self._transaction() as db:
+            self._prune(now.timestamp())
+            db.execute("INSERT INTO proactive_llm_usage VALUES(?,?,?)", (account, now.timestamp(), tokens))
+
+    def record_activity(self, account, user, now):
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO proactive_history(account_id,scope,target_id,last_activity) VALUES(?,'private',?,?) "
+                "ON CONFLICT(account_id,scope,target_id) DO UPDATE SET unreplied=0,last_activity=excluded.last_activity",
+                (account, user, now.timestamp()),
+            )
 
 
 def _quiet_now(local: datetime, policy: dict) -> bool:
@@ -259,12 +494,13 @@ def _quiet_now(local: datetime, policy: dict) -> bool:
 
 
 class ProactiveEngine:
-    """Process-local state. The sender owns serialization of recheck/send/record."""
+    """The sender owns serialization of recheck/send/record."""
 
     def __init__(
         self, policy: dict | None = None, *, clock=lambda: datetime.now(timezone.utc),
         dedup_capacity: int = 512, dedup_ttl_sec: int = 3600, decision_capacity: int = 128,
         policy_source: Callable[[], dict] | None = None,
+        state_store: ProactiveStateStore | None = None,
     ) -> None:
         if any(type(value) is not int or value <= 0 for value in (dedup_capacity, dedup_ttl_sec, decision_capacity)):
             raise ValueError("Invalid proactive history limits")
@@ -274,10 +510,7 @@ class ProactiveEngine:
         self._clock = clock
         self._dedup_capacity = dedup_capacity
         self._dedup_ttl = timedelta(seconds=dedup_ttl_sec)
-        self._dedup = OrderedDict()
-        self._history = {}
-        self._llm_usage = {}
-        self._opt_outs = {}
+        self._store = state_store if state_store is not None else ProactiveStateStore(clock=clock)
         self._decisions = deque(maxlen=decision_capacity)
         self._stats = Counter()
         self._target_aliases = OrderedDict()
@@ -295,8 +528,8 @@ class ProactiveEngine:
         if self._policy_source is not None:
             current = self._policy_source()
             if current != self._source_snapshot:
-                self._source_snapshot = current
-                self._replace_policy(current)
+                self._source_snapshot = validate_proactive_policy(current)
+                self._replace_policy(self._source_snapshot)
 
     def update_policy(self, patch: dict, *, replace: bool = False) -> None:
         with self._lock:
@@ -326,15 +559,26 @@ class ProactiveEngine:
             self._policy.get(scope, {}).get(target, {}) for scope, target in zip(_OVERRIDES, targets)
         ))
 
-    def _expire_dedup(self, now: datetime) -> None:
-        for key, recorded in tuple(self._dedup.items()):
-            if now - recorded >= self._dedup_ttl:
-                del self._dedup[key]
+    def opt_out_user(self, account_id, user_id, scene="all", *, source="user") -> bool:
+        with self._lock:
+            try:
+                saved = self._store.opt_out(account_id, user_id, scene, source=source)
+            except (sqlite3.Error, OSError):
+                saved = False
+            if not saved:
+                self._store._block(_identifier(account_id), _identifier(user_id), scene)
+            return saved
 
-    @staticmethod
-    def _prune(events: deque, cutoff: datetime, *, usage: bool = False) -> None:
-        while events and (events[0][0] if usage else events[0]) < cutoff:
-            events.popleft()
+    def resubscribe_user(self, account_id, user_id, scene="all") -> bool:
+        with self._lock:
+            try:
+                return self._store.resubscribe(account_id, user_id, scene)
+            except (sqlite3.Error, OSError):
+                self._store._block(_identifier(account_id), _identifier(user_id), scene)
+                return False
+
+    def list_opt_outs(self, account_id, user_id=None) -> list[dict]:
+        return self._store.list_opt_outs(account_id, user_id)
 
     def _evaluate(self, request: ProactiveRequest, now: datetime) -> ProactiveDecision:
         layers = self._layers(request)
@@ -357,9 +601,8 @@ class ProactiveEngine:
             for layer in layers
         ):
             return ProactiveDecision(False, "denied")
-        opted_out = self._opt_outs.get((request.account_id, request.user_id), ())
         if request.opt_out or any(layer.get("opt_out") for layer in layers) or (
-            "all" in opted_out or request.kind in opted_out
+            request.user_id and self._store.is_opted_out(request.account_id, request.user_id, request.kind)
         ):
             return ProactiveDecision(False, "opt_out")
         user_allowlist = private_scene or bool(policy["allow_users"])
@@ -378,7 +621,7 @@ class ProactiveEngine:
                 return ProactiveDecision(False, "quiet_hours")
 
         target = self._target(request)
-        history = self._history.get(target)
+        history = self._store.history(target, now)
         sent = history.sent if history else ()
         enforced = configured if legacy_defaults else _FREQUENCY_FIELDS | _STREAK_FIELDS
         if "hourly_limit" in enforced and sum(stamp > now - _HOUR for stamp in sent) >= policy["hourly_limit"]:
@@ -387,7 +630,7 @@ class ProactiveEngine:
             stamp.astimezone(local.tzinfo).date() == local.date() for stamp in sent
         ) >= policy["daily_limit"]:
             return ProactiveDecision(False, "daily_limit")
-        if history and history.last_sent is not None:
+        if history:
             elapsed = (now - history.last_sent).total_seconds()
             if "min_interval_sec" in enforced and elapsed < policy["min_interval_sec"]:
                 return ProactiveDecision(False, "min_interval")
@@ -398,12 +641,8 @@ class ProactiveEngine:
                 and elapsed < policy["unreplied_cooldown_sec"]):
                 return ProactiveDecision(False, "unreplied_cooldown")
 
-        if request.dedup_key:
-            self._expire_dedup(now)
-            key = (target, request.dedup_key)
-            if key in self._dedup:
-                self._dedup.move_to_end(key)
-                return ProactiveDecision(False, "duplicate")
+        if request.dedup_key and self._store.duplicate(target, request.dedup_key, now):
+            return ProactiveDecision(False, "duplicate")
         if not request.session_online:
             return ProactiveDecision(False, "session_offline")
         if request.group_id and request.group_muted:
@@ -412,7 +651,7 @@ class ProactiveEngine:
             # Scope the shared budget by account and use its timezone for a stable day boundary.
             account_zone = _timezone(layers[1].get("timezone", layers[0].get("timezone", _DEFAULTS["timezone"])))
             budget_day = now.astimezone(account_zone).date()
-            usage = self._llm_usage.get(request.account_id, ())
+            usage = self._store.usage(request.account_id, now)
             active = [tokens for stamp, tokens in usage if stamp.astimezone(account_zone).date() == budget_day]
             used_tokens = sum(active)
             token_limit = policy["proactive_daily_token_limit"]
@@ -425,7 +664,10 @@ class ProactiveEngine:
         with self._lock:
             now = self._now()
             self._refresh_policy()
-            decision = self._evaluate(request, now)
+            try:
+                decision = self._evaluate(request, now)
+            except (sqlite3.Error, OSError):
+                decision = ProactiveDecision(False, "state_unavailable")
             target = self._target(request)
             if target not in self._target_aliases:
                 self._target_aliases[target] = token_hex(8)
@@ -442,30 +684,18 @@ class ProactiveEngine:
 
     def reverify_before_send(
         self, request: ProactiveRequest, *, session_online: bool | None = None,
-        group_muted: bool | None = None,
+        group_muted: bool | None = None, session_allowed: bool | None = None,
     ) -> ProactiveDecision:
-        live = {"session_online": session_online, "group_muted": group_muted}
+        live = {"session_online": session_online, "group_muted": group_muted, "session_allowed": session_allowed}
         return self.evaluate(replace(request, **{key: value for key, value in live.items() if value is not None}))
 
     def record_proactive_sent(self, request: ProactiveRequest) -> None:
         """Record only a successful delivery. A failed send remains retryable."""
         with self._lock:
             now = self._now()
+            self._store.record_sent(self._target(request), now, request.dedup_key,
+                                    self._dedup_ttl, self._dedup_capacity)
             self._stats["sent"] += 1
-            target = self._target(request)
-            history = self._history.setdefault(target, _ConversationHistory())
-            self._prune(history.sent, now - _RETENTION)
-            history.sent.append(now)
-            history.last_sent = now
-            if request.group_id is None:
-                history.unreplied += 1
-            if request.dedup_key:
-                self._expire_dedup(now)
-                key = (target, request.dedup_key)
-                self._dedup[key] = now
-                self._dedup.move_to_end(key)
-                if len(self._dedup) > self._dedup_capacity:
-                    self._dedup.popitem(last=False)
 
     def record_outcome(self, outcome: Literal["sent", "failed", "unknown", "degraded"]) -> None:
         if outcome not in ("sent", "failed", "unknown", "degraded"):
@@ -479,9 +709,7 @@ class ProactiveEngine:
             raise ValueError("Invalid proactive LLM usage")
         with self._lock:
             now = self._now()
-            usage = self._llm_usage.setdefault(request.account_id, deque())
-            self._prune(usage, now - _RETENTION, usage=True)
-            usage.append((now, tokens))
+            self._store.record_usage(request.account_id, now, tokens)
 
     def record_user_activity(self, account_id: str, user_id: str, text: str = "", *, is_real_message: bool = True) -> None:
         """Reset the private streak and apply any refusal in a real user message."""
@@ -490,11 +718,14 @@ class ProactiveEngine:
         account_id, user_id = _identifier(account_id), _identifier(user_id)
         opted_out, scope = detect_proactive_opt_out(text)
         with self._lock:
-            history = self._history.get((account_id, "private", user_id))
-            if history:
-                history.unreplied = 0
             if opted_out:
-                self._opt_outs.setdefault((account_id, user_id), set()).add(scope)
+                if not self.opt_out_user(account_id, user_id, scope):
+                    raise OSError("Could not persist proactive refusal")
+            else:
+                resume, scope = detect_proactive_resubscribe(text)
+                if resume and not self.resubscribe_user(account_id, user_id, scope):
+                    raise OSError("Could not persist proactive resubscription")
+            self._store.record_activity(account_id, user_id, self._now())
 
     def stats_snapshot(self) -> dict[str, int]:
         with self._lock:
