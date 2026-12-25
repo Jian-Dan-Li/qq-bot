@@ -55,6 +55,8 @@ class BuiltContext:
     soma_injected: bool = False
     soma_tokens: int = 0
     trimmed_sections: tuple[str, ...] = ()
+    soma_guidance: str = ""
+    message_input: str = ""
 
 
 class ContextBuilder:
@@ -278,10 +280,14 @@ class ContextBuilder:
         tail = "\n\n".join(
             part for part in (background_section, guidance_block, soma, required) if part
         )
+        message_input = "\n\n".join(
+            part for part in (background_section, required) if part
+        )
         return BuiltContext(
             stable, tail, kept_messages, persona_hash, "\n\n".join(sections.values()),
             len(memory_lines), memory_tokens, PromptCacheHelper.digest(memory_keys) if memory_keys else "",
             tuple(sorted(bridge_sources)), guidance,
             soma_injected=bool(soma), soma_tokens=tokens,
             trimmed_sections=("soma",) if source.soma_guidance and not soma else (),
+            soma_guidance=soma, message_input=message_input,
         )

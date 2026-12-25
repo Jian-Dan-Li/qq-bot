@@ -1082,6 +1082,7 @@ class AgyCliClient:
         handoff_summary: str = "",
         preserve_history: bool = False,
         dialogue_guidance: str = "",
+        soma_guidance: str = "",
     ) -> str:
         parts: list[str] = []
         if is_fresh_session:
@@ -1113,11 +1114,16 @@ class AgyCliClient:
             # Keep compact output format reminder on resumed turns so bilingual/sticker tags stay reliable.
             parts.append(f"【本轮回复格式提醒】\n{system_prompt}")
 
+        guidance_lines: list[str] = []
         guidance = (dialogue_guidance or "").strip()
         if guidance:
-            guidance_lines = [guidance]
-            if long_memory_block:
+            guidance_lines.append(guidance)
+            if long_memory_block and MEMORY_GUIDANCE not in guidance:
                 guidance_lines.append(MEMORY_GUIDANCE)
+        soma = (soma_guidance or "").strip()
+        if soma:
+            guidance_lines.append(soma)
+        if guidance_lines:
             parts.append("【本轮表达指引】\n" + "\n".join(guidance_lines))
 
         if staged_images:
@@ -1148,6 +1154,7 @@ class AgyCliClient:
         generation_is_current: Callable[[], bool] | None = None,
         memory_session_key: str = "",
         dialogue_guidance: str = "",
+        soma_guidance: str = "",
     ) -> str:
         runtime_budget = stream_budget
         is_probe = self._acquire_circuit_slot() if runtime_budget is None else False
@@ -1233,6 +1240,7 @@ class AgyCliClient:
                         handoff_summary=active_handoff if is_fresh else "",
                         preserve_history=runtime_budget is not None,
                         dialogue_guidance=dialogue_guidance,
+                        soma_guidance=soma_guidance,
                     )
                     timeout_sec = max(5.0, float(self._config.agy_timeout_sec))
                     turn_deadline = self._clock() + timeout_sec
@@ -1348,6 +1356,8 @@ class AgyCliClient:
         memory_session_key: str = "",
         handoff_context: CallContext | None = None,
         stateless: bool = False,
+        dialogue_guidance: str = "",
+        soma_guidance: str = "",
     ) -> tuple[str, UsageReport]:
         """Run one metered exchange and retain the AGY session for scoped conversations."""
         if account_id and chat_key and not stateless:
@@ -1360,12 +1370,15 @@ class AgyCliClient:
                     model_override=model_override, stream_budget=budget, handoff_context=handoff_context,
                     long_clear_generation=long_clear_generation, generation_is_current=generation_is_current,
                     memory_session_key=memory_session_key,
+                    dialogue_guidance=dialogue_guidance, soma_guidance=soma_guidance,
                 )
             except (AgyError, OSError) as exc:
                 raise self._runtime_error(exc, budget) from None
             return result, budget.usage or UsageReport(
                 max(budget.wrapped_input, estimate_tokens(system_prompt) + estimate_tokens(prompt)
-                    + estimate_tokens(leading_context) + sum(estimate_tokens(item.content) for item in history)
+                    + estimate_tokens(leading_context) + estimate_tokens(dialogue_guidance)
+                    + estimate_tokens(soma_guidance)
+                    + sum(estimate_tokens(item.content) for item in history)
                     + 1024 * len(images)),
                 estimate_tokens(result), source="estimated",
             )
@@ -1384,6 +1397,7 @@ class AgyCliClient:
             composed = self._compose_turn_prompt(
                 is_fresh_session=True, system_prompt=system_prompt, user_prompt=prompt,
                 history=history, long_memory_block=leading_context, staged_images=staged, preserve_history=True,
+                dialogue_guidance=dialogue_guidance, soma_guidance=soma_guidance,
             )
             budget.wrapped_input = estimate_tokens(composed) + 1024 * len(staged)
             try:
@@ -1437,6 +1451,7 @@ class AgyCliClient:
         generation_is_current: Callable[[], bool] | None = None,
         clear_generation: int | tuple = 0,
         long_clear_generation: tuple[int, int, int] | None = None,
+        soma_guidance: str = "",
     ) -> tuple[str, str | None]:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1469,6 +1484,7 @@ class AgyCliClient:
             clear_generation=clear_generation,
             long_clear_generation=long_clear_generation,
             dialogue_guidance=guidance,
+            soma_guidance=soma_guidance,
         )
         stripped, chosen = extract_sticker_tag(raw, allowed_categories=valid_cats)
         preserve_structure = bool(guidance) and decision.intent.is_serious
@@ -1507,6 +1523,7 @@ class AgyCliClient:
         generation_is_current: Callable[[], bool] | None = None,
         clear_generation: int | tuple = 0,
         long_clear_generation: tuple[int, int, int] | None = None,
+        soma_guidance: str = "",
     ) -> BilingualReply:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1538,6 +1555,7 @@ class AgyCliClient:
             clear_generation=clear_generation,
             long_clear_generation=long_clear_generation,
             dialogue_guidance=guidance,
+            soma_guidance=soma_guidance,
         )
         preserve_structure = bool(guidance) and decision.intent.is_serious
         parsed = _parse_bilingual_json(raw)

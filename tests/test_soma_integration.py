@@ -518,3 +518,64 @@ async def test_background_invocations_strip_soma(stack):
         ctx = CallContext(ACCOUNT, "private", USER, USER, purpose)
         await s.runtime.invoke(ctx, ContextInput("prompt", soma_guidance="forbidden", soma_token_budget=90))
         assert "forbidden" not in s.complete.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_agy_separates_guidance_from_user_message(stack, monkeypatch):
+    from qq_voice_bridge._persona_engine import MEMORY_GUIDANCE
+    from qq_voice_bridge.agy_client import AgyCliClient
+
+    s = stack
+    cfg = replace(s.cfg, agy_enabled=True, agy_warm_pool_size=0)
+    agy = AgyCliClient(cfg, settings=s.settings)
+    captured: list[str] = []
+
+    monkeypatch.setattr(agy, "_binary_path", lambda: "agy")
+    monkeypatch.setattr(agy, "_ensure_sandbox", lambda: cfg.agy_sandbox_dir)
+
+    async def fake_oneshot(prompt_text, **kwargs):
+        captured.append(prompt_text)
+        return "在呢，刚忙完。", "conv-1"
+
+    monkeypatch.setattr(agy, "_run_oneshot_turn", fake_oneshot)
+    runtime = LLMRuntime(cfg, s.settings, ledger=s.runtime.ledger, agy_client=agy)
+    plan = SomaExpressionPlan(inject=True, guidance="轻声简洁，完整回应对方的意思。", token_budget=40, state_fingerprint="fp1")
+    ctx = CallContext(ACCOUNT, "private", USER, USER, "chat", provider="agy")
+    source = ContextInput(
+        "你好呀",
+        account_id=ACCOUNT,
+        chat_key=f"private:{USER}",
+        memory_items=({"id": 1, "revision": 1, "content": "对方喜欢喝美式咖啡"},),
+    )
+
+    # 1. Scoped AGY session: guidance sits in its own block BEFORE 【对方最新消息】.
+    await runtime.generate_conversation(ctx, source, soma_plan=plan)
+    scoped_prompt = captured[-1]
+    assert scoped_prompt.count("【本轮表达指引】") == 1
+    assert scoped_prompt.count(MEMORY_GUIDANCE) == 1
+    assert scoped_prompt.index("【本轮表达指引】") < scoped_prompt.index("【对方最新消息】")
+    before_user, after_user = scoped_prompt.split("【对方最新消息】\n", 1)
+    assert "轻声简洁，完整回应对方的意思。" in before_user
+    assert "自然回应问候。" in before_user
+    assert after_user == "你好呀"
+
+    # 2. Stateless AGY oneshot: same clean separation.
+    await runtime.generate_conversation(
+        replace(ctx, purpose="ask", stateless=True),
+        replace(source, memory_items=()),
+        soma_plan=plan,
+    )
+    stateless_prompt = captured[-1]
+    assert stateless_prompt.count("【本轮表达指引】") == 1
+    assert MEMORY_GUIDANCE not in stateless_prompt
+    before_stateless, after_stateless = stateless_prompt.split("【对方最新消息】\n", 1)
+    assert "轻声简洁，完整回应对方的意思。" in before_stateless
+    assert after_stateless == "你好呀"
+
+    # 3. Raw dialogue mode with no Soma injection emits no 【本轮表达指引】 block at all.
+    s.settings.set_dialogue_policy({"mode": "raw"})
+    await runtime.generate_conversation(ctx, replace(source, memory_items=()), soma_plan=None)
+    raw_prompt = captured[-1]
+    assert "【本轮表达指引】" not in raw_prompt
+    assert raw_prompt.endswith("【对方最新消息】\n你好呀")
+    await runtime.close()

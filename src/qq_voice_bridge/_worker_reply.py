@@ -749,6 +749,7 @@ async def prepare_reply(
                 soma = None
 
         legacy_built = None
+        legacy_soma_guidance = ""
         if runtime is None:
             plan = soma.plan if soma and soma.mode == "active" and soma.plan.inject else None
             if memory_items or plan:
@@ -761,7 +762,7 @@ async def prepare_reply(
                 long_memory_block = legacy_built.leading_context
                 if legacy_built.soma_injected:
                     # Keep per-turn guidance out of the stable AGY persona/session key.
-                    llm_prompt = f"{plan.guidance}\n\n{llm_prompt}"
+                    legacy_soma_guidance = plan.guidance
             effective_persona = f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
 
         if runtime is not None:
@@ -829,11 +830,17 @@ async def prepare_reply(
                 isolation["clear_generation"] = structured.clear_generation
             if _accepts_keyword(method, "long_clear_generation"):
                 isolation["long_clear_generation"] = structured.long_clear_generation
+            agy_turn_prompt = llm_prompt
+            if legacy_soma_guidance:
+                if _accepts_keyword(method, "soma_guidance"):
+                    isolation["soma_guidance"] = legacy_soma_guidance
+                else:
+                    agy_turn_prompt = f"{legacy_soma_guidance}\n\n{llm_prompt}"
             try:
                 if use_ja_voice:
                     with worker._stage("llm"):
                         bilingual = await worker._agy.generate_bilingual_ja_reply(
-                            llm_prompt,
+                            agy_turn_prompt,
                             account_id=task.account_id,
                             chat_key=task.chat_key,
                             history=history,
@@ -860,7 +867,7 @@ async def prepare_reply(
                 else:
                     with worker._stage("llm"):
                         reply_text, chosen_sticker = await worker._agy.generate_reply_with_sticker(
-                            llm_prompt,
+                            agy_turn_prompt,
                             account_id=task.account_id,
                             chat_key=task.chat_key,
                             history=history,
@@ -893,6 +900,8 @@ async def prepare_reply(
             return _cancelled_reply("memory_context_changed")
 
         if runtime is None and not answered_by_agy:
+            if legacy_soma_guidance:
+                llm_prompt = f"{legacy_soma_guidance}\n\n{llm_prompt}"
             cloud_vision_images = (
                 vision_images if worker._config.llm_provider.lower() == "gemini" else []
             )

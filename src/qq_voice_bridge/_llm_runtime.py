@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
 import uuid
@@ -194,10 +195,28 @@ class LLMRuntime:
                 self._agy_client = AgyCliClient(self.config, settings=self.settings)
             session_key = context.memory_session_key
             complete = self._agy_client.complete_with_meta
-            if getattr(complete, "__func__", None) is not _AGY_COMPLETE:
+            is_native_agy = getattr(complete, "__func__", None) is _AGY_COMPLETE
+            if not is_native_agy:
                 mark_llm_submitted()
+            split_guidance = is_native_agy
+            if not split_guidance:
+                try:
+                    params = inspect.signature(complete).parameters
+                    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    split_guidance = has_var_kw or (
+                        "dialogue_guidance" in params and "soma_guidance" in params
+                    )
+                except (TypeError, ValueError):
+                    split_guidance = False
+            agy_prompt = (built.message_input or built.dynamic_input) if split_guidance else built.dynamic_input
+            guidance_kwargs: dict[str, str] = {}
+            if split_guidance:
+                if built.dialogue_guidance:
+                    guidance_kwargs["dialogue_guidance"] = built.dialogue_guidance
+                if built.soma_guidance:
+                    guidance_kwargs["soma_guidance"] = built.soma_guidance
             return await complete(
-                built.stable_prefix, built.dynamic_input, history=history, images=images,
+                built.stable_prefix, agy_prompt, history=history, images=images,
                 model_override=profile.model,
                 account_id=ctx.account_id if ctx.purpose in {"chat", "ask", "chime"} else "",
                 chat_key=context.chat_key,
@@ -208,6 +227,7 @@ class LLMRuntime:
                 long_clear_generation=context.long_clear_generation,
                 generation_is_current=context.generation_is_current,
                 **({"memory_session_key": session_key} if session_key else {}),
+                **guidance_kwargs,
                 handoff_context=replace(
                     ctx, purpose="handoff", provider="", images=(), required_capabilities=frozenset(),
                     agy_origin=True, cloud_only=True,
