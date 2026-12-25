@@ -311,6 +311,7 @@ class SettingsHandlers:
             tts_client=self._tts, temp_media=self._temp_media,
             proactive_state=getattr(self._worker, "proactive_state", None),
             backup_manager=self._backup_manager,
+            soma_engine=getattr(self, "_soma_engine", None),
         )
         return web.json_response(result)
 
@@ -734,6 +735,28 @@ class SettingsHandlers:
             "messages": [{"index": index, **asdict(msg)} for index, msg in enumerate(messages)],
         })
 
+    def _invalidate_soma_memory(self, account, *, chat_key="", memory_id="",
+                                memory_ids=(), scope_clear=False):
+        if self._soma_engine is None:
+            return True
+        try:
+            checker = getattr(self._soma_engine, "invalidate_memory_events_status", None)
+            if callable(checker):
+                result = checker(account, chat_key=chat_key, memory_id=memory_id,
+                                 memory_ids=memory_ids, scope_clear=scope_clear)
+                if not result.get("ok"):
+                    logger.warning("Soma memory event invalidation queued or degraded (%s).",
+                                   result.get("code", ""))
+                return bool(result.get("ok"))
+            self._soma_engine.invalidate_memory_events(
+                account, chat_key=chat_key, memory_id=memory_id,
+                memory_ids=memory_ids, scope_clear=scope_clear,
+            )
+            return True
+        except Exception:
+            logger.warning("Soma memory event invalidation unavailable.")
+            return False
+
     async def _handle_delete_item(self, request: web.Request) -> web.Response:
         auth_err = self._check_auth(request)
         if auth_err is not None:
@@ -756,6 +779,9 @@ class SettingsHandlers:
             removed = await asyncio.to_thread(
                 self._worker.memory.delete_message,
                 account, chat_key, index, expected_revision=revision,
+                **({"on_deleted": lambda memory_id: self._invalidate_soma_memory(
+                    account, chat_key=chat_key.strip(), memory_id=memory_id, scope_clear=False,
+                )} if self._soma_engine is not None else {}),
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=409)
@@ -786,15 +812,19 @@ class SettingsHandlers:
             cleared = await asyncio.to_thread(
                 self._worker.memory.clear_chat, active_account, chat_key
             )
+            await asyncio.to_thread(self._invalidate_soma_memory, active_account,
+                                    chat_key=chat_key.strip(), scope_clear=True)
             await self._worker.reset_agy_session(active_account, chat_key)
         elif body.keys() == {"scope", "account_id"} and body["scope"] == "account" and valid_account:
             if account_id.strip() != active_account:
                 return web.json_response({"error": "只能清理当前活跃账号的记忆。"}, status=409)
             cleared = await asyncio.to_thread(self._worker.memory.clear_all, active_account)
+            await asyncio.to_thread(self._invalidate_soma_memory, active_account, scope_clear=True)
             await self._worker.reset_all_agy_sessions(active_account)
         elif body.keys() == {"scope", "confirm"} and body["scope"] == "all" and body["confirm"] is True:
             # Cross-account wipes are forbidden: "all" only clears the active account.
             cleared = await asyncio.to_thread(self._worker.memory.clear_all, active_account)
+            await asyncio.to_thread(self._invalidate_soma_memory, active_account, scope_clear=True)
             await self._worker.reset_all_agy_sessions(active_account)
         else:
             return web.json_response({"error": "请明确指定会话、账号或已确认的全量清理范围。"}, status=400)
@@ -949,9 +979,17 @@ class SettingsHandlers:
             "delete": store.delete_fact,
         }[action]
 
+        def invalidate_evidence(chat_key, event_ids):
+            self._invalidate_soma_memory(
+                session.account_id, chat_key=chat_key, memory_ids=event_ids, scope_clear=False,
+            )
+
         def mutate():
             if not self._long_memory_session_current(request, session):
                 raise AccountMismatchError("Active account changed")
+            if action == "delete" and self._soma_engine is not None:
+                return store.delete_fact(session.account_id, fact_id, expected_revision=revision,
+                                         on_deleted=invalidate_evidence)
             return method(session.account_id, fact_id, expected_revision=revision, **changes)
 
         try:
@@ -983,8 +1021,10 @@ class SettingsHandlers:
             cleared = await asyncio.to_thread(
                 self._worker.long_memory.clear_chat_facts, account, chat_key.strip()
             )
+            await asyncio.to_thread(self._invalidate_soma_memory, account, chat_key=chat_key.strip())
         elif body.keys() == {"scope", "confirm"} and body["scope"] == "account" and body["confirm"] is True:
             cleared = await asyncio.to_thread(self._worker.long_memory.clear_all_facts, account)
+            await asyncio.to_thread(self._invalidate_soma_memory, account)
         else:
             return web.json_response({"error": "请明确指定要清空的会话或确认清空当前账号长期记忆。"}, status=400)
         return web.json_response({"cleared": cleared})

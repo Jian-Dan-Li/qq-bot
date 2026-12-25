@@ -125,7 +125,11 @@ async def handle_memory_command(worker, task, mode, mode_version, start_ts) -> b
         message = "这条内容可能包含隐私信息，就不替你保存啦。"
     else:
         try:
-            message = _apply_memory_intent(store, task, intent, _persona_hash(persona))
+            message = await asyncio.to_thread(
+                _apply_memory_intent,
+                store, task, intent, _persona_hash(persona),
+                invalidate=lambda fact, event_ids: _invalidate_fact_soma(worker, task, fact.chat_key or task.chat_key, event_ids),
+            )
         except FactRevisionConflictError:
             message = "记忆刚有变化，请重新指定要操作的编号。"
         except (OSError, ValueError, sqlite3.Error):
@@ -135,7 +139,59 @@ async def handle_memory_command(worker, task, mode, mode_version, start_ts) -> b
     return True
 
 
-def _apply_memory_intent(store, task, intent, persona):
+def _fact_evidence_ids(store, account_id, fact):
+    ids = []
+    getter = getattr(store, "evidence_event_ids", None)
+    if callable(getter):
+        ids.extend(getter(account_id, fact.id))
+    if fact.evidence_event_id:
+        ids.append(fact.evidence_event_id)
+    # Never substitute integer fact.id as a OneBot event id.
+    return list(dict.fromkeys(value for value in ids if value))
+
+
+def _invalidate_fact_soma(worker, task, chat_key, event_ids):
+    """Invalidate all OneBot evidence event ids for a deleted/corrected fact.
+
+    Never substitutes the integer fact.id and never widens to a scope clear.
+    """
+    return _invalidate_soma(
+        worker, task, chat_key=chat_key, memory_ids=tuple(event_ids), scope_clear=False,
+    )
+
+
+def _invalidate_soma(worker, task, memory_id="", *, chat_key=None, memory_ids=(), scope_clear=None):
+    """Invalidate Soma evidence for a memory mutation, including while Soma is off.
+
+    Returns True only when the invalidation was applied. A queued/degraded
+    invalidation is recorded explicitly instead of being treated as success.
+    """
+    engine = worker._soma_engine
+    if engine is None:
+        return True
+    scope = task.chat_key if chat_key is None else chat_key
+    clear = (not memory_id and not memory_ids) if scope_clear is None else scope_clear
+    try:
+        checker = getattr(engine, "invalidate_memory_events_status", None)
+        if callable(checker):
+            result = checker(
+                task.account_id, chat_key=scope, memory_id=memory_id,
+                memory_ids=memory_ids, scope_clear=clear,
+            )
+            if not result.get("ok"):
+                logger.warning("Soma event invalidation queued or degraded (%s).", result.get("code", ""))
+            return bool(result.get("ok"))
+        engine.invalidate_memory_events(
+            task.account_id, chat_key=scope, memory_id=memory_id,
+            memory_ids=memory_ids, scope_clear=clear,
+        )
+        return True
+    except Exception:
+        logger.warning("Soma event invalidation unavailable.")
+        return False
+
+
+def _apply_memory_intent(store, task, intent, persona, *, invalidate=None):
     account, chat, speaker = task.account_id, task.chat_key, task.sender_id
     category = "member" if task.chat_type == "group" else "fact"
     generation = store.get_clear_generation(account, chat)
@@ -206,7 +262,10 @@ def _apply_memory_intent(store, task, intent, persona):
             normalize_memory_text(fact.content), memory_value(fact.content, fact.slot),
         }:
             return f"找到一条可能的记忆，请用「忘记 #{fact.id}」确认。"
+        event_ids = _fact_evidence_ids(store, account, fact)
         removed = store.delete_fact(account, fact.id, expected_revision=fact.revision)
+        if removed and invalidate:
+            invalidate(fact, event_ids)
         return "已经忘掉这条记忆啦。" if removed else "这条记忆已找不到了。"
     if assertion and assertion.kind == "temporary_state" and fact.kind != "temporary_state":
         return "这次描述的是临时状态，原来的长期记忆保留。"
@@ -215,6 +274,7 @@ def _apply_memory_intent(store, task, intent, persona):
     if intent.slot:
         replacement = f"把我的{target}改成{replacement}"
     normalized = normalize_memory_text(replacement)
+    event_ids = _fact_evidence_ids(store, account, fact)
     result = store.add_fact(
         account, chat, normalized, source="manual", speaker_id=speaker, subject_id=speaker,
         persona_key=fact.persona_key, category=fact.category, kind=assertion.kind if assertion else fact.kind,
@@ -223,6 +283,8 @@ def _apply_memory_intent(store, task, intent, persona):
         event_id=task.message_id or task.request_id, expected_generation=generation,
         is_correction=True, replaces_fact=(fact.id, fact.revision), source_type="command",
     )
+    if result and invalidate:
+        invalidate(fact, event_ids)
     return "已经更正这条记忆啦。" if result else "没有保存这次更正，请检查所填内容。"
 
 
@@ -351,6 +413,7 @@ async def handle_clear(
     message: str,
 ) -> None:
     cleared = worker._memory.clear_chat(task.account_id, task.chat_key)
+    await asyncio.to_thread(_invalidate_soma, worker, task, "", scope_clear=True)
     await worker.reset_agy_session(task.account_id, task.chat_key)
     if mode == "voice":
         try:

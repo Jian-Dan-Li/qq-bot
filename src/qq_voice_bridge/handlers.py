@@ -528,6 +528,9 @@ class MessageHandler:
                 is_quote_only=not plain_text and bool(quoted_context),
                 proactive_saved=proactive_saved,
                 has_message_context=has_message_context,
+                is_forwarded=bool(forward_ids),
+                is_bot_text=(sender_id == account_id),
+                has_quote=bool(reply_ids),
             )
             return await self._enqueue(task)
 
@@ -553,6 +556,8 @@ class MessageHandler:
             policy=policy,
             quoted_sender_id=quoted_sender_id,
             has_message_context=has_message_context,
+            is_forwarded=bool(forward_ids),
+            has_quote=bool(reply_ids),
         )
 
     def _check_group_cooldown(

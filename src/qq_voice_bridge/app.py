@@ -43,6 +43,7 @@ from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from .settings import AccountSettingsStore
 from .stickers import StickerStore
 from .tts_client import GPTSoVITSClient
+from .soma import SomaEngine
 from .worker import BridgeWorker
 
 logger = logging.getLogger(__name__)
@@ -184,6 +185,7 @@ class BridgeApplication:
                 memory_file=demo_root / "memory.json",
                 long_memory_file=demo_root / "long_memory.db",
                 llm_budget_file=Path(":memory:"),
+                soma_db_file=demo_root / "soma.db",
                 scheduler_db_file=demo_root / "scheduler.db",
                 proactive_state_db_file=demo_root / "proactive_state.db",
                 backups_dir=demo_root / "backups",
@@ -198,7 +200,7 @@ class BridgeApplication:
             config = replace(config, **demo_overrides)
 
         defaults = BridgeConfig()
-        for key in ("llm_budget_file", "scheduler_db_file", "proactive_state_db_file",
+        for key in ("soma_db_file", "llm_budget_file", "scheduler_db_file", "proactive_state_db_file",
                     "backups_dir", "config_history_file"):
             path = getattr(config, key)
             if path == getattr(defaults, key):
@@ -207,6 +209,7 @@ class BridgeApplication:
         self._settings = AccountSettingsStore(
             config.settings_file,
             allowed_private_qq=config.allowed_private_qq,
+            default_soma_mode=config.soma_mode,
             default_persona=config.bot_persona,
             default_voice_prob=config.occasional_voice_prob,
             default_voice_language=config.voice_language,
@@ -214,6 +217,20 @@ class BridgeApplication:
             default_sticker_prob=config.sticker_prob,
             default_multi_bubble_enabled=config.multi_bubble_enabled,
         )
+        # Pass the path so the engine opens SomaStore lazily and guards corrupt files.
+        def allowed_scope(scope):
+            if scope.chat_type == "group":
+                return scope.scope_key.removeprefix("group:") in config.allowed_group_ids
+            user = scope.scope_key.removeprefix("private:")
+            return user in config.allowed_private_qq and scope.sender_id in ("", user)
+
+        self.soma_engine = SomaEngine(
+            config.soma_db_file, policy_provider=self._settings.get_soma_policy,
+            rollout_provider=self._settings.get_soma_rollout, access_checker=allowed_scope,
+        )
+        self._settings.bind_soma_rollout(self.soma_engine.update_rollout)
+        if self._demo_dir is not None:
+            self._demo_dir._resources.callback(self.soma_engine.stop)
         self._ops_monitor = RuntimeOpsMonitor()
         self._tracer = RequestTracer(timer=time.perf_counter)
         self._config_history = ConfigHistoryStore(config.config_history_file)
@@ -225,6 +242,7 @@ class BridgeApplication:
             sources={
                 "account_modes.json": config.settings_file, "memory.json": config.memory_file,
                 "long_memory.db": config.long_memory_file, "llm_budget.db": config.llm_budget_file,
+                "soma.db": config.soma_db_file,
                 "scheduler.db": config.scheduler_db_file, "proactive_state.db": config.proactive_state_db_file,
             },
         )
@@ -306,6 +324,7 @@ class BridgeApplication:
             temp_manager=self._temp_media,
         )
         self._worker = BridgeWorker(
+            soma_engine=self.soma_engine,
             ops_monitor=self._ops_monitor, tracer=self._tracer,
             image_gen_client=self._image_gen,
             image_gen_quota=ImageGenQuotaGuard(
@@ -331,6 +350,7 @@ class BridgeApplication:
         self._handler_account_id = transport.session_state.account_id
         self._install_handler()
         self._admin = AdminServer(
+            soma_engine=self.soma_engine,
             ops_monitor=self._ops_monitor, tracer=self._tracer,
             backup_manager=self._backup_manager, config_history=self._config_history,
             config=config,
@@ -383,6 +403,7 @@ class BridgeApplication:
             scheduler=self._scheduler, proactive=self._settings.get_proactive_policy(),
             llm_runtime=self._llm_runtime, tts_client=self._tts, temp_media=self._temp_media,
             proactive_state=self._proactive_state, backup_manager=self._backup_manager,
+            soma_engine=self.soma_engine,
         )
 
     async def _dispatch_scheduled_task(self, claim: dict) -> DispatchResult:
@@ -589,10 +610,15 @@ class BridgeApplication:
         manager = self._backup_manager
         manager.policy = policy = self._settings.get_backup_policy()
         audit = manager.run_wal_maintenance()
-        if any(db["status"] not in ("ok", "missing") for db in audit["databases"].values()):
+        faults = {name: db for name, db in audit["databases"].items()
+                  if db["status"] not in ("ok", "missing")}
+        if faults:
             self._ops_monitor.record_error("sqlite", "database_error")
-            return
-        self._ops_monitor.mark_service_recovered("sqlite")
+            # A Soma database fault must not abort backups of unrelated databases.
+            if any(name != "soma.db" for name in faults):
+                return
+        else:
+            self._ops_monitor.mark_service_recovered("sqlite")
         self._proactive_state.prune()
         if not policy["enabled"]:
             return
@@ -619,6 +645,17 @@ class BridgeApplication:
                 raise
             await asyncio.sleep(300)
 
+    async def _soma_tick(self, *, sleep=asyncio.sleep) -> None:
+        while True:
+            await sleep(60)
+            if self.soma_engine.get_policy().mode != "off":
+                engine = self.soma_engine
+                runner = getattr(engine, "run_async", None)
+                if callable(runner):
+                    await runner(engine.tick_once)
+                else:
+                    await asyncio.to_thread(engine.tick_once)
+
     async def start(self) -> None:
         self._config.outbox_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -641,6 +678,7 @@ class BridgeApplication:
             registry.start("daily-digest", self._digest.run, controllable=True)
             registry.start("llm-budget-maintenance", self._periodic_budget_maintenance)
             registry.start("backup-maintenance", self._periodic_backup_maintenance, controllable=True)
+        registry.start("soma-tick", self._soma_tick)
         registry.start("outbox-cleanup", self._periodic_cleanup_loop, controllable=True)
 
     async def stop(self) -> None:
@@ -672,6 +710,9 @@ class BridgeApplication:
             if self._demo_transport is not None:
                 await _stop_step("demo-transport", self._demo_transport.stop)
             await _stop_step("worker", self._worker.stop)
+            self.soma_engine.request_stop()
+            import asyncio as _asyncio
+            await _stop_step("soma", lambda: _asyncio.to_thread(self.soma_engine.stop))
             await _stop_step("llm-runtime", self._llm_runtime.close)
             if self._agy is not None:
                 await _stop_step("agy", self._agy.close)

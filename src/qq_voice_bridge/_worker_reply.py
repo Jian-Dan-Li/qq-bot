@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from logging import Logger
 from typing import TYPE_CHECKING, Awaitable, Callable, Collection, Sequence
 
+from .soma import SomaExpressionPlan, SomaScope
 from ._bilibili import is_allowed_cover_url
 from ._group_message import OWNER_ONLY_COMMANDS
 from ._worker_commands import handle_memory_command, handle_proactive_and_reminder_command
@@ -70,6 +71,7 @@ def _align_voice_emotion(
     reply_text: str,
     available: Sequence[str],
     infer_fn: Callable[[str, Sequence[str]], str],
+    *, soma_hint: str = "",
 ) -> str | None:
     if not available:
         return None
@@ -83,7 +85,11 @@ def _align_voice_emotion(
         return "soft"
     for candidate in _DIALOGUE_TO_VOICE_EMOTION.get(dialogue_emotion, ()):
         if candidate in avail_map:
+            if candidate == "normal" and soma_hint and soma_hint in available:
+                return soma_hint
             return candidate
+    if soma_hint and soma_hint in available:
+        return soma_hint
     return inferred or next(iter(avail_map.values()))
 
 
@@ -239,6 +245,101 @@ async def handle_local_chat_command(worker, task, mode, mode_version, start_ts) 
     if await handle_proactive_and_reminder_command(worker, task, mode, mode_version, start_ts):
         return True
     return await handle_memory_command(worker, task, mode, mode_version, start_ts)
+
+
+@dataclass
+class SomaTurn:
+    scope: SomaScope
+    event_id: str
+    generation: int
+    mode: str
+    revision: int
+    intent: str
+    plan: SomaExpressionPlan
+    scoreable: bool
+    current: Callable[[], bool]
+    tokens: int = 0
+    confirmed: bool = False
+    delivered: bool = False
+    fallback: bool = False
+    failure: str = ""
+    used_soma: bool = False
+    policy_mode: str = ""
+    rollout_revision: int = 0
+    any_core_delivered: bool = False
+    any_sticker_delivered: bool = False
+    any_uncertain: bool = False
+    any_failed: bool = False
+    used_fallback_text: bool = False
+    cancel_exception: bool = False
+    cancelled_midway: bool = False
+    llm_failed: bool = False
+
+    def note(self, kind: str, outcome: str) -> None:
+        if kind == "sticker":
+            if outcome == "ok":
+                self.any_sticker_delivered = True
+            return
+        if outcome == "ok":
+            self.any_core_delivered = True
+            self.confirmed = True
+        elif outcome == "uncertain":
+            self.any_uncertain = True
+        else:
+            self.any_failed = True
+
+    def note_receipt(self, receipt: object, kind: str = "core") -> None:
+        data = receipt if isinstance(receipt, dict) else {}
+        code = data.get("retcode", 0)
+        if type(code) is not int or code != 0 or data.get("status") == "failed":
+            outcome = "failed"
+        elif not isinstance(receipt, dict) or data.get(
+            "status", "ok" if "retcode" in data else ""
+        ) != "ok":
+            outcome = "uncertain"
+        else:
+            outcome = "ok"
+        self.note(kind, outcome)
+
+
+def _prepare_soma(worker, task, intent, policy, available, current):
+    engine = worker._soma_engine
+    config = engine.get_policy()
+    if config.mode == "off" or (task.chat_type == "group" and not config.group_state_enabled):
+        return None
+    revision = engine.policy_revision
+    group = task.target_id if task.chat_type == "group" else None
+    persona_id, _ = worker._settings.resolve_stable_persona_id(group)
+    scope = SomaScope(task.account_id, persona_id, task.chat_key, task.sender_id, task.chat_type)
+    effective = engine.effective_mode(scope)
+    if effective == "off":
+        return None
+    event = str(task.message_id or task.request_id)
+    enabled = policy.get("emotion_enabled", True)
+    generation, category = engine.on_user_input(
+        scope, stable_event_id=event, source_memory_id=event, text=task.argument,
+        intent=intent, directed_at_bot=not task.is_chime_in, is_quoted=task.is_quote_only,
+        has_quote=getattr(task, "has_quote", False),
+        is_forwarded=getattr(task, "is_forwarded", False),
+        is_bot_text=getattr(task, "is_bot_text", False),
+        emotion_enabled=enabled,
+    )
+    snapshot = engine.snapshot(scope)
+    if category and generation != snapshot.reset_generation:
+        return None
+    if snapshot.health.status != "ok" or revision != engine.policy_revision:
+        return None
+    if not available and hasattr(worker._tts, "available_emotions"):
+        available = worker._tts.available_emotions()
+    plan = engine.build_expression(
+        snapshot, intent=intent, is_raw_mode=policy.get("mode") == "raw",
+        emotion_enabled=enabled, available_voice_emotions=available,
+    )
+    used_soma = effective == "active" and bool(plan.inject or plan.voice_emotion_hint)
+    turn = SomaTurn(scope, event, snapshot.reset_generation, effective, revision, intent, plan,
+                    bool(category), current, used_soma=used_soma,
+                    policy_mode=config.mode, rollout_revision=engine.rollout_revision)
+    return turn
 
 
 async def prepare_reply(
@@ -577,9 +678,11 @@ async def prepare_reply(
             except (sqlite3.Error, OSError) as exc:
                 get_logger().warning("Long-memory recall degraded (%s).", type(exc).__name__)
 
+        soma = None
+
         def current():
             try:
-                has_context = runtime is not None or use_agy or bool(history) or bool(memory_items)
+                has_context = soma is not None or runtime is not None or use_agy or bool(history) or bool(memory_items)
                 if has_context and base_generation_check is not None and not base_generation_check():
                     return False
                 if use_long_memory and not worker._is_long_memory_active(task):
@@ -599,6 +702,8 @@ async def prepare_reply(
 
         def observe(built, sent=True):
             nonlocal observed_sources, observed_count
+            if soma is not None:
+                soma.tokens = built.soma_tokens
             observed_sources = built.bridge_sources
             observed_count = built.memory_count
             if sent and worker._long_memory is not None and built.memory_count:
@@ -606,29 +711,58 @@ async def prepare_reply(
                     built.memory_count, built.memory_tokens, account_id=task.account_id,
                 )
 
-        # AGY retains prior prompts even when the current topic has no bridge matches.
-        expiring_items = tuple(sorted(
-            (item["id"], item["expires_at"]) for item in memory_items if item["expires_at"] is not None
-        ))
+        # AGY retains prior prompts; session identity is bound only to stable persona
+        # text hash, chat/account scope, clear generations, and long-memory isolation
+        # (never per-turn Soma mood/body or recalled-fact expiry churn).
         memory_session_key = PromptCacheHelper.digest((
+            task.account_id, task.chat_key, active_persona_hash,
             task.sender_id if task.chat_type == "group" and use_long_memory else "",
-            sorted(bridge_states.items()), use_long_memory, structured.clear_generation, structured.long_clear_generation,
-            expiring_items,
-        )) if owner_bridge or use_long_memory else ""
+            sorted(bridge_states.items()), use_long_memory,
+            structured.clear_generation, structured.long_clear_generation,
+        )) if (owner_bridge or use_long_memory or use_agy) else ""
         memory_is_current = current
         structured = replace(
             structured, memory_items=memory_items, memory_token_budget=worker._config.long_memory_max_tokens,
             memory_session_key=memory_session_key, generation_is_current=current,
             injection_observer=observe,
         )
-        if runtime is None and memory_items:
-            legacy_context = replace(structured, prompt=llm_prompt, history=tuple(history))
-            legacy_built = ContextBuilder().build(legacy_context, max_chars=32768, summary_enabled=False)
-            long_memory_block = legacy_built.leading_context
-        effective_persona = f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
-
         if _is_group_muted(worker, task):
             return _cancelled_reply("group_muted")
+
+        engine = worker._soma_engine
+        if engine is not None and is_llm_turn:
+            try:
+                if engine.get_policy().mode != "off":
+                    soma = await asyncio.to_thread(
+                        _prepare_soma, worker, task, dialogue_intent.intent, dialogue_policy,
+                        avail_emotions, current,
+                    )
+                    if soma and engine.policy_revision != soma.revision:
+                        soma = None
+                    worker._observation.get().soma = soma
+                    if soma and soma.used_soma:
+                        verdict = await worker._soma_delivery_state_async(task, soma)
+                        if verdict == "invalid":
+                            return _cancelled_reply("soma_invalidated")
+            except Exception:
+                get_logger().warning("Soma unavailable for this turn.")
+                soma = None
+
+        legacy_built = None
+        if runtime is None:
+            plan = soma.plan if soma and soma.mode == "active" and soma.plan.inject else None
+            if memory_items or plan:
+                legacy_context = replace(
+                    structured, prompt=llm_prompt, history=tuple(history),
+                    soma_guidance=plan.guidance if plan else "",
+                    soma_token_budget=plan.token_budget if plan else 0,
+                )
+                legacy_built = ContextBuilder().build(legacy_context, max_chars=32768, summary_enabled=False)
+                long_memory_block = legacy_built.leading_context
+                if legacy_built.soma_injected:
+                    # Keep per-turn guidance out of the stable AGY persona/session key.
+                    llm_prompt = f"{plan.guidance}\n\n{llm_prompt}"
+            effective_persona = f"{persona}\n\n{long_memory_block}" if long_memory_block else persona
 
         if runtime is not None:
             assert structured is not None
@@ -654,11 +788,15 @@ async def prepare_reply(
                         replace(call_ctx, images=tuple(vision_images)), context, bilingual=use_ja_voice,
                         voice_emotions=avail_emotions if len(avail_emotions) > 1 else (),
                         sticker_categories=avail_stickers,
+                        **({"soma_plan": soma.plan} if soma and soma.plan.inject else {}),
                     )
             except (LLMError, BudgetDeniedError) as exc:
                 return exc if current() else _cancelled_reply("memory_context_changed")
             if structured.generation_is_current is not None and not structured.generation_is_current():
                 return _cancelled_reply("memory_cleared")
+            if soma and getattr(result, "soma_injected", False):
+                soma.tokens = result.soma_tokens
+                soma.used_soma = True
             reply_text, voice_text, chosen_sticker = result.text, result.voice_text, result.sticker
             answered_by_agy = result.provider == "agy"
             if runtime is not None and hasattr(runtime, "dialogue_engine"):
@@ -668,7 +806,7 @@ async def prepare_reply(
             if tts_lang == "all_ja" and not _is_aligned_ja_voice(reply_text, voice_text):
                 voice_text = reply_text
                 tts_lang = None
-            if result.emotion:
+            if result.emotion and (not voice_emotion or not soma or soma.mode != "active"):
                 voice_emotion = result.emotion
             elif send_voice and not voice_emotion and avail_emotions:
                 voice_emotion = _align_voice_emotion(
@@ -677,6 +815,8 @@ async def prepare_reply(
                     reply_text,
                     avail_emotions,
                     infer_voice_emotion,
+                    soma_hint=(soma.plan.voice_emotion_hint if soma and soma.mode == "active"
+                               and engine.policy_revision == soma.revision else ""),
                 )
         elif use_agy and worker._agy is not None:
             method = worker._agy.generate_bilingual_ja_reply if use_ja_voice else worker._agy.generate_reply_with_sticker
@@ -685,6 +825,10 @@ async def prepare_reply(
                 isolation["memory_session_key"] = memory_session_key
             if _accepts_keyword(method, "generation_is_current"):
                 isolation["generation_is_current"] = current
+            if _accepts_keyword(method, "clear_generation"):
+                isolation["clear_generation"] = structured.clear_generation
+            if _accepts_keyword(method, "long_clear_generation"):
+                isolation["long_clear_generation"] = structured.long_clear_generation
             try:
                 if use_ja_voice:
                     with worker._stage("llm"):
@@ -813,12 +957,16 @@ async def prepare_reply(
             except (LLMError, BudgetDeniedError) as exc:
                 return exc
 
-        if runtime is None and memory_items:
+        if legacy_built is not None:
             observe(legacy_built)
         memory_derived_reply = bool(
             observed_sources or (answered_by_agy and bridge_states)
             or (task.chat_type == "group" and observed_count)
         )
+        if soma and soma.used_soma:
+            verdict = await worker._soma_delivery_state_async(task, soma)
+            if verdict == "invalid":
+                return _cancelled_reply("soma_invalidated")
 
     return _PreparedReply(
         text=reply_text,

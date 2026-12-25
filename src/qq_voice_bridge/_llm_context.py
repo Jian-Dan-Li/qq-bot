@@ -35,6 +35,9 @@ class ContextInput:
     memory_session_key: str = ""
     injection_observer: Callable[[BuiltContext, bool], None] | None = None
     dialogue_guidance: str = ""
+    soma_guidance: str = ""
+    soma_token_budget: int = 0
+    soma_state_fingerprint: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,9 @@ class BuiltContext:
     memory_fingerprint: str = ""
     bridge_sources: tuple[str, ...] = ()
     dialogue_guidance: str = ""
+    soma_injected: bool = False
+    soma_tokens: int = 0
+    trimmed_sections: tuple[str, ...] = ()
 
 
 class ContextBuilder:
@@ -264,11 +270,18 @@ class ContextBuilder:
         )
         fill("群聊背景", background)
         background_section = sections.pop("\u7fa4\u804a\u80cc\u666f", "")
+        # Keep authored guidance intact or omit it. Never displace any existing section.
+        soma = source.soma_guidance.strip()
+        tokens = estimate_tokens(soma) if soma else 0
+        if tokens > source.soma_token_budget or len(soma) + 2 > remaining:
+            soma, tokens = "", 0
         tail = "\n\n".join(
-            part for part in (background_section, guidance_block, required) if part
+            part for part in (background_section, guidance_block, soma, required) if part
         )
         return BuiltContext(
             stable, tail, kept_messages, persona_hash, "\n\n".join(sections.values()),
             len(memory_lines), memory_tokens, PromptCacheHelper.digest(memory_keys) if memory_keys else "",
             tuple(sorted(bridge_sources)), guidance,
+            soma_injected=bool(soma), soma_tokens=tokens,
+            trimmed_sections=("soma",) if source.soma_guidance and not soma else (),
         )

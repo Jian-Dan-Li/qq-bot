@@ -9,6 +9,7 @@ from typing import Sequence
 
 from ._llm_budget import BudgetDeniedError, BudgetLedger, UsageReport, estimate_tokens
 from ._llm_cache import PromptCacheHelper, RequestKey, ScopedRequestCoalescer
+from .soma import SomaExpressionPlan
 from ._llm_context import ContextBuilder, ContextInput
 from ._llm_prompts import (
     _build_summary_prompts,
@@ -55,6 +56,8 @@ class RuntimeReply:
     sticker: str | None = None
     emotion: str | None = None
     provider: str = ""
+    soma_injected: bool = False
+    soma_tokens: int = 0
 
 
 class LLMRuntime:
@@ -189,6 +192,7 @@ class LLMRuntime:
         if profile.provider == "agy":
             if self._agy_client is None:
                 self._agy_client = AgyCliClient(self.config, settings=self.settings)
+            session_key = context.memory_session_key
             complete = self._agy_client.complete_with_meta
             if getattr(complete, "__func__", None) is not _AGY_COMPLETE:
                 mark_llm_submitted()
@@ -203,7 +207,7 @@ class LLMRuntime:
                 clear_generation=context.clear_generation,
                 long_clear_generation=context.long_clear_generation,
                 generation_is_current=context.generation_is_current,
-                **({"memory_session_key": context.memory_session_key} if context.memory_session_key else {}),
+                **({"memory_session_key": session_key} if session_key else {}),
                 handoff_context=replace(
                     ctx, purpose="handoff", provider="", images=(), required_capabilities=frozenset(),
                     agy_origin=True, cloud_only=True,
@@ -236,6 +240,8 @@ class LLMRuntime:
         if call_ctx.purpose not in _PURPOSES or not context.prompt.strip():
             raise LLMError("Invalid LLM purpose or empty input.", error_kind=ErrorCategory.INVALID_REQUEST,
                            committed=False)
+        if context.soma_guidance and call_ctx.purpose not in {"chat", "ask", "chime"}:
+            context = replace(context, soma_guidance="", soma_state_fingerprint="", soma_token_budget=0)
         policy, policy_revision = (
             self.settings.get_llm_policy_and_revision() if self.settings is not None else ({}, 0)
         )
@@ -307,9 +313,9 @@ class LLMRuntime:
                 )
                 key = RequestKey(
                     ctx.account_id, ctx.chat_type, ctx.chat_target, ctx.sender_id, built.persona_hash,
-                    ctx.purpose, profile.id, prompt_version, PromptCacheHelper.digest((stable_hash, input_digest)),
+                    ctx.purpose, profile.id, prompt_version, PromptCacheHelper.digest((stable_hash, input_digest, context.memory_session_key)),
                     media_digest, (context.history_revision, context.clear_generation, context.long_clear_generation),
-                    built.memory_fingerprint,
+                    built.memory_fingerprint, context.soma_state_fingerprint if built.soma_injected else "",
                 )
 
                 producer_deadline = deadline
@@ -565,6 +571,7 @@ class LLMRuntime:
     async def generate_conversation(
         self, call_ctx: CallContext, context: ContextInput, *, bilingual=False,
         voice_emotions: Sequence[str] = (), sticker_categories: Sequence[str] = (),
+        soma_plan: SomaExpressionPlan | None = None,
     ) -> RuntimeReply:
         persona = context.persona.strip() or self.config.bot_persona.strip()
         policy = self._dialogue_policy()
@@ -593,9 +600,16 @@ class LLMRuntime:
         rule_parts = [system.removeprefix(persona + "\n\n"), context_rule, context.behavior_rules]
         rules = "\n\n".join(filter(None, rule_parts))
         observed_memory = {"injected": False}
+        if (call_ctx.purpose not in {"chat", "ask", "chime"} or policy["mode"] == "raw"
+                or not policy["emotion_enabled"] or not soma_plan or not soma_plan.inject):
+            soma_plan = None
+        soma_meta = {}
         original_observer = context.injection_observer
 
         def _observe(built, sent=True):
+            soma_meta.update(soma_injected=built.soma_injected, soma_tokens=built.soma_tokens)
+            # On cache hits or joined flights sent=False for this waiter, but the
+            # shared response still consumed the recalled memory context.
             if built.memory_count:
                 observed_memory["injected"] = True
             if original_observer is not None:
@@ -604,6 +618,9 @@ class LLMRuntime:
         context = replace(
             context, persona=persona, behavior_rules=rules,
             dialogue_guidance=guidance, injection_observer=_observe,
+            soma_guidance=soma_plan.guidance if soma_plan else "",
+            soma_token_budget=soma_plan.token_budget if soma_plan else 0,
+            soma_state_fingerprint=soma_plan.state_fingerprint if soma_plan else "",
         )
         try:
             raw, provider = await self._invoke(call_ctx, context)
@@ -627,7 +644,7 @@ class LLMRuntime:
                     )
                     return RuntimeReply(
                         cleaned, spoken if _contains_japanese_kana(spoken) else cleaned,
-                        emotion=emotion if emotion in voice_emotions else None, provider=provider,
+                        emotion=emotion if emotion in voice_emotions else None, provider=provider, **soma_meta,
                     )
             cleaned = sanitize_spoken_text(
                 raw, self.config.max_reply_chars, preserve_structure=preserve_structure,
@@ -636,7 +653,7 @@ class LLMRuntime:
                 self.dialogue_engine.record_reply(
                     account_id, chat_key, cleaned, user_message=context.prompt,
                 )
-                return RuntimeReply(cleaned, cleaned, provider=provider)
+                return RuntimeReply(cleaned, cleaned, provider=provider, **soma_meta)
         else:
             text, sticker = extract_sticker_tag(raw, sticker_categories)
             cleaned = sanitize_spoken_text(
@@ -647,7 +664,7 @@ class LLMRuntime:
                     account_id, chat_key, cleaned,
                     user_message=context.prompt, sticker_category=sticker,
                 )
-                return RuntimeReply(cleaned, cleaned, sticker=sticker, provider=provider)
+                return RuntimeReply(cleaned, cleaned, sticker=sticker, provider=provider, **soma_meta)
         raise LLMError("LLM returned empty reply.", committed=True)
 
     async def summarize_group_chat(self, transcript: str, *, scope_label="", call_ctx=None, purpose=None, context=None) -> str:

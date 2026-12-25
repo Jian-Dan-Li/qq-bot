@@ -565,6 +565,7 @@ function renderStatus(data, syncForms) {
   updateActionButtons();
 
   const account = s.connected && s.authorized ? s.account_id : null;
+  somaDashboard.syncAccount(account);
   const memories = data.memories || [];
   if (memoryAccount !== account || syncForms || JSON.stringify(visibleMemories) !== JSON.stringify(memories)) {
     if (memoryAccount !== account) expandedMemory = null;
@@ -674,6 +675,7 @@ window.addEventListener("pagehide", () => {
   railClickTimer = null;
   statusRequest?.abort();
   clearStickerPreviews();
+  somaDashboard.clear();
 });
 window.addEventListener("pageshow", event => {
   scheduleRailScrollSync();

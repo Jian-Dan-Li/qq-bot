@@ -1906,10 +1906,43 @@ class LongTermMemoryStore:
             )
             return True
 
-    def delete_fact(self, account_id: str, fact_id: int, *, expected_revision=None) -> bool:
+    @staticmethod
+    def _evidence_ids_conn(conn, acct: str, fact_id: int) -> list[str]:
+        row = conn.execute(
+            "SELECT evidence_event_id FROM facts WHERE account_id=? AND id=?",
+            (acct, fact_id),
+        ).fetchone()
+        if row is None:
+            return []
+        ids = {
+            r[0] for r in conn.execute(
+                "SELECT e.event_id FROM memory_evidence e JOIN facts f ON f.id=e.fact_id "
+                "WHERE f.account_id=? AND e.fact_id=?",
+                (acct, fact_id),
+            ).fetchall() if isinstance(r[0], str) and r[0]
+        }
+        extra = row["evidence_event_id"] if isinstance(row, sqlite3.Row) else row[0]
+        if isinstance(extra, str) and extra:
+            ids.add(extra)
+        return sorted(ids)
+
+    def evidence_event_ids(self, account_id: str, fact_id: int) -> list[str]:
+        """All OneBot evidence event ids for a fact (never its integer row id)."""
+        acct = account_id.strip() if isinstance(account_id, str) else ""
+        if not acct or type(fact_id) is not int or fact_id <= 0:
+            return []
+        with self._lock:
+            if not self._has_db():
+                return []
+            with self._open_conn() as conn:
+                return self._evidence_ids_conn(conn, acct, fact_id)
+
+    def delete_fact(self, account_id: str, fact_id: int, *, expected_revision=None, on_deleted=None) -> bool:
         acct = account_id.strip()
         if not acct or type(fact_id) is not int or fact_id <= 0:
             return False
+        event_ids: tuple[str, ...] = ()
+        chat_key = ""
         with self._lock:
             if not self._has_db():
                 return False
@@ -1920,11 +1953,16 @@ class LongTermMemoryStore:
                     row = self._get_fact(conn, acct, fact_id, expected_revision)
                 if row is None:
                     return False
+                if on_deleted is not None:
+                    event_ids = tuple(self._evidence_ids_conn(conn, acct, fact_id))
+                    chat_key = row["chat_key"]
                 self._record_tombstone(conn, self._fact_digest(row))
                 conn.execute("DELETE FROM facts WHERE id = ?", (fact_id,))
                 self._sync_fts_row_locked(conn, fact_id)
                 self._advance_chat(conn, row)
-                return True
+        if on_deleted is not None:
+            on_deleted(chat_key, event_ids)
+        return True
 
     def _clear_facts(self, key, condition, args):
         with self._lock:

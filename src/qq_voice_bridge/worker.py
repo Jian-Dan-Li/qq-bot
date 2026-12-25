@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sqlite3
 import time
 from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
@@ -23,6 +24,7 @@ from ._tools import InternalToolRegistry
 from ._group_message import OWNER_ONLY_COMMANDS
 from ._image_gen import ImageGenClient, ImageGenQuotaGuard
 from ._rich_message import FORWARD_UNAVAILABLE
+from .soma import SomaEngine, SomaDecisionRecord
 from .agy_client import AgyCliClient, _persona_hash
 from ._daily_digest import DailyDigest, DigestTask
 from ._worker_delivery import (
@@ -87,6 +89,7 @@ class _Observation:
     error: str | None = None
     service: str | None = None
     llm_started: bool = False
+    soma: _worker_reply.SomaTurn | None = None
 
 
 class BridgeWorker(WorkerDelivery):
@@ -120,7 +123,9 @@ class BridgeWorker(WorkerDelivery):
         tool_registry: InternalToolRegistry | None = None,
         ops_monitor: RuntimeOpsMonitor | None = None,
         tracer: RequestTracer | None = None,
+        soma_engine: SomaEngine | None = None,
     ) -> None:
+        self._soma_engine = soma_engine
         self._ops_monitor = ops_monitor
         self._tracer = tracer
         self._observation = ContextVar("worker_observation", default=None)
@@ -730,10 +735,61 @@ class BridgeWorker(WorkerDelivery):
             return decision.allowed or decision.reason == "disabled"
         return True
 
+    def _soma_delivery_state(self, task, turn):
+        """Tri-state pre-delivery check: valid / invalid (explicit) / unavailable.
+
+        Storage faults must never stop a normal reply, so only explicit Soma
+        invalidations (mode off, persona switch, scoped reset, memory clear)
+        return ``invalid``.
+        """
+        engine = self._soma_engine
+        if engine is None or turn is None:
+            return "valid"
+        try:
+            policy = engine.get_policy()
+        except Exception:
+            return "unavailable"
+        policy_mode = turn.policy_mode or turn.mode
+        if policy.mode == "off" or policy.mode != policy_mode:
+            return "invalid"
+        if engine.effective_mode(turn.scope) != turn.mode:
+            return "invalid"
+        try:
+            health = engine.health()
+            if health.status != "ok":
+                # Storage faults degrade safely instead of blocking normal replies.
+                return "unavailable"
+            group = task.target_id if task.chat_type == "group" else None
+            if self._settings.resolve_stable_persona_id(group)[0] != turn.scope.persona_id:
+                return "invalid"
+            if engine.generation_token(turn.scope) != turn.generation:
+                return "invalid"
+        except Exception:
+            return "unavailable"
+        return "valid"
+
+    async def _soma_delivery_state_async(self, task, turn):
+        engine = self._soma_engine
+        if engine is None or turn is None:
+            return "valid"
+        try:
+            runner = getattr(engine, "run_async", None)
+            if callable(runner):
+                return await runner(self._soma_delivery_state, task, turn)
+            return await asyncio.to_thread(self._soma_delivery_state, task, turn)
+        except Exception:
+            return "unavailable"
+
     async def _delivery_valid(self, task: CommandTask, version: int, *, continuing_chime: bool = False):
         guard = _memory_delivery_guard.get()
         if guard is not None and guard[0] == task.request_id and not await asyncio.to_thread(guard[1]):
             return False, "memory_context_changed"
+        observation = self._observation.get()
+        turn = observation.soma if observation is not None else None
+        if turn is not None and getattr(turn, "used_soma", False) and self._soma_engine is not None:
+            verdict = await self._soma_delivery_state_async(task, turn)
+            if verdict == "invalid":
+                return False, "soma_invalidated"
         return self._is_task_still_valid(task, version, continuing_chime=continuing_chime)
 
     def _is_task_still_valid(
@@ -787,6 +843,94 @@ class BridgeWorker(WorkerDelivery):
             group_id=task.target_id,
         )
 
+    def _notify_sent_receipt(self, task, receipt, text="", *, kind="core"):
+        observation = self._observation.get()
+        if observation and observation.soma:
+            observation.soma.note_receipt(receipt, kind)
+        super()._notify_sent_receipt(task, receipt, text)
+
+    def _soma_current(self, task, turn):
+        engine = self._soma_engine
+        policy_mode = turn.policy_mode or turn.mode
+        if (engine.policy_revision != turn.revision or not turn.current()
+                or engine.get_policy().mode != policy_mode
+                or engine.effective_mode(turn.scope) != turn.mode):
+            return False
+        snapshot = engine.snapshot(turn.scope, advance=False)
+        group = task.target_id if task.chat_type == "group" else None
+        session = self._transport.session_state
+        return (snapshot.reset_generation == turn.generation and snapshot.health.status == "ok"
+                and session.connected and session.authorized and session.account_id == task.account_id
+                and session.connection_id == task.connection_id
+                and self._settings.resolve_stable_persona_id(group)[0] == turn.scope.persona_id
+                and engine.generation_token(turn.scope) == turn.generation
+                and not turn.cancel_exception)
+
+    def _finish_soma(self, task: CommandTask, turn: _worker_reply.SomaTurn) -> None:
+        """Commit core delivery at most once under the explicit partial-delivery contract."""
+        engine = self._soma_engine
+        if engine is None:
+            return
+        is_active = turn.mode == "active"
+        tokens = turn.tokens if is_active else 0
+        plan = replace(
+            turn.plan, inject=bool(tokens), estimated_tokens=tokens,
+            actual_injected=bool(tokens), actual_tokens=tokens,
+        )
+        if turn.llm_failed:
+            status = "cancelled" if turn.cancel_exception else "failed"
+            try:
+                engine.release_pending_turn(turn.scope, turn.event_id)
+            except Exception:
+                logger.warning("Soma pending turn release unavailable.")
+            engine.record_decision(SomaDecisionRecord(
+                engine.clock.now(), *turn.scope.persona_key, task.chat_type, turn.intent,
+                plan.primary_emotion, plan.body_summary, plan.relation_summary, plan.expression_tendency,
+                plan.voice_emotion_hint, False, 0, status, turn.mode, plan.skip_reason,
+                plan.would_inject, plan.would_use_voice_hint, plan.would_expression_tendency,
+                plan.would_body_summary, plan.would_relation_summary, plan.estimated_candidate_tokens,
+                False, 0,
+            ))
+            return
+        if turn.any_core_delivered and turn.scoreable and not turn.cancel_exception:
+            if self._soma_current(task, turn):
+                fallback = turn.used_fallback_text or turn.fallback
+                partial = turn.any_failed or turn.any_uncertain or turn.cancelled_midway
+                status = ("fallback_text" if (fallback and not turn.any_uncertain)
+                          else "partial" if partial else "ok")
+                # on_delivery_committed deduplicates and logs the decision exactly once.
+                engine.on_delivery_committed(
+                    turn.scope, stable_event_id=turn.event_id, expected_generation=turn.generation,
+                    delivery_status=status, intent=turn.intent, expression_plan=plan,
+                )
+                return
+            status = "cancelled"
+        elif turn.cancel_exception or turn.failure == "cancelled":
+            status = "cancelled"
+        elif turn.any_core_delivered:
+            # Core delivered after turn became stale (reset/cleared/policy/rollout change).
+            status = "cancelled"
+        else:
+            # No confirmed core text/voice delivery (sticker-only success never commits core).
+            if turn.any_uncertain:
+                status = "uncertain"
+            elif turn.any_sticker_delivered and not turn.any_failed:
+                status = "ok"
+            else:
+                status = turn.failure if turn.failure in ("failed", "uncertain") else "failed"
+        try:
+            engine.release_pending_turn(turn.scope, turn.event_id)
+        except Exception:
+            logger.warning("Soma pending turn release unavailable.")
+        engine.record_decision(SomaDecisionRecord(
+                engine.clock.now(), *turn.scope.persona_key, task.chat_type, turn.intent,
+                plan.primary_emotion, plan.body_summary, plan.relation_summary, plan.expression_tendency,
+                plan.voice_emotion_hint, False, 0, status, turn.mode, plan.skip_reason,
+                plan.would_inject, plan.would_use_voice_hint, plan.would_expression_tendency,
+                plan.would_body_summary, plan.would_relation_summary, plan.estimated_candidate_tokens,
+                False, 0,
+            ))
+
     async def process_one(self, task: CommandTask) -> None:
         trace = self.tracer.start(task.request_id, task.chat_type) if self.tracer else None
         observation = _Observation(trace)
@@ -794,6 +938,14 @@ class BridgeWorker(WorkerDelivery):
         try:
             await self._process_request(task)
         except (Exception, asyncio.CancelledError) as exc:
+            if observation.soma:
+                if isinstance(exc, asyncio.CancelledError):
+                    observation.soma.failure = "cancelled"
+                    observation.soma.cancel_exception = True
+                else:
+                    observation.soma.note("core", "failed")
+                    if not observation.soma.any_core_delivered:
+                        observation.soma.failure = "failed"
             if not observation.error:
                 self._failure(observation.service, classify_error(exc))
             raise
@@ -802,6 +954,14 @@ class BridgeWorker(WorkerDelivery):
             self._observation.reset(token)
             if trace:
                 trace.finish(error=observation.error, service=observation.service)
+            if observation.soma:
+                try:
+                    await asyncio.to_thread(self._finish_soma, task, observation.soma)
+                except asyncio.CancelledError:
+                    observation.soma.failure = "cancelled"
+                    raise
+                except Exception:
+                    logger.warning("Soma delivery bookkeeping unavailable.")
 
     async def _process_request(self, task: CommandTask) -> None:
         if isinstance(task, DigestTask):
@@ -937,6 +1097,9 @@ class BridgeWorker(WorkerDelivery):
                 tokens = request.estimated_tokens + estimate_tokens(getattr(reply, "text", ""))
                 self.proactive.record_llm_usage(request, tokens)
         if isinstance(reply, BudgetDeniedError):
+            if (obs := self._observation.get()) and obs.soma:
+                obs.soma.llm_failed = True
+                obs.soma.failure = "failed"
             self._record_log(
                 task, mode=mode, stage="llm", status="skipped", start_ts=start_ts,
                 detail=f"budget_denied:{reply.dimension}",
@@ -946,6 +1109,9 @@ class BridgeWorker(WorkerDelivery):
                                          stage="llm_budget_denied")
             return
         if isinstance(reply, LLMError):
+            if (obs := self._observation.get()) and obs.soma:
+                obs.soma.llm_failed = True
+                obs.soma.failure = "failed"
             self._record_log(
                 task,
                 mode=mode,
@@ -1059,6 +1225,8 @@ class BridgeWorker(WorkerDelivery):
                             "silent_tts_fallback" if str(exc) == "silent_audio" else "tts_fallback"
                         ),
                     )
+                    if delivered_any and (turn := self._observation.get().soma):
+                        turn.used_fallback_text = True
         elif sticker_only_turn and reply.chosen_sticker:
             sticker_ok = await self._maybe_deliver_sticker(
                 task,
@@ -1095,6 +1263,8 @@ class BridgeWorker(WorkerDelivery):
             )
 
         if delivered_any:
+            if turn := self._observation.get().soma:
+                turn.delivered = True
             self._voice_history.record((task.account_id, task.chat_key), voice=voice_ok, now=self._delivery_clock())
 
         # 4. Commit turn to multi-turn memory once at least one reply succeeded
@@ -1110,6 +1280,10 @@ class BridgeWorker(WorkerDelivery):
                 self._memory.append_turn, "persona_hash"
             ):
                 append_kwargs["persona_hash"] = reply.persona_hash
+            if self._soma_engine is not None and _worker_reply._accepts_keyword(
+                self._memory.append_turn, "source_memory_id"
+            ):
+                append_kwargs["source_memory_id"] = str(task.message_id or task.request_id)
             with self._stage("memory"):
                 if not reply.memory_derived_reply:
                     await asyncio.to_thread(

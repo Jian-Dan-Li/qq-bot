@@ -18,6 +18,7 @@ from aiohttp import web
 
 from ._admin_ops import OpsHandlers, _expected
 from ._admin_settings import SettingsHandlers
+from ._admin_soma import SomaHandlers
 from ._admin_stickers import StickerHandlers, _MAX_REQUEST_BYTES
 from ._diagnostics import run_diagnostics
 from ._group_policy import is_group_id
@@ -55,6 +56,7 @@ _ADMIN_ASSET_FILES = {
     "/assets/admin-proactive.js": ("text/javascript", "admin-proactive.js"),
     "/assets/admin-ops.js": ("text/javascript", "admin-ops.js"),
     "/assets/admin-status.js": ("text/javascript", "admin-status.js"),
+    "/assets/admin-soma.js": ("application/javascript", "admin-soma.js"),
     "/assets/admin.js": ("text/javascript", "admin.js"),
     "/assets/admin.css": ("text/css", "admin.css"),
 }
@@ -136,7 +138,7 @@ def _release_id() -> str:
         return "dev"
 
 
-class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
+class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers, SomaHandlers):
     """Loopback-only HTTP server for reply mode, persona, memory, and observability."""
 
     _read_json_object = staticmethod(_read_json_object)
@@ -169,6 +171,7 @@ class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
         tracer=None,
         backup_manager=None,
         config_history=None,
+        soma_engine=None,
     ) -> None:
         self._admin_html = _read_admin_asset("admin.html")
         self._admin_assets = {
@@ -191,6 +194,10 @@ class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
         self._llm_runtime = llm_runtime
         self._proactive = proactive
         self._scheduler = scheduler
+        self._soma_engine = soma_engine
+        if soma_engine is not None:
+            settings.bind_soma_policy(soma_engine.update_policy)
+            settings.bind_soma_rollout(soma_engine.update_rollout)
         self._init_ops(ops_monitor, tracer, backup_manager, config_history)
         self._stickers = sticker_store or StickerStore(config.stickers_dir)
         self._demo_simulate = demo_simulate
@@ -213,6 +220,7 @@ class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
             handler_args={"lingering_time": 0},
         )
         self._register_ops(app)
+        self._register_soma(app)
         app.on_response_prepare.append(self._set_response_headers)
         app.router.add_get("/", self._handle_index)
         app.router.add_get("/manifest.json", self._handle_manifest)
@@ -316,8 +324,9 @@ class AdminServer(OpsHandlers, SettingsHandlers, StickerHandlers):
             response.headers["X-Content-Type-Options"] = "nosniff"
         if request.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
-        if request.path == "/":
+        if request.path in ("/", "/assets/admin-soma.js"):
             response.headers["Content-Security-Policy"] = _ADMIN_CSP
+        if request.path == "/":
             response.headers["Referrer-Policy"] = "no-referrer"
 
     async def start(self) -> None:

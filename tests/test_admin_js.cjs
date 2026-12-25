@@ -7,6 +7,7 @@ const templates = path.join(__dirname, "../src/qq_voice_bridge/templates");
 const html = fs.readFileSync(path.join(templates, "admin.html"), "utf8");
 const scripts = Array.from(html.matchAll(/<script src="\/assets\/([\w-]+\.js)" defer><\/script>/g), m => m[1]);
 assert.deepEqual([...scripts].sort(), fs.readdirSync(templates).filter(name => name.endsWith(".js")).sort());
+assert.ok(scripts.indexOf("admin-soma.js") < scripts.indexOf("admin-status.js"));
 assert.ok(!/<script(?!\s+src=)|\son[a-z]+\s*=/i.test(html), "admin HTML must use same-origin scripts and bound events");
 for (const filename of scripts) {
   assert.ok(!/\binnerHTML\b/.test(fs.readFileSync(path.join(templates, filename), "utf8")), filename);
@@ -68,6 +69,8 @@ function respondDashboard(requests) {
   requests.shift().resolve({ ok: true, status: 200, json: async () => ({ tasks: [], available: true }) });
   assert.equal(requests[0]?.url, "/api/ops/overview");
   requests.shift().resolve({ ok: true, status: 200, json: async () => ({}) });
+  assert.ok(!requests.some(request => request.url.startsWith("/api/soma/")),
+    "Soma only fetches after its section is opened or enters the viewport");
   return status;
 }
 
@@ -2148,6 +2151,630 @@ async function testOpsLoggingAndCostEstimationUI() {
   assert.match(msg.textContent, /已保存/);
 }
 
+async function testSomaDashboard() {
+  const requests = [];
+  const timers = new Set();
+  const nodes = new Map();
+  let intersect;
+  class Element {
+    constructor(tag = "") {
+      this.tag = tag;
+      this.children = [];
+      this.listeners = {};
+      this.attributes = {};
+      this.value = "";
+      this.textContent = "";
+    }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+  }
+  function node(id) {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  }
+  function descendants(el) {
+    return [el, ...el.children.flatMap(descendants)];
+  }
+  function textOf(el) {
+    return descendants(el).map(item => item.textContent).join(" ");
+  }
+  const content = node("somaContent");
+  const message = node("somaMessage");
+  const document = { hidden: false, getElementById: node, createElement: tag => new Element(tag) };
+  const context = vm.createContext({
+    document, AbortController, authGeneration: 1, authenticated: true,
+    window: { confirm: () => true }, DIALOGUE_INTENT_LABELS: { casual_chat: "普通闲聊" },
+    IntersectionObserver: class {
+      constructor(callback) { intersect = callback; }
+      observe(target) { assert.equal(target, node("sec-soma")); }
+    },
+    element(tag, className, value = "") {
+      const el = new Element(tag);
+      el.className = className;
+      el.textContent = value;
+      return el;
+    },
+    setInterval: fn => { timers.add(fn); return fn; },
+    clearInterval: fn => timers.delete(fn),
+    adminFetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  vm.runInContext(fs.readFileSync(path.join(templates, "admin-soma.js"), "utf8"), context);
+  const run = code => vm.runInContext(code, context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const normal = { status: "ok", db_ok: true };
+  const policy = { policy: { mode: "shadow" }, revision: 8 };
+  function snapshot(id, summary, options = {}) {
+    return {
+      account_id: "10001", persona_id: id,
+      personas: [{ persona_id: "default", label: "默认角色" }, { persona_id: "alternate", label: "另一角色" }],
+      summary, current_activity: "午休", now_ts: 1787800000, updated_at: 1787800000,
+      next_activity: "休息", next_transition_at: 1787801200, timezone: "Asia/Shanghai",
+      body: { energy: 60, asleep: true, levels: { energy: "适中" } }, mind: { primary_emotion: "平静" },
+      rhythm_plan: { date_key: "2026-08-27", activities: [{ activity: "午休", start_minute: 780, end_minute: 810, kind: "planned" }] },
+      health: normal, ...options,
+    };
+  }
+  function take(url) {
+    const request = requests.shift();
+    assert.equal(request?.url, "/api/soma/" + url);
+    assert.equal(request.options.headers["X-Soma-Account"], "10001");
+    return request;
+  }
+  function resolve(request, body, status = 200) {
+    request.resolve({ ok: status === 200, status, json: async () => body });
+  }
+  function tab(text) {
+    const control = node("somaTabs").children.find(child => child.textContent === text);
+    return control.listeners.click();
+  }
+  async function overview(id, summary, options = {}) {
+    resolve(take("status" + (id ? "?persona_id=" + id : "")), snapshot(id || "default", summary, options));
+    await flush();
+    resolve(take("policy"), policy);
+    await flush();
+  }
+
+  run("somaDashboard.syncAccount('10001')");
+  assert.equal(requests.length, 0);
+  intersect([{ isIntersecting: true }]);
+  assert.equal(timers.size, 1);
+  assert.match(message.textContent, /读取/);
+  await overview("", "状态摘要甲");
+  assert.match(textOf(content), /午休.*睡眠中.*平静.*状态摘要甲/);
+  assert.equal(descendants(content).filter(el => el.tag === "meter").length, 16);
+  assert.match(textOf(content), /精力.*60 · 适中/);
+
+  tab("关系管理");
+  resolve(take("status?persona_id=default"), snapshot("default", "状态摘要甲"));
+  await flush();
+  resolve(take("relations?persona_id=default&chat_type=&search=&page=1"),
+    { account_id: "10001", persona_id: "default", total: 0, page: 1, page_size: 20, items: [], revision: 2 });
+  await flush();
+  assert.match(textOf(content), /没有符合条件的关系/);
+  assert.equal(node("somaTabs").children[1].attributes["aria-selected"], "true");
+
+  tab("状态总览");
+  resolve(take("status?persona_id=default"), snapshot("default", "迟到的旧摘要"));
+  await flush();
+  const stalePolicy = take("policy");
+  node("somaPersona").value = "alternate";
+  const switched = node("somaPersona").listeners.change();
+  assert.ok(stalePolicy.options.signal.aborted);
+  assert.equal(content.children.length, 0);
+  await overview("alternate", "当前角色摘要", { health: { status: "corrupt", corrupt_detected: true, db_ok: false } });
+  await switched;
+  resolve(stalePolicy, policy);
+  await flush();
+  assert.match(textOf(content), /当前角色摘要/);
+  assert.doesNotMatch(textOf(content), /迟到的旧摘要/);
+  assert.match(node("somaHealthMessage").textContent, /数据库损坏/);
+
+  document.hidden = true;
+  for (const poll of timers) poll();
+  assert.equal(requests.length, 0);
+  document.hidden = false;
+  for (const poll of timers) poll();
+  const refresh = take("status?persona_id=alternate");
+  run("authGeneration += 1");
+  resolve(refresh, snapshot("alternate", "过期认证摘要"));
+  await flush();
+  assert.equal(requests.length, 0);
+  assert.doesNotMatch(textOf(content), /过期认证摘要/);
+
+  const active = descendants(content).find(el => el.tag === "button" && el.textContent === "正式");
+  active.listeners.click();
+  // Active switch now requires explicit second confirmation; no immediate POST before confirming.
+  assert.equal(requests.length, 0);
+  const confirmActiveBtn = descendants(content).find(el => el.tag === "button" && el.textContent === "确认正式启用");
+  assert.ok(confirmActiveBtn);
+  confirmActiveBtn.listeners.click();
+  const mode = take("mode");
+  assert.deepEqual(JSON.parse(mode.options.body), { mode: "active", expected_revision: 8 });
+  resolve(mode, {}, 409);
+  await flush();
+  assert.match(message.textContent, /版本.*刷新/);
+
+  node("somaRefresh").listeners.click();
+  resolve(take("status?persona_id=alternate"), {}, 503);
+  await flush();
+  assert.match(message.textContent, /读取角色状态失败/);
+
+  node("somaRefresh").listeners.click();
+  const oldAccount = take("status?persona_id=alternate");
+  run("somaDashboard.syncAccount('10002')");
+  assert.ok(oldAccount.options.signal.aborted);
+  assert.equal(content.children.length, 0);
+  const newAccount = requests.shift();
+  assert.equal(newAccount.url, "/api/soma/status");
+  assert.equal(newAccount.options.headers["X-Soma-Account"], "10002");
+  resolve(oldAccount, snapshot("alternate", "旧账号摘要"));
+  run("authenticated = false; authGeneration += 1; somaDashboard.clear()");
+  assert.ok(newAccount.options.signal.aborted);
+  assert.equal(timers.size, 0);
+  resolve(newAccount, snapshot("default", "登出后到达"));
+  await flush();
+  assert.equal(content.children.length, 0);
+  assert.equal(node("somaPersona").children.length, 0);
+  assert.equal(requests.length, 0);
+}
+
+async function testSomaC2Enhancements() {
+  const requests = [];
+  const timers = new Set();
+  const nodes = new Map();
+  const confirmPrompts = [];
+  let confirmResult = true;
+  let intersect;
+  class Element {
+    constructor(tag = "") {
+      this.tag = tag;
+      this.children = [];
+      this.listeners = {};
+      this.attributes = {};
+      this.value = "";
+      this.textContent = "";
+      this.checked = false;
+      this.className = "";
+      this.hidden = false;
+      this.disabled = false;
+    }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    setAttribute(key, value) { this.attributes[key] = value; }
+  }
+  const node = id => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  const descendants = el => [el, ...el.children.flatMap(descendants)];
+  const textOf = el => descendants(el).map(item => item.textContent).join(" ");
+  const content = node("somaContent");
+  const message = node("somaMessage");
+  const personaSelect = node("somaPersona");
+  const context = vm.createContext({
+    document: { hidden: false, activeElement: null, getElementById: node, createElement: tag => new Element(tag) },
+    AbortController, authGeneration: 1, authenticated: true,
+    window: { confirm: prompt => { confirmPrompts.push(prompt); return confirmResult; } },
+    DIALOGUE_INTENT_LABELS: { casual_chat: "普通闲聊" },
+    IntersectionObserver: class {
+      constructor(callback) { intersect = callback; }
+      observe(target) { assert.equal(target, node("sec-soma")); }
+    },
+    element(tag, className, value = "") {
+      const el = new Element(tag);
+      el.className = className;
+      el.textContent = value;
+      return el;
+    },
+    setInterval: fn => { timers.add(fn); return fn; },
+    clearInterval: fn => timers.delete(fn),
+    adminFetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  vm.runInContext(fs.readFileSync(path.join(templates, "admin-soma.js"), "utf8"), context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const run = code => vm.runInContext(code, context);
+  const basePolicy = {
+    mode: "active", timezone: "Asia/Shanghai", weekday_wake: "07:30", weekday_sleep: "23:30",
+    weekend_wake: "09:00", weekend_sleep: "00:15", daily_jitter_minutes: 20, nap_enabled: true,
+    nap_start: "13:00", nap_duration_minutes: 40, sleep_simulation_mode: "light",
+    body_intensity: 0.7, emotion_sensitivity: 0.7, emotion_recovery_speed: 1, social_need_speed: 1,
+    relation_speed: 1, expression_influence: 0.7, inject_enabled: true, voice_emotion_enabled: true,
+    group_state_enabled: true,
+  };
+  const policyFixture = (revision = 12, patch = {}) => ({
+    policy: { ...basePolicy, ...patch }, defaults: { ...basePolicy }, revision,
+  });
+  const snapshot = options => ({
+    account_id: "10001", persona_id: "default", persona_label: "默认角色",
+    personas: [{ persona_id: "default", label: "默认角色" }, { persona_id: "alternate", label: "另一角色" }],
+    summary: "当前角色状态正常", current_activity: "工作", now_ts: 1787800000, updated_at: 1787800000,
+    last_advanced_at: 1787799900, next_activity: "休息", next_transition_at: 1787801200,
+    timezone: "Asia/Shanghai", mode: "shadow", effective_mode: "shadow",
+    effective_scope_summary: "当前仅 1 个私聊对象正式启用，其他会话为影子模式。",
+    inactive_reason: "仅影子运行", rollout: {
+      scope_mode: "scoped", fallback_mode: "shadow", active_private_users: ["1001"],
+      active_personas: [], active_groups: [], allowed_private_qq: ["1001", "1002"],
+      allowed_group_ids: ["2001", "2002"],
+    },
+    health: { status: "ok", db_ok: true, code: "ok", last_error: "", last_tick_at: 1787799950,
+      persona_count: 3, relation_count: 4, chat_state_count: 5, event_count: 6, pending_invalidations: 0 },
+    body: { energy: 60, asleep: false, levels: {} },
+    mind: { primary_emotion: "平静", intensity_label: "", levels: {} },
+    rhythm_plan: { date_key: "2026-08-27", wake_minute: 450, sleep_minute: 1410, nap_enabled: false, activities: [] },
+    ...options,
+  });
+  function take(url) {
+    const req = requests.shift();
+    assert.equal(req?.url, "/api/soma/" + url);
+    assert.equal(req.options.headers["X-Soma-Account"], "10001");
+    return req;
+  }
+  function resolve(req, body, status = 200) {
+    req.resolve({ ok: status === 200, status, json: async () => body });
+  }
+  async function respondPair(statusData, policyData) {
+    resolve(take("status" + (statusData.persona_id === "default" ? "?persona_id=default" : "?persona_id=" + statusData.persona_id)), statusData);
+    await flush();
+    resolve(take("policy"), policyData);
+    await flush();
+    await flush();
+  }
+  function tab(label) {
+    const control = node("somaTabs").children.find(child => child.textContent === label);
+    assert.ok(control, label);
+    return control.listeners.click();
+  }
+  const factRow = label =>
+    descendants(content).find(el => el.tag === "div" && el.children[0]?.tag === "dt" && el.children[0].textContent === label)?.children[1];
+
+  run("somaDashboard.syncAccount('10001')");
+  intersect([{ isIntersecting: true }]);
+  assert.equal(requests.length, 1);
+  resolve(take("status"), snapshot());
+  await flush();
+  resolve(take("policy"), policyFixture());
+  await flush();
+  await flush();
+
+  // Overview: scope summary, inactive reason, health code/degraded reason, timestamps and counts.
+  assert.match(textOf(content), /当前仅 1 个私聊对象正式启用，其他会话为影子模式。/);
+  assert.match(textOf(content), /仅影子运行/);
+  assert.ok(factRow("上次状态推进时间") && factRow("上次状态推进时间").textContent !== "—");
+  assert.ok(factRow("后台周期检查时间") && factRow("后台周期检查时间").textContent !== "—");
+  assert.match(textOf(content), /角色.*3.*关系.*4.*临时心境.*5.*事件.*6/s);
+
+  // Clean background 15s polling still refreshes overview.
+  for (const poll of [...timers]) poll();
+  assert.equal(requests.length, 1);
+  await respondPair(snapshot(), policyFixture());
+  assert.equal(requests.length, 0);
+
+  // Rollout form edit marks dirty, updates impact preview, and blocks background polling.
+  const checkbox1002 = descendants(content).find(el => el.tag === "input" && el.type === "checkbox" && el.value === "1002");
+  assert.ok(checkbox1002);
+  checkbox1002.checked = true;
+  checkbox1002.listeners.change();
+  assert.match(textOf(content), /影响预览：配置条目：私聊 2 个/);
+  for (const poll of [...timers]) poll();
+  assert.equal(requests.length, 0, "dirty rollout form must block background poll");
+
+  // 409 conflict displays explicit notice and clears dirty so subsequent refresh/switch is clean.
+  const rolloutFormEl = descendants(content).find(el => el.tag === "form" && el.className === "soma-rollout-form");
+  const rolloutSaving = rolloutFormEl.listeners.submit({ preventDefault() {} });
+  // Expanding active private targets opens confirmation dialog before POST.
+  const confirmRolloutBtn = descendants(content).find(el => el.tag === "button" && el.textContent === "确认保存范围");
+  assert.ok(confirmRolloutBtn);
+  const confirmedRollout = confirmRolloutBtn.listeners.click();
+  const rolloutReq = take("rollout");
+  assert.equal(rolloutReq.options.method, "POST");
+  const rolloutBody = JSON.parse(rolloutReq.options.body);
+  assert.deepEqual(rolloutBody.active_private_users.sort(), ["1001", "1002"]);
+  assert.equal(rolloutBody.expected_revision, 12);
+  resolve(rolloutReq, { error: "版本已变化" }, 409);
+  await flush();
+  await respondPair(snapshot(), policyFixture(13));
+  await rolloutSaving;
+  await confirmedRollout;
+  assert.match(message.textContent, /版本冲突/);
+  assert.match(message.textContent, /409/);
+  assert.match(message.textContent, /刷新/);
+
+  // Relations stage badge, live-decay caption, scored_count, scoped confirmations.
+  const beforeRelConfirm = confirmPrompts.length;
+  confirmResult = false;
+  tab("关系管理");
+  assert.equal(confirmPrompts.length, beforeRelConfirm, "409 already cleared dirty state");
+  assert.equal(requests.length, 1);
+  resolve(take("status?persona_id=default"), snapshot());
+  await flush();
+  resolve(take("relations?persona_id=default&chat_type=&search=&page=1"), {
+    account_id: "10001", persona_id: "default", total: 1, page: 1, page_size: 20, revision: 3,
+    decayed_at: 1787800001,
+    items: [{ target_key: "private:1001", chat_type: "private", target_label: "关系甲", familiarity: 20,
+      trust: 55, closeness: 18, comfort: 61, hurt: 2, tension: 1, last_interaction: 1787790000,
+      interaction_count: 12, scored_count: 8, revision: 5, stage_code: "warming",
+      stage_label: "逐渐熟悉", stage_desc: "已有多次交流，语气更放松" }],
+  });
+  await flush();
+  assert.match(textOf(content), /逐渐熟悉/);
+  assert.match(textOf(content), /已有多次交流，语气更放松/);
+  assert.match(textOf(content), /数值已按当前时间实时衰减/);
+  assert.match(textOf(content), /有效互动次数/);
+  assert.match(textOf(content), /有效计分次数/);
+  descendants(content).find(el => el.tag === "button" && el.textContent === "重置关系").listeners.click();
+  assert.match(confirmPrompts.at(-1), /仅重置当前单条关系，不影响其他用户或群聊/);
+  descendants(content).find(el => el.tag === "button" && el.textContent === "清空当前范围关系").listeners.click();
+  assert.match(confirmPrompts.at(-1), /仅清空当前筛选范围的关系/);
+  assert.equal(requests.length, 0, "cancelled confirm must not POST");
+
+  // Rhythm form: global policy note + unsaved protection on tab switch, persona switch, refresh.
+  confirmResult = true;
+  tab("作息设置");
+  resolve(take("status?persona_id=default"), snapshot());
+  await flush();
+  resolve(take("policy"), policyFixture(12));
+  await flush();
+  await flush();
+  assert.ok(textOf(content).includes("以下为全局策略，对所有角色生效；当前角色的今日作息请见状态总览"));
+  const wakeInput = descendants(content).find(el => el.tag === "input" && el.value === "07:30");
+  assert.ok(wakeInput);
+  wakeInput.value = "08:45";
+  wakeInput.listeners.input();
+  confirmResult = false;
+  tab("人格参数");
+  assert.match(confirmPrompts.at(-1), /未保存/);
+  assert.equal(wakeInput.value, "08:45");
+  assert.equal(requests.length, 0);
+  personaSelect.value = "alternate";
+  personaSelect.listeners.change();
+  assert.match(confirmPrompts.at(-1), /切换角色|丢弃/);
+  assert.equal(personaSelect.value, "default");
+  assert.equal(wakeInput.value, "08:45");
+  node("somaRefresh").listeners.click();
+  assert.equal(requests.length, 0);
+  assert.equal(wakeInput.value, "08:45");
+
+  // Saving clears dirty; subsequent switch needs no confirmation.
+  const rhythmFormEl = descendants(content).find(el => el.tag === "form" && el.className === "soma-policy");
+  const savingRhythm = rhythmFormEl.listeners.submit({ preventDefault() {} });
+  const savePolicyReq = take("policy");
+  assert.equal(JSON.parse(savePolicyReq.options.body).policy.weekday_wake, "08:45");
+  resolve(savePolicyReq, policyFixture(13, { weekday_wake: "08:45" }));
+  await flush();
+  await respondPair(snapshot(), policyFixture(13, { weekday_wake: "08:45" }));
+  await savingRhythm;
+  const beforeParamsSwitch = confirmPrompts.length;
+  confirmResult = false;
+  tab("人格参数");
+  assert.equal(confirmPrompts.length, beforeParamsSwitch, "clean save clears dirty");
+  resolve(take("status?persona_id=default"), snapshot());
+  await flush();
+  resolve(take("policy"), policyFixture(13, { weekday_wake: "08:45" }));
+  await flush();
+  assert.ok(textOf(content).includes("以下为全局策略，对所有角色生效；当前角色的今日作息请见状态总览"));
+  const rangeInput = descendants(content).find(el => el.tag === "input" && el.type === "range");
+  rangeInput.value = "1.1";
+  rangeInput.listeners.input();
+  confirmResult = true;
+  tab("状态总览");
+  assert.match(confirmPrompts.at(-1), /未保存/);
+  await respondPair(snapshot(), policyFixture(13, { weekday_wake: "08:45" }));
+
+  // Diagnostics: Shadow vs Active, factors labels, partial/fallback/uncertain/failed/cancelled badges.
+  tab("决策诊断");
+  resolve(take("status?persona_id=default"), snapshot());
+  await flush();
+  const baseRec = { timestamp: 1787800000, intent: "casual_chat", primary_emotion: "平静",
+    chat_type: "private", delivery_result: "partial", mode: "shadow", skip_reason: "shadow",
+    would_inject: true, would_use_voice_hint: "gentle", would_expression_tendency: "gentle",
+    would_body_summary: "sleepy", would_relation_summary: "warming", estimated_candidate_tokens: 72,
+    actual_injected: false, actual_tokens: 0, factors: "sleepy,relation_warming" };
+  resolve(take("diagnostics?persona_id=default"), {
+    account_id: "10001", persona_id: "default", token_measurement: "estimated",
+    decisions: [
+      baseRec,
+      { ...baseRec, delivery_result: "fallback_text" },
+      { ...baseRec, delivery_result: "uncertain" },
+      { ...baseRec, delivery_result: "failed" },
+      { ...baseRec, delivery_result: "cancelled", mode: "active", actual_injected: true, actual_tokens: 40, factors: "" },
+    ],
+  });
+  await flush();
+  const diagText = textOf(content);
+  for (const expected of [
+    "Shadow 预计生效", "Active 实际生效", "部分成功 (partial)", "已降级为文字 (fallback_text)",
+    "回执不确定 (uncertain)", "发送失败 (failed)", "已取消 (cancelled)", "困倦或疲惫", "逐渐熟悉阶段关系",
+    "影响因素", "72",
+  ]) assert.ok(diagText.includes(expected), expected);
+
+  run("authenticated = false");
+  run("somaDashboard.clear()");
+  assert.equal(timers.size, 0);
+}
+
+async function testSomaPrelaunchAuditUI() {
+  const requests = [];
+  const timers = new Set();
+  const nodes = new Map();
+  let intersect;
+  class Element {
+    constructor(tag = "") {
+      this.tag = tag; this.children = []; this.listeners = {}; this.attributes = {};
+      this.value = ""; this.textContent = ""; this.checked = false; this.className = "";
+      this.hidden = false; this.disabled = false; this.parentNode = null;
+    }
+    append(...children) { for (const c of children) { if (c && typeof c === "object") c.parentNode = this; this.children.push(c); } }
+    prepend(...children) { for (const c of children) { if (c && typeof c === "object") c.parentNode = this; } this.children.unshift(...children); }
+    removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) { this.children.splice(i, 1); child.parentNode = null; } }
+    replaceChildren(...children) { this.children = []; this.append(...children); }
+    addEventListener(type, listener) { this.listeners[type] = listener; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    focus() {}
+    contains() { return false; }
+  }
+  const node = id => { if (!nodes.has(id)) nodes.set(id, new Element("div")); return nodes.get(id); };
+  const content = node("somaContent");
+  const message = node("somaMessage");
+  const document = {
+    hidden: false, activeElement: null,
+    getElementById: node, createElement: tag => new Element(tag), querySelector: () => null,
+  };
+  const descendants = el => el.children.flatMap(child => [child, ...descendants(child)]);
+  const textOf = el => [el.textContent, ...el.children.map(textOf)].filter(Boolean).join(" ");
+  const context = vm.createContext({
+    document,
+    window: { confirm: () => false },
+    Intl, Date, Math, Number, String, Boolean, Array, Object, Set, Map, JSON, Error, RegExp, Promise,
+    encodeURIComponent, AbortController,
+    IntersectionObserver: function (cb) { intersect = cb; return { observe() {} }; },
+    DIALOGUE_INTENT_LABELS: { casual_chat: "普通闲聊" },
+    authGeneration: 1, authenticated: true,
+    element: (tag, cls, text) => { const el = new Element(tag); if (cls) el.className = cls; if (text !== undefined) el.textContent = text; return el; },
+    setInterval: fn => { timers.add(fn); return fn; },
+    clearInterval: fn => timers.delete(fn),
+    adminFetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
+  });
+  vm.runInContext(fs.readFileSync(path.join(templates, "admin-soma.js"), "utf8"), context);
+  const run = code => vm.runInContext(code, context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const take = url => { const r = requests.shift(); assert.equal(r?.url, "/api/soma/" + url); return r; };
+  const resolve = (r, body, status = 200) => r.resolve({ ok: status === 200, status, json: async () => body });
+
+  const makeStatus = (overrides = {}) => ({
+    account_id: "10001", persona_id: "default", persona_label: "默认角色",
+    personas: [{ persona_id: "default", label: "默认角色" }],
+    summary: "状态正常", current_activity: "工作", now_ts: 1787800000, updated_at: 1787800000,
+    last_advanced_at: 1787800000, next_activity: "午饭", next_transition_at: 1787803600,
+    timezone: "Asia/Shanghai", mode: "shadow", effective_mode: "per_session",
+    effective_scope_summary: "全局为影子模式，当前账号按配置条目对 1 个私聊对象 正式启用，其他会话为影子模式。",
+    has_active_targets: true, rollout_invalid: false, rollout_error_reason: "", rollout_revision: 5,
+    scope_info: {
+      global_mode: "shadow", account_scope_mode: "scoped", current_persona_mode: "per_session",
+      current_persona_mode_label: "按会话生效", active_private_count: 1, active_group_count: 0,
+      configured_group_count: 0, active_persona_count: 0, has_active_targets: true,
+      fallback_mode: "shadow", group_state_enabled: true, rollout_invalid: false,
+      rollout_error_reason: "", summary: "全局为影子模式，当前账号按配置条目对 1 个私聊对象 正式启用，其他会话为影子模式。",
+      quick_off_hint: "当前存在正式启用对象，切换到关闭模式可停止全部 Soma 状态注入。",
+    },
+    rollout: {
+      scope_mode: "scoped", fallback_mode: "shadow", active_private_users: ["20001"],
+      active_personas: [], active_groups: [], allowed_private_qq: ["20001", "20002"], allowed_group_ids: ["80001"],
+    },
+    body: { energy: 70, asleep: false, levels: { energy: "偏高" } },
+    mind: { primary_emotion: "平静" },
+    rhythm_plan: { date_key: "2026-12-25", activities: [] },
+    health: { status: "ok", db_ok: true, code: "ok" },
+    ...overrides,
+  });
+  const makePolicy = (mode = "shadow", rev = 5, extra = {}) => ({
+    policy: { mode, timezone: "Asia/Shanghai", weekday_wake: "07:30", weekday_sleep: "23:30",
+      weekend_wake: "09:00", weekend_sleep: "00:15", daily_jitter_minutes: 20, nap_enabled: true,
+      nap_start: "13:00", nap_duration_minutes: 40, sleep_simulation_mode: "light",
+      body_intensity: 0.7, emotion_sensitivity: 0.7, emotion_recovery_speed: 1, social_need_speed: 1,
+      relation_speed: 1, expression_influence: 0.7, inject_enabled: true, voice_emotion_enabled: true,
+      group_state_enabled: true, ...extra },
+    revision: rev,
+  });
+
+  run("somaDashboard.syncAccount('10001')");
+  intersect([{ isIntersecting: true }]);
+  resolve(take("status"), makeStatus());
+  await flush();
+  resolve(take("policy"), makePolicy("shadow", 5));
+  await flush();
+
+  // 1) Shadow active targets clearly shown + quick-off button present.
+  const overviewText = textOf(content);
+  assert.match(overviewText, /按会话生效/);
+  assert.match(overviewText, /私聊 1 个/);
+  assert.match(overviewText, /切换到关闭模式可停止全部 Soma 状态注入/);
+  assert.ok(descendants(content).find(el => el.tag === "button" && el.textContent === "全部关闭（Off）"));
+
+  // 2) Active confirmation: cancel sends ZERO requests.
+  const activeBtn = descendants(content).find(el => el.tag === "button" && el.textContent === "正式");
+  activeBtn.listeners.click();
+  assert.equal(requests.length, 0);
+  const dialog = descendants(content).find(el => el.className === "soma-confirm-dialog");
+  assert.ok(dialog);
+  assert.match(textOf(dialog), /全局运行模式设置/);
+  descendants(dialog).find(el => el.tag === "button" && el.textContent === "取消").listeners.click();
+  assert.equal(requests.length, 0);
+
+  // 3) Active confirmation: double-clicking confirm sends ONLY ONE POST.
+  activeBtn.listeners.click();
+  const dialog2 = descendants(content).find(el => el.className === "soma-confirm-dialog");
+  const okBtn = descendants(dialog2).find(el => el.tag === "button" && el.textContent === "确认正式启用");
+  okBtn.listeners.click();
+  okBtn.listeners.click();
+  assert.equal(requests.length, 1);
+  const modePost = take("mode");
+  assert.deepEqual(JSON.parse(modePost.options.body), { mode: "active", expected_revision: 5 });
+  resolve(modePost, { mode: "active", revision: 6 });
+  await flush();
+  resolve(take("status?persona_id=default"), makeStatus({
+    mode: "active", rollout_revision: 6,
+    scope_info: { ...makeStatus().scope_info, global_mode: "active" },
+  }));
+  await flush();
+  resolve(take("policy"), makePolicy("active", 6));
+  await flush();
+
+  // 4) scoped -> global expansion triggers confirmation; account switch invalidates open confirmation.
+  const scopeSelect = descendants(content).find(el => el.tag === "select" && el.value === "scoped");
+  assert.ok(scopeSelect);
+  scopeSelect.value = "global";
+  scopeSelect.listeners.change();
+  assert.match(textOf(content), /当前账号所有会话将正式启用/);
+  // Revert back to original value -> normalized dirty returns to false so poll resumes!
+  scopeSelect.value = "scoped";
+  scopeSelect.listeners.change();
+  for (const poll of [...timers]) poll();
+  assert.equal(requests.length, 1, "reverted value clears normalized dirty and allows background poll");
+  resolve(take("status?persona_id=default"), makeStatus({
+    mode: "active", rollout_revision: 6,
+    scope_info: { ...makeStatus().scope_info, global_mode: "active" },
+  }));
+  await flush();
+  resolve(take("policy"), makePolicy("active", 6));
+  await flush();
+
+  // Re-select global and submit -> confirm dialog opens; switching account invalidates it!
+  const scopeSelect2 = descendants(content).find(el => el.tag === "select" && el.value === "scoped");
+  scopeSelect2.value = "global";
+  scopeSelect2.listeners.change();
+  descendants(content).find(el => el.tag === "form" && el.className === "soma-rollout-form").listeners.submit({ preventDefault() {} });
+  const expandDialog = descendants(content).find(el => el.className === "soma-confirm-dialog");
+  assert.ok(expandDialog);
+  assert.match(textOf(expandDialog), /从“指定范围灰度”切换为“全局模式”/);
+  const staleConfirmBtn = descendants(expandDialog).find(el => el.tag === "button" && el.textContent === "确认保存范围");
+  run("somaDashboard.syncAccount('10002')");
+  const acct2Req = requests.shift();
+  assert.equal(acct2Req.options.headers["X-Soma-Account"], "10002");
+  staleConfirmBtn.listeners.click();
+  assert.equal(requests.length, 0, "account switch must invalidate stale confirmation button");
+
+  // 5) Corrupt rollout diagnostic banner rendered clearly.
+  resolve(acct2Req, makeStatus({
+    account_id: "10002", rollout_invalid: true, rollout_error_reason: "invalid_account_config",
+    has_active_targets: false, inactive_reason: "灰度配置异常，已安全降级为影子模式",
+    scope_info: { ...makeStatus().scope_info, account_scope_mode: "corrupt", rollout_invalid: true,
+      rollout_error_reason: "invalid_account_config", has_active_targets: false, current_persona_mode: "shadow",
+      current_persona_mode_label: "异常降级（影子）" },
+  }));
+  await flush();
+  resolve(take("policy"), makePolicy("active", 7));
+  await flush();
+  assert.match(textOf(content), /灰度配置异常/);
+
+  // 6) Logout clears timers and state cleanly.
+  run("authenticated = false; authGeneration += 1; somaDashboard.clear()");
+  assert.equal(timers.size, 0);
+  assert.equal(content.children.length, 0);
+}
+
 // An unresolved mock request must fail CI even if Node has no remaining event handles.
 process.exitCode = 1;
 Promise.resolve()
@@ -2160,6 +2787,9 @@ Promise.resolve()
   .then(() => testMobileNavReclickHistoryAndReducedMotion())
   .then(() => testHiddenPollGatingAndVisibilityRefresh())
   .then(() => testOpsLoggingAndCostEstimationUI())
+  .then(() => testSomaDashboard())
+  .then(() => testSomaC2Enhancements())
+  .then(() => testSomaPrelaunchAuditUI())
   .then(() => {
     process.exitCode = 0;
     console.log("Admin JavaScript tests passed");

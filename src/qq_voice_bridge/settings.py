@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import tempfile
 import threading
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
+from .soma.policy import (default_soma_policy, normalize_soma_policy, normalize_soma_rollout,
+                          parse_soma_rollout_fail_closed, validate_soma_policy_patch,
+                          validate_soma_rollout)
 from ._backup_manager import backup_policy_defaults, validate_backup_policy
 from ._llm_budget import validate_retention_days
 from ._llm_pricing import cost_estimation_defaults, validate_cost_estimation
@@ -228,6 +234,24 @@ class AccountMismatchError(RuntimeError):
     """Raised when saving a mode for an account that is no longer active."""
 
 
+_NO_RAW_ROLLOUT = object()
+
+
+def _extract_raw_rollout_accounts(raw: Any) -> dict[str, Any]:
+    """Extract per-account raw entries from a mapping-shaped rollout block."""
+    if not isinstance(raw, dict):
+        return {}
+    merged: dict[str, Any] = {}
+    accounts = raw.get("accounts")
+    if isinstance(accounts, dict):
+        for key, value in accounts.items():
+            merged[key] = copy.deepcopy(value)
+    for key, value in raw.items():
+        if key != "accounts":
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 class AccountSettingsStore:
     """Persists account reply settings and per-group policies atomically."""
 
@@ -235,6 +259,7 @@ class AccountSettingsStore:
         self,
         settings_path: Path,
         *,
+        default_soma_mode: str = "off",
         default_persona: str = DEFAULT_PERSONA,
         default_voice_prob: float = 0.25,
         default_voice_language: str = DEFAULT_VOICE_LANGUAGE,
@@ -243,6 +268,12 @@ class AccountSettingsStore:
         default_multi_bubble_enabled: bool = False,
         allowed_private_qq: frozenset[str] | None = None,
     ) -> None:
+        self._default_soma_mode = normalize_soma_policy({"mode": default_soma_mode}, strict=True).mode
+        self._soma_listener = None
+        self._rollout_listener = None
+        self.soma_rollout_invalid = False
+        self._soma_rollout_raw: Any = _NO_RAW_ROLLOUT
+        self._soma_rollout: dict[str, Any] = {"accounts": {}}
         self._path = settings_path
         self._allowed_private_qq = allowed_private_qq
         self._digest_days: dict[str, str] = {}
@@ -287,6 +318,13 @@ class AccountSettingsStore:
     def _load(self) -> bool:
         """Return False when I/O or validation prevents trusting the settings baseline."""
         with self._lock:
+            self._soma_policy = {}
+            self._soma_rollout = {"accounts": {}}
+            self.soma_rollout_invalid = False
+            self._soma_rollout_raw = _NO_RAW_ROLLOUT
+            self.soma_policy_invalid = False
+            self._persona_preset_ids = {}
+            self._active_persona_id = "default"
             self._backup_policy = backup_policy_defaults()
             self._backup_policy_explicit = False
             self._memory_backup_policy = {}
@@ -327,6 +365,29 @@ class AccountSettingsStore:
                 self._media_tools = dict(_SAFE_MEDIA_DEFAULTS)
                 return False
             healthy = True
+            try:
+                self._soma_policy = validate_soma_policy_patch(raw.get("soma_policy", {}))
+            except (ValueError, TypeError):
+                # Invalid timezone or unknown Soma key never bricks unrelated settings
+                # writes: salvage only individually valid fields and flag diagnostics.
+                self.soma_policy_invalid = True
+                raw_soma = raw.get("soma_policy")
+                salvaged = {}
+                if isinstance(raw_soma, dict):
+                    for key, value in raw_soma.items():
+                        try:
+                            salvaged[key] = validate_soma_policy_patch({key: value})[key]
+                        except (ValueError, TypeError):
+                            continue
+                self._soma_policy = salvaged
+            if "soma_rollout" in raw:
+                # Malformed rollout (including explicit JSON null) never auto-expands
+                # to global Active: keep fail-closed markers and the exact raw value.
+                parsed_rollout = parse_soma_rollout_fail_closed(raw["soma_rollout"], present=True)
+                self._soma_rollout = parsed_rollout
+                if parsed_rollout["_invalid"]:
+                    self.soma_rollout_invalid = True
+                    self._soma_rollout_raw = copy.deepcopy(raw["soma_rollout"])
             try:
                 self._backup_policy = validate_backup_policy(raw.get("backup_policy", {}))
                 self._backup_policy_explicit = "backup_policy" in raw
@@ -447,6 +508,20 @@ class AccountSettingsStore:
                     except ValueError:
                         logger.warning("Ignoring invalid global persona.")
 
+                ids = raw.get("persona_preset_ids")
+                for name, text in self._persona_presets.items():
+                    stable = ids.get(name) if isinstance(ids, dict) else None
+                    if not isinstance(stable, str) or not re.fullmatch(r"p_[0-9a-f]{8}", stable):
+                        stable = "p_" + hashlib.sha256(name.encode()).hexdigest()[:8]
+                    while stable in self._persona_preset_ids.values():
+                        stable = "p_" + secrets.token_hex(4)
+                    self._persona_preset_ids[name] = stable
+                    # Only infer identity for legacy files. Explicit default edits stay default.
+                    if (raw.get("active_persona_id") == "preset:" + stable or
+                            ("active_persona_id" not in raw and self._persona == text
+                             and self._active_persona_id == "default")):
+                        self._active_persona_id = "preset:" + stable
+
                 saved_prob = raw.get("occasional_voice_prob")
                 if (
                     isinstance(saved_prob, (int, float))
@@ -531,6 +606,145 @@ class AccountSettingsStore:
                 policies[group_id] = parsed
         return policies
 
+    def bind_soma_rollout(self, listener):
+        with self._lock:
+            self._rollout_listener = listener
+
+    def get_soma_rollout(self):
+        with self._lock:
+            return normalize_soma_rollout(self._soma_rollout)
+
+    def set_soma_rollout(self, rollout):
+        if rollout is None:
+            raise ValueError("Expected rollout mapping")
+        validated = validate_soma_rollout(rollout, strict=True)
+        with self._lock:
+            self._ensure_loaded_locked()
+            payload = self._build_payload(preserve_corrupt_rollout=False)
+            if validated["accounts"]:
+                payload["soma_rollout"] = validated
+            else:
+                payload.pop("soma_rollout", None)
+            self._write_atomic(payload)
+            self._soma_rollout = validated
+            self._soma_rollout_raw = _NO_RAW_ROLLOUT
+            self.soma_rollout_invalid = False
+            if self._rollout_listener:
+                self._rollout_listener(self.get_soma_rollout())
+            return self.get_soma_rollout()
+
+    def update_soma_rollout_account(
+        self,
+        account_id: str,
+        account_cfg: dict[str, Any] | None,
+        *,
+        allow_global_reset: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically update or remove ONE account's rollout without erasing other accounts' protection."""
+        if type(account_id) is not str or not re.fullmatch(r"[0-9]{1,32}", account_id):
+            raise ValueError("Invalid rollout account id")
+        if account_cfg is not None:
+            validated_one = validate_soma_rollout({"accounts": {account_id: account_cfg}}, strict=True)
+            cleaned_one = validated_one["accounts"].get(account_id)
+        else:
+            cleaned_one = None
+
+        with self._lock:
+            self._ensure_loaded_locked()
+            if self._soma_rollout.get("_global_invalid"):
+                if not allow_global_reset:
+                    raise ValueError(
+                        "全局灰度配置结构异常，无法仅修改单个账号；请先确认后重置整体灰度配置。"
+                    )
+                next_accounts = {account_id: cleaned_one} if cleaned_one is not None else {}
+                next_parsed = {"accounts": next_accounts}
+                next_raw: Any = _NO_RAW_ROLLOUT
+                next_invalid = False
+            else:
+                next_raw_accounts: dict[str, Any] = {}
+                for other_id, other_cfg in self._soma_rollout.get("accounts", {}).items():
+                    if other_id != account_id:
+                        next_raw_accounts[other_id] = copy.deepcopy(other_cfg)
+                other_invalid = {
+                    bad_id for bad_id in (self._soma_rollout.get("_invalid_accounts") or ())
+                    if bad_id != account_id
+                }
+                if other_invalid:
+                    raw_map = _extract_raw_rollout_accounts(self._soma_rollout_raw)
+                    for bad_id in sorted(other_invalid):
+                        next_raw_accounts[bad_id] = (
+                            copy.deepcopy(raw_map[bad_id]) if bad_id in raw_map else None
+                        )
+                if cleaned_one is not None:
+                    next_raw_accounts[account_id] = copy.deepcopy(cleaned_one)
+
+                if other_invalid:
+                    persisted_block = {"accounts": next_raw_accounts}
+                    next_parsed = parse_soma_rollout_fail_closed(persisted_block, present=True)
+                    next_raw = copy.deepcopy(persisted_block)
+                    next_invalid = bool(next_parsed["_invalid"])
+                else:
+                    next_parsed = {"accounts": next_raw_accounts}
+                    next_raw = _NO_RAW_ROLLOUT
+                    next_invalid = False
+
+            payload = self._build_payload(preserve_corrupt_rollout=False)
+            if next_raw is not _NO_RAW_ROLLOUT:
+                payload["soma_rollout"] = copy.deepcopy(next_raw)
+            elif next_parsed.get("accounts"):
+                payload["soma_rollout"] = {"accounts": copy.deepcopy(next_parsed["accounts"])}
+            else:
+                payload.pop("soma_rollout", None)
+
+            self._write_atomic(payload)
+            self._soma_rollout = next_parsed
+            self._soma_rollout_raw = next_raw
+            self.soma_rollout_invalid = next_invalid
+            if self._rollout_listener:
+                self._rollout_listener(self.get_soma_rollout())
+            return self.get_soma_rollout()
+
+    def bind_soma_policy(self, listener) -> None:
+        with self._lock:
+            self._soma_listener = listener
+
+    def get_soma_policy(self) -> dict[str, Any]:
+        with self._lock:
+            defaults = asdict(default_soma_policy())
+            defaults["mode"] = self._default_soma_mode
+            return defaults | self._soma_policy
+
+    def _save_soma_policy(self, overrides):
+        payload = self._build_payload()
+        if overrides:
+            payload["soma_policy"] = overrides
+        else:
+            payload.pop("soma_policy", None)
+        self._write_atomic(payload)
+        self.soma_policy_invalid = False
+        self._soma_policy = overrides
+        policy = self.get_soma_policy()
+        if self._soma_listener:
+            self._soma_listener(policy)
+        return policy
+
+    def soma_policy_snapshot(self, history):
+        with self._lock:
+            defaults = asdict(default_soma_policy())
+            defaults["mode"] = self._default_soma_mode
+            return dict(policy=self.get_soma_policy(), defaults=defaults, revision=history.current_revision())
+
+    def set_soma_policy(self, patch) -> dict[str, Any]:
+        validated = validate_soma_policy_patch(patch)
+        with self._lock:
+            self._ensure_loaded_locked()
+            return self._save_soma_policy(self._soma_policy | validated)
+
+    def reset_soma_policy(self) -> dict[str, Any]:
+        with self._lock:
+            self._ensure_loaded_locked()
+            return self._save_soma_policy({})
+
     def get_backup_policy(self) -> dict[str, Any]:
         with self._lock:
             return self._backup_policy.copy()
@@ -558,7 +772,7 @@ class AccountSettingsStore:
                 occasional_voice_prob=self._occasional_voice_prob, voice_language=self._voice_language,
                 sticker_enabled=self._sticker_enabled, sticker_prob=self._sticker_prob,
                 multi_bubble_enabled=self.get_multi_bubble_enabled(),
-                dialogue_policy=self._dialogue_policy, proactive_policy=self._proactive_policy,
+                soma_policy=self.get_soma_policy(), dialogue_policy=self._dialogue_policy, proactive_policy=self._proactive_policy,
                 llm_policy=self._llm_policy, voice_policy=self._voice_policy,
                 temp_policy=self._temp_policy, tts_tuning=self._tts_tuning,
                 memory_backup_policy=self.get_memory_backup_policy(), backup_policy=self._backup_policy,
@@ -579,6 +793,11 @@ class AccountSettingsStore:
             original = self._build_payload()
             state = vars(self).copy()
             state["_mode_versions"] = self._mode_versions.copy()
+            state["_soma_rollout"] = copy.deepcopy(self._soma_rollout)
+            state["_soma_rollout_raw"] = (
+                _NO_RAW_ROLLOUT if self._soma_rollout_raw is _NO_RAW_ROLLOUT
+                else copy.deepcopy(self._soma_rollout_raw)
+            )
             try:
                 result = operation()
                 snapshots = sanitize_config_snapshot(
@@ -587,9 +806,15 @@ class AccountSettingsStore:
                 history.record_change(section, *snapshots, expected_revision=revision)
                 return result
             except Exception:
-                if self._build_payload() != original:
+                if self._build_payload() != original or self._soma_rollout != state["_soma_rollout"]:
                     self._write_atomic(original)
+                    soma_changed = self._soma_policy != state["_soma_policy"]
+                    rollout_changed = self._soma_rollout != state["_soma_rollout"]
                     vars(self).update(state)
+                    if soma_changed and self._soma_listener:
+                        self._soma_listener(self.get_soma_policy())
+                    if rollout_changed and self._rollout_listener:
+                        self._rollout_listener(self.get_soma_rollout())
                 raise
 
     def apply_rollback_snapshot(self, snapshot: dict[str, Any], *, runtime_config=None) -> None:
@@ -611,7 +836,8 @@ class AccountSettingsStore:
                 raise ValueError("Invalid account identifier")
             changes = {}
             validators = dict(
-                dialogue_policy=validate_dialogue_policy, proactive_policy=validate_proactive_policy,
+                soma_policy=validate_soma_policy_patch, dialogue_policy=validate_dialogue_policy,
+                proactive_policy=validate_proactive_policy,
                 voice_policy=validate_voice_policy, temp_policy=validate_temp_policy,
                 llm_policy=validate_llm_policy, backup_policy=validate_backup_policy,
                 tts_tuning=validate_tts_tuning, media_tools=_validate_media_tools,
@@ -649,6 +875,8 @@ class AccountSettingsStore:
             for key, value in changes.items():
                 attr = "_multi_bubble_override" if key == "multi_bubble_enabled" else "_" + key
                 setattr(self, attr, value)
+            if "soma_policy" in changes and self._soma_listener:
+                self._soma_listener(self.get_soma_policy())
 
     def get_memory_backup_policy(self, config: BridgeConfig | None = None) -> dict[str, int]:
         with self._lock:
@@ -1022,6 +1250,28 @@ class AccountSettingsStore:
             self._write_atomic(self._build_payload(tts_tuning=validated))
             self._tts_tuning = validated
 
+    def resolve_stable_persona_id(self, group_id: int | str | None = None) -> tuple[str, str]:
+        with self._lock:
+            if group_id is not None:
+                policy = self._group_policies.get(str(group_id), {})
+                name = policy.get("persona_preset")
+                if name in self._persona_preset_ids:
+                    return "preset:" + self._persona_preset_ids[name], name
+                if policy.get("persona"):
+                    return f"group:{group_id}", f"群 {group_id} 专属人设"
+            for name, stable in self._persona_preset_ids.items():
+                if self._active_persona_id == "preset:" + stable:
+                    return self._active_persona_id, name
+            return "default", "默认角色"
+
+    def list_stable_personas(self) -> list[dict[str, str]]:
+        with self._lock:
+            labels = {"default": "默认角色"}
+            labels.update(("preset:" + stable, name) for name, stable in self._persona_preset_ids.items())
+            labels.update(self.resolve_stable_persona_id(gid) for gid, policy in self._group_policies.items()
+                          if policy.get("persona"))
+            return [dict(persona_id=key, label=value) for key, value in labels.items()]
+
     def get_persona_presets(self) -> dict[str, str]:
         with self._lock:
             return dict(self._persona_presets)
@@ -1034,7 +1284,14 @@ class AccountSettingsStore:
             candidate = self._persona_presets | {key: text}
             if len(candidate) > 20:
                 raise ValueError("最多保存 20 套人设预设。")
-            self._write_atomic(self._build_payload(persona_presets=candidate))
+            ids = self._persona_preset_ids.copy()
+            if key not in ids:
+                stable = "p_" + secrets.token_hex(4)
+                while stable in ids.values():
+                    stable = "p_" + secrets.token_hex(4)
+                ids[key] = stable
+            self._write_atomic(self._build_payload(persona_presets=candidate) | {"persona_preset_ids": ids})
+            self._persona_preset_ids = ids
             self._persona_presets = candidate
 
     def delete_persona_preset(self, name: str) -> None:
@@ -1051,7 +1308,12 @@ class AccountSettingsStore:
                     del policy["persona_preset"]
                     if not policy:
                         del policies[group_id]
-            self._write_atomic(self._build_payload(persona_presets=candidate, group_policies=policies))
+            ids = self._persona_preset_ids.copy()
+            deleted = "preset:" + ids.pop(key)
+            active = "default" if deleted == self._active_persona_id else self._active_persona_id
+            self._write_atomic(self._build_payload(persona_presets=candidate, group_policies=policies)
+                               | {"persona_preset_ids": ids, "active_persona_id": active})
+            self._persona_preset_ids, self._active_persona_id = ids, active
             self._persona_presets = candidate
             self._group_policies = policies
 
@@ -1061,16 +1323,19 @@ class AccountSettingsStore:
             self._ensure_loaded_locked()
             if key not in self._persona_presets:
                 raise ValueError("人设预设不存在。")
-            return self.set_persona(self._persona_presets[key])
+            return self._save_persona(self._persona_presets[key], "preset:" + self._persona_preset_ids[key])
+
+    def _save_persona(self, text, active):
+        self._write_atomic(self._build_payload(persona=text) | {"active_persona_id": active})
+        self._persona, self._active_persona_id = text, active
+        return text
 
     def set_persona(self, persona: str) -> str:
         cleaned = _persona_text(persona)
 
         with self._lock:
             self._ensure_loaded_locked()
-            self._write_atomic(self._build_payload(persona=cleaned))
-            self._persona = cleaned
-            return cleaned
+            return self._save_persona(cleaned, "default")
 
     def set_sticker_settings(
         self,
@@ -1175,6 +1440,7 @@ class AccountSettingsStore:
         persona_presets: dict[str, str] | None = None,
         agy_model: str | None = None,
         dialogue_policy: dict[str, Any] | None = None,
+        preserve_corrupt_rollout: bool = True,
     ) -> dict[str, Any]:
         if occasional_voice_prob is None:
             occasional_voice_prob = self._occasional_voice_prob
@@ -1206,6 +1472,18 @@ class AccountSettingsStore:
             **({"temp_policy": self._temp_policy} if self._temp_policy else {}),
             **({"proactive_policy": self._proactive_policy} if self._proactive_policy else {}),
             **({"dialogue_policy": eff_dialogue_policy} if eff_dialogue_policy else {}),
+            **({"soma_policy": self._soma_policy} if self._soma_policy else {}),
+            **(
+                {"soma_rollout": copy.deepcopy(self._soma_rollout_raw)}
+                if (preserve_corrupt_rollout and self._soma_rollout_raw is not _NO_RAW_ROLLOUT)
+                else (
+                    {"soma_rollout": {"accounts": copy.deepcopy(self._soma_rollout["accounts"])}}
+                    if (not self._soma_rollout.get("_invalid") and self._soma_rollout.get("accounts"))
+                    else {}
+                )
+            ),
+            **({"persona_preset_ids": self._persona_preset_ids,
+                "active_persona_id": self._active_persona_id} if presets else {}),
             **({"persona_presets": presets} if presets else {}),
             **({"digest_days": self._digest_days} if self._digest_days else {}),
             **({"media_tools": self._media_tools} if self._media_tools else {}),

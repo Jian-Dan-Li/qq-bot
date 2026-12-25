@@ -352,6 +352,8 @@ class BridgeConfig:
     long_memory_max_tokens: int = 256
     long_memory_backup_keep_count: int = field(default=2, kw_only=True)
     long_memory_backup_max_age_days: int = field(default=30, kw_only=True)
+    soma_db_file: Path = field(default_factory=lambda: Path("./data/soma.db"), kw_only=True)
+    soma_mode: str = field(default="off", kw_only=True)
     scheduler_db_file: Path = field(default=Path("data/scheduler.db"), kw_only=True)
     proactive_state_db_file: Path = field(default=Path("data/proactive_state.db"), kw_only=True)
     backups_dir: Path = field(default=Path("data/backups"), kw_only=True)
@@ -404,6 +406,8 @@ class BridgeConfig:
         raise ValueError(f"Unsupported LLM_PROVIDER: {self.llm_provider!r}")
 
     def validate(self) -> None:
+        if self.soma_mode not in ("off", "shadow", "active"):
+            raise ValueError("Invalid SOMA_MODE")
         validate_memory_backup_policy(
             self.long_memory_backup_keep_count, self.long_memory_backup_max_age_days,
         )
@@ -544,6 +548,7 @@ class BridgeConfig:
         deepseek_base = os.getenv("DEEPSEEK_BASE_URL", "").strip() or "https://api.deepseek.com"
         persona = os.getenv("BOT_PERSONA", "").strip() or DEFAULT_PERSONA
 
+        settings_file = Path(os.getenv("SETTINGS_FILE", "").strip() or "./data/account_modes.json")
         cfg = cls(
             onebot_ws_url=os.getenv("ONEBOT_WS_URL", "ws://127.0.0.1:3001").strip(),
             onebot_token=os.getenv("ONEBOT_TOKEN", "").strip(),
@@ -759,10 +764,9 @@ class BridgeConfig:
                 os.getenv("TTS_FRAGMENT_INTERVAL"), minimum=0.01, maximum=2.0
             ),
             outbox_dir=Path(os.getenv("OUTBOX_DIR", "./data/outbox").strip() or "./data/outbox"),
-            settings_file=Path(
-                os.getenv("SETTINGS_FILE", "./data/account_modes.json").strip()
-                or "./data/account_modes.json"
-            ),
+            settings_file=settings_file,
+            soma_db_file=Path(os.getenv("SOMA_DB_FILE", "").strip() or settings_file.parent / "soma.db"),
+            soma_mode=os.getenv("SOMA_MODE", "").strip().lower() or "off",
             max_pending_queue=_parse_int(os.getenv("MAX_PENDING_QUEUE"), 2, minimum=0),
             dedup_ttl_sec=_parse_int(os.getenv("DEDUP_TTL_SEC"), 3600, minimum=10),
             uncertain_file_retention_sec=_parse_int(

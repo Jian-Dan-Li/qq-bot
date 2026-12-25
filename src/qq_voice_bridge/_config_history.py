@@ -11,6 +11,7 @@ from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .soma.policy import normalize_soma_policy
 from ._backup_manager import validate_backup_policy
 from ._group_policy import is_group_id, validate_policy_value
 from ._llm_pricing import validate_cost_estimation
@@ -31,6 +32,7 @@ class ConfigRevisionConflictError(RuntimeError):
 
 
 _VALIDATORS = {
+    "soma_policy": lambda value: normalize_soma_policy(value, strict=True),
     "tts_tuning": validate_tts_tuning, "voice_policy": validate_voice_policy,
     "temp_policy": validate_temp_policy, "dialogue_policy": validate_dialogue_policy,
     "media_tools": _validate_media_tools, "llm_policy": validate_llm_policy,

@@ -13,10 +13,13 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from .soma.store import SOMA_TABLES, SCHEMA_VERSION
+
 _TABLES = {
     "long_memory.db": ("facts",),
     "llm_budget.db": ("attempts",),
     "scheduler.db": ("scheduled_tasks", "task_executions"),
+    "soma.db": SOMA_TABLES,
     "proactive_state.db": (),
 }
 _FILES = (*_TABLES, "account_modes.json", "memory.json")
@@ -79,6 +82,14 @@ def _inspect(path, required, *, live=False, counts=False):
         )}
         if not tables or not tables.issuperset(required):
             raise ValueError("Missing tables")
+        if "soma_meta" in required and "soma_generations" in required:
+            row = db.execute("SELECT value FROM soma_meta WHERE key='schema_version'").fetchone()
+            try:
+                version = int(row[0]) if row is not None else None
+            except (TypeError, ValueError):
+                version = None
+            if version != SCHEMA_VERSION:
+                raise ValueError("Unsupported schema")
         rows = {}
         if counts:
             for table in sorted(tables):

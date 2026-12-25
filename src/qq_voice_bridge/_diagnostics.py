@@ -281,17 +281,29 @@ def _sqlite_status(path: Path, *, tables: tuple[str, ...] = ()) -> str:
         return "error"
     try:
         path = path.resolve()
-        # Immutable connections create no SQLite sidecar files. A live WAL or
-        # rollback journal may contain pages this connection cannot see.
-        for suffix in ("-wal", "-journal"):
-            sidecar = path.with_name(path.name + suffix)
-            if sidecar.exists() and sidecar.stat().st_size:
-                return "active"
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-                return "error"
-            names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            return "ok" if set(tables) <= names else "error"
+        sidecar = any(
+            path.with_name(path.name + suffix).exists()
+            and path.with_name(path.name + suffix).stat().st_size
+            for suffix in ("-wal", "-journal")
+        )
+        # Always run quick_check. A live WAL must be read through a non-immutable
+        # read-only connection so committed frames remain visible.
+        uris = [path.as_uri() + ("?mode=ro" if sidecar else "?mode=ro&immutable=1")]
+        if sidecar:
+            uris.append(path.as_uri() + "?mode=ro&immutable=1")
+        last_error = None
+        for uri in uris:
+            try:
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                        return "error"
+                    names = {row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                    return "ok" if set(tables) <= names else "error"
+            except sqlite3.Error as exc:
+                last_error = exc
+                continue
+        return "error" if last_error is not None else "error"
     except (OSError, sqlite3.Error):
         return "error"
 
@@ -535,6 +547,65 @@ def _check_backup_manager(manager, settings):
     return errors, [] if policy["enabled"] else ["自动备份未启用。"], []
 
 
+def _check_soma(config, settings, engine):
+    from .soma import normalize_soma_policy
+    from .soma.store import SCHEMA_VERSION, SOMA_TABLES
+
+    raw = _setting(settings, "get_soma_policy", {"mode": config.soma_mode})
+    try:
+        policy = normalize_soma_policy(raw, strict=True)
+        if getattr(settings, "soma_policy_invalid", False):
+            raise ValueError
+    except ValueError:
+        return ["Soma 配置或时区无效。"], [], []
+    status = _sqlite_status(config.soma_db_file, tables=SOMA_TABLES)
+    errors, warnings = [], []
+    rollout_invalid = bool(getattr(settings, "soma_rollout_invalid", False))
+    if not rollout_invalid and engine is not None:
+        try:
+            rollout_invalid = bool(engine.get_rollout().get("_invalid"))
+        except Exception:
+            pass
+    if rollout_invalid:
+        errors.append("Soma 灰度配置异常，受影响范围已安全降级为影子模式并阻止正式注入，请在管理台重新保存修复。")
+    if status == "error":
+        errors.append("Soma 状态库不可用、损坏或结构不完整。")
+    elif status == "ok":
+        try:
+            from contextlib import closing
+            path = config.soma_db_file.resolve()
+            sidecar = any(
+                path.with_name(path.name + suffix).exists()
+                and path.with_name(path.name + suffix).stat().st_size
+                for suffix in ("-wal", "-journal")
+            )
+            uri = path.as_uri() + ("?mode=ro" if sidecar else "?mode=ro&immutable=1")
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                row = db.execute("SELECT value FROM soma_meta WHERE key='schema_version'").fetchone()
+            version = int(row[0]) if row is not None else None
+            if version != SCHEMA_VERSION:
+                errors.append("Soma 状态库版本不兼容。")
+        except (OSError, sqlite3.Error, TypeError, ValueError):
+            errors.append("Soma 状态库版本无法读取。")
+    engine_status = ""
+    if engine is not None:
+        try:
+            engine_status = engine.health().status
+        except Exception:
+            engine_status = "degraded"
+        if engine_status in {"degraded", "corrupt", "schema_missing", "invalid_data",
+                             "unsupported_schema", "busy"}:
+            errors.append("Soma 状态引擎异常。")
+    if status == "missing" and policy.mode != "off":
+        warnings.append("Soma 状态库未初始化。")
+    if not errors and policy.mode == "off" and engine_status in ("", "disabled"):
+        # Keep the legacy dashboard's nine categories when Soma is disabled.
+        return [], [], []
+    if engine is None and policy.mode == "off" and not errors:
+        return [], [], []
+    return errors, warnings, [f"Soma 模式 {policy.mode}"]
+
+
 def run_config_self_check(
     config: BridgeConfig,
     settings: Any,
@@ -547,6 +618,7 @@ def run_config_self_check(
     temp_media: Any = None,
     proactive_state: Any = None,
     backup_manager: Any = None,
+    soma_engine: Any = None,
 ) -> dict[str, Any]:
     """Check local release configuration without calling live service clients.
 
@@ -568,6 +640,7 @@ def run_config_self_check(
         ("voice_and_media", "语音及多媒体", _voice_and_media, (config, settings)),
         ("backup_and_recovery", "备份与恢复", _backup_and_recovery, (config, settings, long_memory)),
     )
+    checks += (("soma", "Soma 状态", _check_soma, (config, settings, soma_engine)),)
     if proactive_state is not None:
         checks += (("proactive_state", "主动消息状态库", _check_proactive_state, (proactive_state,)),)
     if backup_manager is not None:
@@ -580,6 +653,11 @@ def run_config_self_check(
         except Exception:
             # Exceptions can include arbitrary local paths, model names or credentials.
             errors, warnings, details = ["无法读取本项的本地配置或状态。"], [], []
+        if key == "soma" and not (errors or warnings or details):
+            # Keep the legacy dashboard's nine categories when Soma is disabled.
+            storage = next(item for item in items if item["key"] == "storage_and_dbs")
+            storage["details"].append("Soma 模式 off")
+            continue
         item = _item(key, title, errors, warnings, *details)
         items.append(item)
         counts[item["status"]] += 1

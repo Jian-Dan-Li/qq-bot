@@ -209,6 +209,8 @@ async def _handle_group_message(
     quoted_sender_id: str = "",
     has_message_context: bool = False,
     proactive_saved: bool | None = None,
+    is_forwarded: bool = False,
+    has_quote: bool = False,
 ) -> bool:
     is_vip = sender_id in handler._config.effective_group_vip_qq()
     is_owner = sender_id in handler._config.allowed_private_qq
@@ -522,6 +524,9 @@ async def _handle_group_message(
         trigger_kind="keyword" if is_keyword_hit else "",
         proactive_saved=proactive_saved,
         has_message_context=has_message_context,
+        is_forwarded=is_forwarded,
+        is_bot_text=(sender_id == account_id),
+        has_quote=has_quote,
     )
     if not await handler._enqueue(task):
         return False

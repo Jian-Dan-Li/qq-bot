@@ -21,6 +21,7 @@
   <script src="/assets/admin-dialogue.js" defer></script>
   <script src="/assets/admin-proactive.js" defer></script>
   <script src="/assets/admin-ops.js" defer></script>
+  <script src="/assets/admin-soma.js" defer></script>
   <script src="/assets/admin-status.js" defer></script>
 </head>
 <body>
@@ -57,6 +58,13 @@
         <a class="rail-link" href="#sec-proactive" title="主动交互与定时任务">
           <i data-icon="activity" class="icon-md"></i>
           <span>主动定时</span>
+        </a>
+        <a class="rail-link" href="#sec-soma" title="角色状态">
+          <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.8 8.7c0 4.1-4.3 7.3-8.8 10.3-4.5-3-8.8-6.2-8.8-10.3a4.8 4.8 0 0 1 8.8-2.6 4.8 4.8 0 0 1 8.8 2.6Z"/>
+            <path d="M6.8 11.4h2.4l1.4-2.4 2.3 4.2 1.4-1.8h2.9"/>
+          </svg>
+          <span>角色状态</span>
         </a>
         <a class="rail-link" href="#sec-group-policy" title="分群回复策略">
           <i data-icon="message-square" class="icon-md"></i>
@@ -638,6 +646,25 @@
             </div>
           </details>
         </div>
+      </section>
+
+      <section class="card" id="sec-soma" aria-labelledby="somaTitle">
+        <div class="card-head">
+          <div>
+            <h2 id="somaTitle">角色状态</h2>
+            <div class="meta">身体、心境与关系</div>
+          </div>
+          <button type="button" class="secondary" id="somaRefresh" disabled>刷新</button>
+        </div>
+        <div class="soma-toolbar">
+          <label class="soma-persona">角色 <select id="somaPersona" disabled></select></label>
+          <span class="badge" id="somaAccount" hidden></span>
+          <span class="badge" id="somaHealth" hidden></span>
+        </div>
+        <div class="soma-segments soma-tabs" id="somaTabs" role="tablist" aria-label="角色状态视图"></div>
+        <p class="msg" id="somaHealthMessage" role="status" hidden></p>
+        <p class="msg" id="somaMessage" role="status" hidden></p>
+        <div id="somaContent" role="tabpanel" aria-labelledby="soma-tab-overview" tabindex="0"></div>
       </section>
 
       <section class="card" id="sec-proactive" aria-labelledby="proactiveTitle">

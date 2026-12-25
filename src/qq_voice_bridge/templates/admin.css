@@ -1404,3 +1404,135 @@ code {
   #opsArchived { width: 18px; }
   button, select, input:not([type="hidden"], [type="radio"], [type="checkbox"]), summary { min-height: 44px; }
 }
+
+#sec-soma { min-width: 0; overflow-wrap: anywhere; }
+#sec-soma [hidden] { display: none; }
+#sec-soma :is(button, input, select, .soma-toggle) { min-height: 44px; }
+#sec-soma input[type="checkbox"] { min-height: 0; width: 18px; height: 18px; }
+#sec-soma h3 { margin: 0; font-size: var(--fs-heading, 15px); }
+#somaContent, .soma-block, .soma-policy, .soma-records { display: grid; gap: 12px; min-width: 0; }
+.soma-toolbar, .soma-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.soma-persona { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.soma-persona select { min-width: 0; max-width: min(100%, 240px); }
+.soma-tabs { margin: 14px 0; }
+.soma-segments {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #F5F6FB;
+}
+.soma-segments button {
+  min-width: 0;
+  padding: 4px;
+  border: 0;
+  color: var(--text);
+  background: transparent;
+  line-height: 1.25;
+}
+.soma-segments button:hover:not(:disabled) { color: var(--accent); background: #E8EAF9; }
+.soma-segments button:is([aria-selected="true"], [aria-pressed="true"]) {
+  color: white;
+  background: var(--accent);
+}
+.soma-columns, .soma-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.soma-block, .soma-state-actions { border-top: 1px solid var(--line); padding-top: 12px; }
+.soma-block p { margin: 0; }
+.soma-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  gap: 10px 12px;
+  margin: 0;
+}
+.soma-facts > div { min-width: 0; }
+.soma-facts dt { color: var(--muted); font-size: var(--fs-meta); margin-bottom: 3px; overflow-wrap: anywhere; }
+.soma-facts dd { margin: 0; overflow-wrap: anywhere; }
+.soma-meter-label { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.soma-meter { display: block; width: 100%; height: 8px; margin-top: 6px; }
+.soma-meter::-webkit-meter-bar { background: #ECEEF8; border: 0; }
+.soma-meter::-webkit-meter-optimum-value { background: #7569C4; }
+.soma-meter::-moz-meter-bar { background: #7569C4; }
+.soma-list { display: grid; gap: 0; padding: 0; margin: 0; list-style: none; }
+.soma-list li {
+  display: grid;
+  grid-template-columns: minmax(78px, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+}
+.soma-search { flex: 1 1 140px; min-width: 0; }
+.soma-record :is(.badge, button) { justify-self: start; }
+.soma-field { display: grid; gap: 5px; align-content: start; min-width: 0; }
+.soma-field :is(input, select) { width: 100%; min-width: 0; max-width: 100%; }
+.soma-toggle { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.soma-toggle input { margin: 0; }
+.soma-banner {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #F5F6FB;
+}
+.soma-banner p { margin: 0; }
+.soma-scope-summary { font-size: 14px; font-weight: 600; color: var(--text); }
+.soma-inactive-reason, .soma-degraded-reason { font-size: 12px; color: #D97706; }
+.soma-banner > .badge { justify-self: start; }
+.soma-rollout {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.soma-rollout summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.soma-rollout-form { display: grid; gap: 12px; min-width: 0; margin-top: 4px; }
+.soma-check-group { display: grid; gap: 6px; min-width: 0; }
+.soma-check-group p { margin: 0; }
+.soma-check-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
+  gap: 4px 10px;
+  min-width: 0;
+}
+.soma-check-option {
+  justify-content: flex-start;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: #F5F6FB;
+}
+.soma-check-option span { min-width: 0; overflow-wrap: anywhere; }
+.soma-global-note { margin: 0; }
+.soma-decay-caption { margin: 0; }
+.soma-quick-off { justify-content: space-between; padding-top: 8px; border-top: 1px solid var(--line); }
+.soma-confirm-dialog {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid #E5A93B;
+  background: #FFFDF7;
+}
+.soma-confirm-dialog h3 { color: var(--text); }
+.soma-confirm-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text);
+}
+@media (max-width: 560px) {
+  .soma-columns, .soma-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .soma-tabs { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .soma-check-list { grid-template-columns: minmax(0, 1fr); }
+}

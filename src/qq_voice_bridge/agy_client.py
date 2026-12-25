@@ -1162,7 +1162,7 @@ class AgyCliClient:
             model = self.active_model() if model_override is None else validate_llm_model(model_override)
             effort = self._config.agy_effort.strip()
             p_hash = _persona_hash(persona)
-            if runtime_budget is not None:
+            if clear_generation or long_clear_generation is not None:
                 p_hash = _persona_hash(f"{p_hash}:{clear_generation!r}:{long_clear_generation!r}")
             if memory_session_key:
                 p_hash = _persona_hash(f"{p_hash}:{memory_session_key}")
@@ -1435,6 +1435,8 @@ class AgyCliClient:
         model_override: str | None = None,
         memory_session_key: str = "",
         generation_is_current: Callable[[], bool] | None = None,
+        clear_generation: int | tuple = 0,
+        long_clear_generation: tuple[int, int, int] | None = None,
     ) -> tuple[str, str | None]:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1464,6 +1466,8 @@ class AgyCliClient:
             model_override=model_override,
             memory_session_key=memory_session_key,
             generation_is_current=generation_is_current,
+            clear_generation=clear_generation,
+            long_clear_generation=long_clear_generation,
             dialogue_guidance=guidance,
         )
         stripped, chosen = extract_sticker_tag(raw, allowed_categories=valid_cats)
@@ -1501,6 +1505,8 @@ class AgyCliClient:
         model_override: str | None = None,
         memory_session_key: str = "",
         generation_is_current: Callable[[], bool] | None = None,
+        clear_generation: int | tuple = 0,
+        long_clear_generation: tuple[int, int, int] | None = None,
     ) -> BilingualReply:
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -1529,6 +1535,8 @@ class AgyCliClient:
             model_override=model_override,
             memory_session_key=memory_session_key,
             generation_is_current=generation_is_current,
+            clear_generation=clear_generation,
+            long_clear_generation=long_clear_generation,
             dialogue_guidance=guidance,
         )
         preserve_structure = bool(guidance) and decision.intent.is_serious

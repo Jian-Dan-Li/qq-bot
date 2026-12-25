@@ -343,6 +343,7 @@ function showUnauthenticated(message) {
   if (typeof clearVoiceMediaUI === "function") clearVoiceMediaUI();
   if (typeof clearDialogueUI === "function") clearDialogueUI();
   if (typeof opsDashboard !== "undefined") opsDashboard.clear();
+  if (typeof somaDashboard !== "undefined") somaDashboard.clear();
   if (typeof proactiveDashboard !== "undefined") proactiveDashboard.clear();
   if (typeof clearLLMDashboard === "function") clearLLMDashboard();
   updateActionButtons();

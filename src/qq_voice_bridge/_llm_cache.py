@@ -34,6 +34,7 @@ class RequestKey:
     media_digest: str
     memory_gen: tuple
     memory_fingerprint: str = ""
+    soma_fingerprint: str = ""
 
 
 @dataclass

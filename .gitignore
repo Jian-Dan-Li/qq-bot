@@ -9,6 +9,9 @@ __pycache__/
 .env.*
 !.env.example
 data/
+*.db
+*.db-wal
+*.db-shm
 *.wav
 *.log
 *.log.*

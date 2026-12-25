@@ -76,6 +76,9 @@ class CommandTask:
     has_message_context: bool = field(default=False, kw_only=True)
     trigger_kind: str = field(default="", kw_only=True)
     proactive_saved: bool | None = field(default=None, kw_only=True)
+    is_forwarded: bool = field(default=False, kw_only=True)
+    is_bot_text: bool = field(default=False, kw_only=True)
+    has_quote: bool = field(default=False, kw_only=True)
 
     @property
     def chat_key(self) -> str:

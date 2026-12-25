@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Callable, Literal, cast
 
 from .models import ChatMessage, utc_now_iso
 
@@ -96,6 +96,9 @@ class ConversationMemoryStore:
                         ph = item.get("persona_hash")
                         if isinstance(ph, str) and ph.strip():
                             entry["persona_hash"] = ph.strip()[:32]
+                        source_memory_id = item.get("source_memory_id")
+                        if isinstance(source_memory_id, str) and 0 < len(source_memory_id) <= 256:
+                            entry["source_memory_id"] = source_memory_id
                         clean_items.append(entry)
                         continue
                 logger.warning("Ignoring invalid memory item %s in session %r", index, key)
@@ -156,6 +159,7 @@ class ConversationMemoryStore:
         *,
         expected_generation: tuple[int, int, int] | None = None,
         persona_hash: str = "",
+        source_memory_id: str = "",
     ) -> None:
         u = user_text.strip()
         a = assistant_text.strip()
@@ -182,6 +186,9 @@ class ConversationMemoryStore:
             }
             if clean_ph:
                 assistant_item["persona_hash"] = clean_ph
+            if source_memory_id and len(source_memory_id) <= 256:
+                items[-1]["source_memory_id"] = source_memory_id
+                assistant_item["source_memory_id"] = source_memory_id
             items.append(assistant_item)
             candidate[key] = items[-self._max_messages :]
             self._write_atomic_locked(candidate)
@@ -261,7 +268,8 @@ class ConversationMemoryStore:
             return messages, self._revision(key, self._sessions.get(key, []))
 
     def delete_message(
-        self, account_id: str, chat_key: str, index: int, *, expected_revision: str
+        self, account_id: str, chat_key: str, index: int, *, expected_revision: str,
+        on_deleted: Callable[[str], None] | None = None,
     ) -> bool:
         """Delete only from the snapshot whose indices the caller saw."""
         if not isinstance(expected_revision, str) or not expected_revision.strip():
@@ -279,14 +287,16 @@ class ConversationMemoryStore:
                 raise ValueError("会话已变化，请重新展开后再删除。")
             if index >= len(items):
                 return False
-            del items[index]
+            removed = items.pop(index)
             if items:
                 candidate[key] = items
             else:
                 del candidate[key]
             self._write_atomic_locked(candidate)
             self._bump_chat_clear_generation_locked(chat)
-            return True
+        if on_deleted is not None:
+            on_deleted(removed.get("source_memory_id", ""))
+        return True
 
     def clear_chat(self, account_id: str, chat_key: str) -> int:
         key = self._session_key(account_id, chat_key)

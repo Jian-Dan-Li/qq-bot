@@ -100,6 +100,20 @@ class WorkerDelivery:
             return True, f"prob_hit({roll:.2f}<{prob:.2f})"
         return False, f"prob_skip({roll:.2f}>={prob:.2f})"
 
+    def _soma_outcome(self, kind: str, outcome: str | None, *,
+                      tts_failure: bool = False, cancelled: bool = False) -> None:
+        context = getattr(self, "_observation", None)
+        obs = context.get() if context is not None else None
+        turn = getattr(obs, "soma", None) if obs is not None else None
+        if turn is None:
+            return
+        if tts_failure:
+            turn.fallback = True
+        if cancelled:
+            turn.cancelled_midway = True
+        if outcome is not None:
+            turn.note(kind, outcome)
+
     async def _synthesize_and_deliver_voice(
         self,
         task: CommandTask,
@@ -114,6 +128,7 @@ class WorkerDelivery:
     ) -> bool:
         valid, reason = await self._delivery_valid(task, mode_version)
         if not valid:
+            self._soma_outcome("core", None, cancelled=True)
             self._record_log(
                 task,
                 mode=mode,
@@ -147,6 +162,7 @@ class WorkerDelivery:
                 "http_error": "TTS HTTP request failed",
                 "empty_text": "TTS input empty",
             }.get(reason, "TTS synthesis failed")
+            self._soma_outcome("core", None, tts_failure=True)
             if self._health_stats:
                 self._health_stats.record("tts_failure", detail)
             self._record_log(
@@ -170,7 +186,8 @@ class WorkerDelivery:
         )
 
     def _notify_sent_receipt(
-        self, task: CommandTask, receipt: dict[str, object] | None, text: str = ""
+        self, task: CommandTask, receipt: dict[str, object] | None, text: str = "",
+        *, kind: str = "core",
     ) -> None:
         first_chime = task.is_chime_in and task.request_id not in self._recorded_chimes
         if first_chime:
@@ -230,6 +247,7 @@ class WorkerDelivery:
             async with self._delivery_window():
                 valid, reason = await self._delivery_valid(task, mode_version)
                 if not valid:
+                    self._soma_outcome("core", None, cancelled=True)
                     self._record_log(
                         task,
                         mode=mode,
@@ -253,6 +271,7 @@ class WorkerDelivery:
         except (OneBotUncertainSendError, OneBotSendError, DeliveryTimeout) as exc:
             if isinstance(exc, DeliveryTimeout) and not sending:
                 raise
+            self._soma_outcome("core", "failed" if isinstance(exc, OneBotSendError) else "uncertain")
             self._record_log(
                 task,
                 mode=mode,
@@ -386,6 +405,7 @@ class WorkerDelivery:
                         task, mode_version, continuing_chime=idx > 0 and task.is_chime_in,
                     )
                     if not valid:
+                        self._soma_outcome("core", None, cancelled=True)
                         self._record_log(
                             task,
                             mode=mode,
@@ -413,6 +433,7 @@ class WorkerDelivery:
                     if sent_bubbles:
                         self._record_reply(task)
                     raise
+                self._soma_outcome("core", "failed" if isinstance(exc, OneBotSendError) else "uncertain")
                 self._record_log(
                     task,
                     mode=mode,
@@ -513,8 +534,9 @@ class WorkerDelivery:
                     receipt = await self._transport.send_image(  # type: ignore[attr-defined]
                         task.chat_type, task.target_id, image_path, as_sticker=True
                     )
-                self._notify_sent_receipt(task, receipt)
+                self._notify_sent_receipt(task, receipt, kind="sticker")
             except (OneBotSendError, OneBotUncertainSendError) as exc:
+                self._soma_outcome("sticker", "failed" if isinstance(exc, OneBotSendError) else "uncertain")
                 self._record_log(
                     task,
                     mode=mode,
@@ -525,6 +547,7 @@ class WorkerDelivery:
                 )
                 return False
 
+        self._soma_outcome("sticker", "ok")
         cd_key, _ = self._sticker_cooldown_key_and_sec(task)
         self._sticker_last_sent[cd_key] = self._delivery_clock()
         if len(self._sticker_last_sent) > 512:
@@ -588,6 +611,7 @@ class WorkerDelivery:
             async with self._delivery_window():
                 valid, reason = await self._delivery_valid(task, mode_version)
                 if not valid:
+                    self._soma_outcome("core", None, cancelled=True)
                     self._record_log(
                         task,
                         mode=mode,
@@ -610,6 +634,7 @@ class WorkerDelivery:
                     raise
                 except OneBotUncertainSendError:
                     should_cleanup = False
+                    self._soma_outcome("core", "uncertain")
                     self._record_log(
                         task,
                         mode=mode,
@@ -620,6 +645,7 @@ class WorkerDelivery:
                     )
                     return False
                 except OneBotSendError:
+                    self._soma_outcome("core", "failed")
                     self._record_log(
                         task,
                         mode=mode,
@@ -643,6 +669,7 @@ class WorkerDelivery:
         except TimeoutError:
             if not sending:
                 raise
+            self._soma_outcome("core", "uncertain")
             should_cleanup = False
             self._record_log(
                 task, mode=mode, stage="send_voice", status="send_uncertain",
